@@ -227,6 +227,7 @@ test("Import sits beside Download on Your data, reads files on the device, and a
   assert.equal(page.slice(importAt, page.indexOf('id="download-csv"')).match(/<section\b/g)?.length, 1, "the next section is Download or delete");
   const importSection = section(page, "import");
   assert.match(importSection, /Bring in weigh-ins from a CSV file or another app’s export\. You’ll see what will change before anything is saved\./);
+  assert.match(importSection, /<p class="import-hint">From Apple Health: in the Health app, tap your picture, then Export All Health Data\. Save export\.zip to Files, then choose it here\.<\/p>/);
   assert.match(importSection, /<input type="file" id="import-file" accept="\.csv,\.txt,\.json,\.xml,\.zip" multiple hidden>/);
   assert.match(importSection, /Dates already in your log keep their current weight\./);
   assert.match(section(page, "undo-import-dialog"), /id="confirm-undo-import">Undo import</);

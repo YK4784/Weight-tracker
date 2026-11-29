@@ -545,6 +545,7 @@ a.small-button { display: inline-block; text-decoration: none; }
 /* Import: the panel for a file, between hairlines like the rows around it,
    with the three counts as rows and a few of each group's weigh-ins under them. */
 .setting-text .import-result { margin-top: 8px; color: var(--ink); font-weight: 500; }
+.setting-text .import-hint { margin-top: 8px; font-size: .875rem; }
 .import-panel { padding-block: 16px 20px; border-bottom: 1px solid var(--rule); }
 .import-file-name:focus { outline: none; }
 .import-file-name { margin: 0; font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }

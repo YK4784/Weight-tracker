@@ -13,6 +13,6 @@ self.addEventListener("message", async event => {
     // Only Baseline's own messages reach the page. Anything else, such as a
     // file the browser couldn't read, gets a plain one.
     if (!(error instanceof ImportError)) console.error(error);
-    self.postMessage({ type: "error", message: error instanceof ImportError ? error.message : "Baseline couldn’t read this file. Check that it’s a CSV, a JSON export or Apple Health’s export.xml, then try again." });
+    self.postMessage({ type: "error", message: error instanceof ImportError ? error.message : "Baseline couldn’t read this file. Check that it’s a CSV, a JSON export or Apple Health’s export, then try again." });
   }
 });

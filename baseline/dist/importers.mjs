@@ -1,8 +1,8 @@
 // Reading weigh-ins from a file for the importer on Your data: a CSV from a
 // spreadsheet or another app, Baseline's own export, Fitbit's weight files from
-// Google Takeout, or Apple Health's export.xml. import-worker.mjs reads the
-// file off the page's thread (readImportFiles); the page then turns what it
-// read into weigh-ins (resolveImport), with the user's answers to any
+// Google Takeout, or Apple Health's export, zipped or not. import-worker.mjs
+// reads the file off the page's thread (readImportFiles); the page then turns
+// what it read into weigh-ins (resolveImport), with the user's answers to any
 // questions, and compares them with the log (previewImport). No DOM access,
 // so Node can test it.
 //
@@ -369,6 +369,135 @@ export function appleHealthScanner() {
 }
 
 // ---------------------------------------------------------------------------
+// Zip files
+
+// Health's Export All Health Data makes export.zip, which holds
+// apple_health_export/export.xml beside export_cda.xml and folders of workout
+// routes and ECGs. Baseline reads export.xml out of the zip without unzipping
+// the rest: the zip's central directory, at its end, says where each file's
+// bytes are, so only that file's are read, and they're inflated as they
+// stream (DecompressionStream). No library, and never the whole file at once.
+// ZIP64, which a zip over 4 GB needs, is read too. The format is PKWARE's
+// APPNOTE.TXT, sections 4.3 and 4.5.
+const ZIP_LOCAL = 0x04034b50;
+const ZIP_CENTRAL = 0x02014b50;
+const ZIP_END = 0x06054b50;
+const ZIP64_END = 0x06064b50;
+const ZIP64_LOCATOR = 0x07064b50;
+const ZIP_END_MAX = 22 + 0xffff; // The end record, with the longest comment it can have.
+
+const DAMAGED_ZIP = "This zip file is incomplete or damaged. Export it again, then choose the new one.";
+
+// The files in a zip, from its central directory: [{ name, method, flags,
+// size, offset }], `size` as stored and `offset` where its local header starts.
+async function zipEntries(file) {
+  const bytes = async (start, length) => {
+    if (start < 0 || length < 0 || start + length > file.size) throw new ImportError(DAMAGED_ZIP);
+    return new DataView(await file.slice(start, start + length).arrayBuffer());
+  };
+  const tailStart = Math.max(0, file.size - ZIP_END_MAX);
+  const tail = await bytes(tailStart, file.size - tailStart);
+  // The end record is the last one whose comment reaches the end of the file,
+  // since the comment could hold the record's signature too.
+  let end = -1;
+  for (let at = tail.byteLength - 22; at >= 0; at--) {
+    if (tail.getUint32(at, true) !== ZIP_END) continue;
+    if (end < 0) end = at;
+    if (at + 22 + tail.getUint16(at + 20, true) === tail.byteLength) { end = at; break; }
+  }
+  if (end < 0) throw new ImportError(DAMAGED_ZIP);
+  let directorySize = tail.getUint32(end + 12, true);
+  let directoryAt = tail.getUint32(end + 16, true);
+  // A ZIP64 zip puts its own end record before this one, found by a locator just before it.
+  const locator = tailStart + end - 20;
+  if (locator >= 0) {
+    const found = await bytes(locator, 20);
+    if (found.getUint32(0, true) === ZIP64_LOCATOR) {
+      const record = await bytes(Number(found.getBigUint64(8, true)), 56);
+      if (record.getUint32(0, true) !== ZIP64_END) throw new ImportError(DAMAGED_ZIP);
+      directorySize = Number(record.getBigUint64(40, true));
+      directoryAt = Number(record.getBigUint64(48, true));
+    }
+  }
+  if (directorySize > MAX_TEXT_BYTES) throw new ImportError(DAMAGED_ZIP);
+  const directory = await bytes(directoryAt, directorySize);
+  const names = new TextDecoder();
+  const entries = [];
+  for (let at = 0; at + 46 <= directory.byteLength && directory.getUint32(at, true) === ZIP_CENTRAL;) {
+    const nameLength = directory.getUint16(at + 28, true);
+    const extraLength = directory.getUint16(at + 30, true);
+    const extraEnd = at + 46 + nameLength + extraLength;
+    const next = extraEnd + directory.getUint16(at + 32, true);
+    if (next > directory.byteLength) throw new ImportError(DAMAGED_ZIP);
+    const entry = {
+      name: names.decode(new Uint8Array(directory.buffer, at + 46, nameLength)),
+      flags: directory.getUint16(at + 8, true),
+      method: directory.getUint16(at + 10, true),
+      size: directory.getUint32(at + 20, true),
+      offset: directory.getUint32(at + 42, true)
+    };
+    // Sizes and offsets too big for 4 bytes are 0xFFFFFFFF here, and in the
+    // ZIP64 extra field instead, in a fixed order, only those that overflowed.
+    if (entry.size === 0xffffffff || entry.offset === 0xffffffff) {
+      for (let field = at + 46 + nameLength; field + 4 <= extraEnd;) {
+        const length = directory.getUint16(field + 2, true);
+        if (directory.getUint16(field, true) === 1) {
+          let value = field + 4;
+          const take = () => {
+            if (value + 8 > Math.min(field + 4 + length, extraEnd)) throw new ImportError(DAMAGED_ZIP);
+            value += 8;
+            return Number(directory.getBigUint64(value - 8, true));
+          };
+          if (directory.getUint32(at + 24, true) === 0xffffffff) take(); // The unzipped size, not needed.
+          if (entry.size === 0xffffffff) entry.size = take();
+          if (entry.offset === 0xffffffff) entry.offset = take();
+          break;
+        }
+        field += 4 + length;
+      }
+    }
+    entries.push(entry);
+    at = next;
+  }
+  return entries;
+}
+
+// The Health export in a zip: export.xml, or, where Health names it in the
+// phone's language, the largest XML file that isn't the clinical
+// export_cda.xml. Never a file deeper than apple_health_export/, nor the
+// copies a Mac adds under __MACOSX/ or as ._export.xml.
+function healthExportIn(entries) {
+  const candidates = entries.filter(({ name }) => {
+    const parts = name.split("/");
+    const base = parts.at(-1);
+    return parts.length <= 2 && parts[0] !== "__MACOSX" && !base.startsWith("._") && /\.xml$/i.test(base) && !/_cda\.xml$/i.test(base);
+  });
+  return candidates.find(entry => /^export\.xml$/i.test(entry.name.split("/").at(-1)))
+    ?? candidates.sort((a, b) => b.size - a.size)[0] ?? null;
+}
+
+// A stream that inflates a zip's deflated bytes, or null in a browser that
+// can't: Safari before 16.4, Firefox before 113 and Chrome before 103.
+function inflater() {
+  try { return new globalThis.DecompressionStream("deflate-raw"); } catch { return null; }
+}
+
+async function readZip(file, onProgress) {
+  const name = file.name || "export.zip";
+  const entry = healthExportIn(await zipEntries(file));
+  if (!entry) throw new ImportError("Unzip " + name + " first, then choose the file with your weigh-ins inside it.");
+  const unzip = "unzip " + name + " first, then choose the " + entry.name.split("/").at(-1) + " inside it.";
+  if (entry.flags & 1 || entry.method !== 0 && entry.method !== 8) throw new ImportError("Baseline can’t open how this zip is packed. Instead, " + unzip);
+  const inflate = entry.method === 8 ? inflater() : null;
+  if (entry.method === 8 && !inflate) throw new ImportError("This browser can’t open zip files. Instead, " + unzip);
+  const local = new DataView(await file.slice(entry.offset, entry.offset + 30).arrayBuffer());
+  if (local.byteLength < 30 || local.getUint32(0, true) !== ZIP_LOCAL) throw new ImportError(DAMAGED_ZIP);
+  const start = entry.offset + 30 + local.getUint16(26, true) + local.getUint16(28, true);
+  if (start + entry.size > file.size) throw new ImportError(DAMAGED_ZIP);
+  return scanAppleHealth(file.slice(start, start + entry.size), onProgress, { inflate, zipped: true });
+}
+
+// ---------------------------------------------------------------------------
 // Files
 
 // How much of a file is read to tell what it is, and the largest file read
@@ -376,49 +505,75 @@ export function appleHealthScanner() {
 const HEAD_BYTES = 256 * 1024;
 export const MAX_TEXT_BYTES = 64 * 1024 * 1024;
 
+const isHealthData = head => /<HealthData[\s>]|<!DOCTYPE HealthData[\s[]/.test(head);
+
 // Reads one file, a File or Blob with a name. `onProgress({ read, total })`
 // follows the bytes of an Apple Health export as they stream.
 export async function readImportFile(file, { onProgress = () => {} } = {}) {
   const name = file.name ?? "";
-  const magic = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-  if (/\.zip$/i.test(name) || magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 3 && magic[3] === 4) {
-    throw new ImportError(/export/i.test(name) || !name ? "Unzip export.zip first, then choose the export.xml inside it."
-      : "Unzip " + name + " first, then choose the file with your weigh-ins inside it.");
-  }
   if (!file.size) throw new ImportError("This file is empty.");
+  const magic = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  // A zip starts with its first file's local header, or, if it's empty, its end record.
+  if (/\.zip$/i.test(name) || magic[0] === 0x50 && magic[1] === 0x4b && (magic[2] === 3 && magic[3] === 4 || magic[2] === 5 && magic[3] === 6)) {
+    return readZip(file, onProgress);
+  }
   const head = (await file.slice(0, HEAD_BYTES).text()).replace(/^\uFEFF/, "").trimStart();
   if (head.startsWith("<")) {
     if (/<ClinicalDocument[\s>]/.test(head)) throw new ImportError("This is export_cda.xml. Choose export.xml, which is in the same folder.");
-    if (!/<HealthData[\s>]|<!DOCTYPE HealthData[\s[]/.test(head)) throw new ImportError("Baseline can’t read this XML file. It reads Apple Health’s export.xml.");
-    return readAppleHealth(file, onProgress);
+    if (!isHealthData(head)) throw new ImportError("Baseline can’t read this XML file. It reads Apple Health’s export.xml.");
+    return scanAppleHealth(file, onProgress);
   }
   if (file.size > MAX_TEXT_BYTES) throw new ImportError("This file is too large to be a list of weigh-ins.");
   const text = await file.text();
   if (/^[[{]/.test(head)) return readJson(text, name);
-  if (text.includes("\u0000")) throw new ImportError("Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.xml.");
+  if (text.includes("\u0000")) throw new ImportError("Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.");
   return readCsv(text);
 }
 
-async function readAppleHealth(file, onProgress) {
+// Streams an export.xml through the scanner: the bytes of `blob`, inflated by
+// `inflate` first if it's given. Progress counts the bytes of `blob`. For a
+// file out of a zip (`zipped`), the start of the text is checked to be
+// Health's, as readImportFile checks an export.xml chosen on its own, and
+// bytes that don't inflate mean the zip is damaged.
+async function scanAppleHealth(blob, onProgress, { inflate = null, zipped = false } = {}) {
   const scanner = appleHealthScanner();
   let bytes = 0;
   let told = 0;
+  let head = zipped ? "" : null; // The text so far, until it has been checked.
+  const check = () => {
+    if (!isHealthData(head)) throw new ImportError("This zip doesn’t hold an Apple Health export. Choose the export.zip that Health makes, or the export.xml inside it.");
+    head = null;
+  };
   const counter = new TransformStream({
     transform(chunk, controller) {
       bytes += chunk.byteLength;
       controller.enqueue(chunk);
     }
   });
-  const reader = file.stream().pipeThrough(counter).pipeThrough(new TextDecoderStream()).getReader();
+  let stream = blob.stream().pipeThrough(counter);
+  if (inflate) stream = stream.pipeThrough(inflate);
+  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
   for (;;) {
-    const { value, done } = await reader.read();
+    let value, done;
+    try {
+      ({ value, done } = await reader.read());
+    } catch (error) {
+      // DecompressionStream fails with a TypeError on bytes that don't inflate.
+      if (zipped && error instanceof TypeError) throw new ImportError(DAMAGED_ZIP);
+      throw error;
+    }
     if (done) break;
+    if (head !== null) {
+      head += value;
+      if (head.length >= HEAD_BYTES) check();
+    }
     scanner.push(value);
-    if (bytes - told >= file.size / 100) {
+    if (bytes - told >= blob.size / 100) {
       told = bytes;
-      onProgress({ read: bytes, total: file.size });
+      onProgress({ read: bytes, total: blob.size });
     }
   }
+  if (head !== null) check();
   return read("apple-health", scanner.end());
 }
 

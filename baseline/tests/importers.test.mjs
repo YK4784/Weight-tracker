@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { deflateRawSync } from "node:zlib";
 import test from "node:test";
 import { exportJson, weighInsCsv } from "../dist/export.mjs";
 import {
@@ -304,13 +305,190 @@ test("a large Apple Health export never holds more than a piece and a tag", asyn
   assert.deepEqual(resolve(file).rows.map(row => row.date), [...dates].sort());
 });
 
+// A zip of `files`, each { name, data, method = 8, flags = 0, stored }, laid
+// out as PKWARE's APPNOTE.TXT has it: deflated (method 8) or stored as it is
+// (0), with `stored` standing in for the bytes that would be written.
+// `descriptor` puts the sizes after each file's bytes, as a zip written as a
+// stream does; `zip64` writes every size and offset in ZIP64's extra fields
+// and end records, as a zip over 4 GB has them; `comment` ends the zip.
+const CRC_TABLE = Array.from({ length: 256 }, (_, byte) => {
+  for (let bit = 0; bit < 8; bit++) byte = byte & 1 ? 0xedb88320 ^ byte >>> 1 : byte >>> 1;
+  return byte >>> 0;
+});
+const crc32 = bytes => ~bytes.reduce((crc, byte) => CRC_TABLE[(crc ^ byte) & 0xff] ^ crc >>> 8, ~0) >>> 0;
+const u16 = value => { const bytes = Buffer.alloc(2); bytes.writeUInt16LE(value); return bytes; };
+const u32 = value => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value >>> 0); return bytes; };
+const u64 = value => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
+function zipOf(files, { descriptor = false, zip64 = false, comment = "" } = {}) {
+  const FULL = 0xffffffff;
+  const out = [];
+  const central = [];
+  let offset = 0;
+  const add = bytes => { out.push(bytes); offset += bytes.length; };
+  for (const { name, data, method = 8, flags = 0, stored } of files) {
+    const raw = Buffer.from(data);
+    const packed = stored ? Buffer.from(stored) : method === 8 ? deflateRawSync(raw) : raw;
+    const crc = crc32(raw);
+    const nameBytes = Buffer.from(name);
+    const bits = flags | 0x800 | (descriptor ? 8 : 0);
+    const at = offset;
+    const localExtra = zip64 ? Buffer.concat([u16(1), u16(16), u64(descriptor ? 0 : raw.length), u64(descriptor ? 0 : packed.length)]) : Buffer.alloc(0);
+    add(Buffer.concat([
+      u32(0x04034b50), u16(zip64 ? 45 : 20), u16(bits), u16(method), u16(0), u16(0x5c2a),
+      u32(descriptor ? 0 : crc), u32(zip64 ? FULL : descriptor ? 0 : packed.length), u32(zip64 ? FULL : descriptor ? 0 : raw.length),
+      u16(nameBytes.length), u16(localExtra.length), nameBytes, localExtra
+    ]));
+    add(packed);
+    if (descriptor) add(Buffer.concat([u32(0x08074b50), u32(crc), ...zip64 ? [u64(packed.length), u64(raw.length)] : [u32(packed.length), u32(raw.length)]]));
+    const extra = zip64 ? Buffer.concat([u16(1), u16(24), u64(raw.length), u64(packed.length), u64(at)]) : Buffer.alloc(0);
+    central.push(Buffer.concat([
+      u32(0x02014b50), u16(0x031e), u16(zip64 ? 45 : 20), u16(bits), u16(method), u16(0), u16(0x5c2a), u32(crc),
+      u32(zip64 ? FULL : packed.length), u32(zip64 ? FULL : raw.length), u16(nameBytes.length), u16(extra.length), u16(0),
+      u16(0), u16(0), u32(0), u32(zip64 ? FULL : at), nameBytes, extra
+    ]));
+  }
+  const directoryAt = offset;
+  const directory = Buffer.concat(central);
+  add(directory);
+  if (zip64) {
+    const record = offset;
+    add(Buffer.concat([u32(0x06064b50), u64(44), u16(0x031e), u16(45), u32(0), u32(0), u64(files.length), u64(files.length), u64(directory.length), u64(directoryAt)]));
+    add(Buffer.concat([u32(0x07064b50), u32(0), u64(record), u32(1)]));
+  }
+  const commentBytes = Buffer.from(comment);
+  add(Buffer.concat([
+    u32(0x06054b50), u16(0), u16(0), u16(zip64 ? 0xffff : files.length), u16(zip64 ? 0xffff : files.length),
+    u32(zip64 ? FULL : directory.length), u32(zip64 ? FULL : directoryAt), u16(commentBytes.length), commentBytes
+  ]));
+  return Buffer.concat(out);
+}
+
+const healthReadings = async () => {
+  const scanner = appleHealthScanner();
+  scanner.push((await fixture("apple-health-export.xml")).toString("utf8"));
+  return scanner.end();
+};
+
+test("Apple Health's export.zip is read as Health makes it, with no need to unzip it first", async () => {
+  // Made with Info-ZIP's zip -r from a folder laid out as Health's export is:
+  // apple_health_export/ with export.xml, export_cda.xml and workout-routes/.
+  let progress = 0;
+  const file = await readImportFile(await fileOf("apple-health-export.zip"), { onProgress: ({ read, total }) => { progress = read / total; } });
+  assert.equal(file.source, "apple-health");
+  assert.equal(progress, 1);
+  assert.deepEqual(file.readings, await healthReadings(), "the same weigh-ins as the export.xml inside it");
+  assert.equal(resolve(file).rows.length, 4);
+});
+
+test("a zip written as a stream, with ZIP64, stored without compression or with a comment reads the same", async () => {
+  const xml = await fixture("apple-health-export.xml");
+  const expected = await healthReadings();
+  const layout = method => [
+    { name: "apple_health_export/", data: "", method: 0 },
+    { name: "apple_health_export/export_cda.xml", data: '<?xml version="1.0"?>\n<ClinicalDocument xmlns="urn:hl7-org:v3"/>\n' },
+    { name: "apple_health_export/export.xml", data: xml, method },
+    { name: "apple_health_export/workout-routes/route_2026-01-07_6.30am.gpx", data: '<gpx version="1.1"/>\n' }
+  ];
+  for (const [label, files, options] of [
+    ["deflated", layout(8), {}],
+    ["as a stream", layout(8), { descriptor: true }],
+    ["ZIP64", layout(8), { zip64: true }],
+    ["ZIP64 as a stream", layout(8), { zip64: true, descriptor: true }],
+    ["stored", layout(0), {}],
+    ["with a comment", layout(8), { comment: "PK\u0005\u0006 looks like an end record, but isn't one" }]
+  ]) {
+    const file = await readImportFile(new File([zipOf(files, options)], "export.zip"));
+    assert.deepEqual(file.readings, expected, label);
+  }
+  // A zip is known by its first bytes as well as its name.
+  assert.deepEqual((await readImportFile(new File([zipOf(layout(8))], "download"))).readings, expected);
+});
+
+test("in a zip, Health's export can have another name, but never the clinical file's or a Mac's copy", async () => {
+  // Health names the files in the phone's language, so the largest XML file
+  // beside the clinical one is the export.
+  const xml = await fixture("apple-health-export.xml");
+  const zip = zipOf([
+    { name: "__MACOSX/apple_health_export/._Exporteren.xml", data: "x".repeat(20_000) },
+    { name: "apple_health_export/._Exporteren.xml", data: "x".repeat(20_000) },
+    { name: "apple_health_export/Exporteren_cda.xml", data: '<?xml version="1.0"?>\n<ClinicalDocument xmlns="urn:hl7-org:v3">' + " ".repeat(20_000) + "</ClinicalDocument>" },
+    { name: "apple_health_export/clinical-records/large.xml", data: "x".repeat(20_000) },
+    { name: "apple_health_export/Exporteren.xml", data: xml },
+    { name: "apple_health_export/notes.xml", data: '<?xml version="1.0"?>\n<notes/>' }
+  ]);
+  assert.deepEqual((await readImportFile(new File([zip], "export.zip"))).readings, await healthReadings());
+  // export.xml by name comes first, however large the others are.
+  const named = zipOf([{ name: "big.xml", data: "<a>" + " ".repeat(20_000) + "</a>" }, { name: "export.xml", data: xml }]);
+  assert.deepEqual((await readImportFile(new File([named], "Export.ZIP"))).readings, await healthReadings());
+});
+
+test("a large export.zip is inflated a piece at a time, with progress through the zip", async () => {
+  // Times and heart rates that vary, so the zip doesn't shrink to almost nothing.
+  let seed = 1;
+  const next = limit => (seed = seed * 48271 % 2147483647) % limit;
+  const time = () => [24, 60, 60].map(limit => String(next(limit)).padStart(2, "0")).join(":");
+  const record = index => ' <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Watch" unit="count/min" startDate="2025-01-01 ' + time() + ' -0800" endDate="2025-01-01 07:00:00 -0800" value="' + next(10_000) / 100 + '"/>\n' +
+    (index % 50 ? "" : ' <Record type="HKQuantityTypeIdentifierBodyMass" sourceName="Scale" unit="kg" startDate="2025-' + String(1 + index % 12).padStart(2, "0") + "-" + String(1 + index % 28).padStart(2, "0") + ' 07:00:00 +0000" endDate="x" value="80.5"/>\n');
+  const xml = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE HealthData [\n]>\n<HealthData locale="en_GB">\n' + Array.from({ length: 60_000 }, (_, index) => record(index)).join("") + "</HealthData>\n";
+  const zip = zipOf([{ name: "apple_health_export/export.xml", data: xml }], { descriptor: true });
+  // Node hands over a Blob in one piece, so read it in pieces of 16 KB, as a browser reads a file from disk.
+  const { stream } = Blob.prototype;
+  Blob.prototype.stream = function () {
+    let at = 0;
+    return new ReadableStream({
+      pull: async controller => at < this.size ? controller.enqueue(new Uint8Array(await this.slice(at, at += 16_384).arrayBuffer())) : controller.close()
+    });
+  };
+  const seen = [];
+  let file;
+  try {
+    file = await readImportFile(new File([zip], "export.zip"), { onProgress: ({ read, total }) => seen.push(read / total) });
+  } finally {
+    Blob.prototype.stream = stream;
+  }
+  assert.equal(file.readings.length, 1200);
+  assert.ok(seen.length > 3, zip.length + " bytes read in " + seen.length + " steps");
+  assert.ok(seen.every((share, index) => share > 0 && share <= 1 && (!index || share > seen[index - 1])), "progress counts the zip's bytes, not the XML's: " + seen.join(", "));
+  assert.equal(seen.at(-1), 1);
+});
+
+test("zips Baseline can't read say what to do instead", async () => {
+  const xml = await fixture("apple-health-export.xml");
+  const message = async (bytes, name = "export.zip") => {
+    try { await readImportFile(new File([bytes], name)); } catch (error) { return error instanceof ImportError ? error.message : "not an ImportError: " + error; }
+    return "read";
+  };
+  const damaged = "This zip file is incomplete or damaged. Export it again, then choose the new one.";
+  const whole = zipOf([{ name: "apple_health_export/export.xml", data: xml }]);
+  assert.equal(await message(whole.subarray(0, 300)), damaged, "a download cut short");
+  assert.equal(await message(whole.subarray(0, whole.length - 30)), damaged, "the end cut off");
+  assert.equal(await message(new Uint8Array([0x50, 0x4b, 3, 4, 0, 0]), "data.bin"), damaged);
+  assert.equal(await message(zipOf([{ name: "apple_health_export/export.xml", data: xml, stored: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 250]) }])), damaged, "bytes that don't inflate");
+  assert.equal(await message(new Uint8Array(0)), "This file is empty.");
+  assert.equal(await message(zipOf([{ name: "Takeout/Fitbit/Global Export Data/weight-2026-01-01.json", data: "[]" }]), "takeout-20260110.zip"),
+    "Unzip takeout-20260110.zip first, then choose the file with your weigh-ins inside it.");
+  assert.equal(await message(zipOf([])), "Unzip export.zip first, then choose the file with your weigh-ins inside it.");
+  assert.equal(await message(zipOf([{ name: "apple_health_export/export.xml", data: '<?xml version="1.0"?>\n<gpx version="1.1"/>' }])),
+    "This zip doesn’t hold an Apple Health export. Choose the export.zip that Health makes, or the export.xml inside it.");
+  const packed = "Baseline can’t open how this zip is packed. Instead, unzip export.zip first, then choose the export.xml inside it.";
+  assert.equal(await message(zipOf([{ name: "apple_health_export/export.xml", data: xml, method: 12, stored: "BZh9" }])), packed, "bzip2");
+  assert.equal(await message(zipOf([{ name: "apple_health_export/export.xml", data: xml, flags: 1 }])), packed, "a password");
+  // A browser that can't inflate a zip says how to do without it.
+  const { DecompressionStream } = globalThis;
+  globalThis.DecompressionStream = class { constructor(format) { throw new TypeError("Unsupported format " + format); } };
+  try {
+    assert.equal(await message(whole), "This browser can’t open zip files. Instead, unzip export.zip first, then choose the export.xml inside it.");
+    assert.deepEqual((await readImportFile(new File([zipOf([{ name: "apple_health_export/export.xml", data: xml, method: 0 }])], "export.zip"))).readings, await healthReadings(), "a stored file needs no inflating");
+  } finally {
+    globalThis.DecompressionStream = DecompressionStream;
+  }
+});
+
 test("files Baseline can't read say what to do instead", async () => {
   const message = async (parts, name) => {
     try { await readImportFiles([new File(parts, name)]); } catch (error) { return error instanceof ImportError ? error.message : "not an ImportError: " + error; }
     return "read";
   };
-  assert.equal(await message([new Uint8Array([0x50, 0x4b, 3, 4, 0, 0])], "export.zip"), "Unzip export.zip first, then choose the export.xml inside it.");
-  assert.equal(await message([new Uint8Array([0x50, 0x4b, 3, 4, 0, 0])], "data.bin"), "Unzip data.bin first, then choose the file with your weigh-ins inside it.");
   assert.equal(await message(['<?xml version="1.0"?>\n<ClinicalDocument xmlns="urn:hl7-org:v3">'], "export_cda.xml"), "This is export_cda.xml. Choose export.xml, which is in the same folder.");
   assert.equal(await message(['<?xml version="1.0"?>\n<gpx version="1.1">'], "run.xml"), "Baseline can’t read this XML file. It reads Apple Health’s export.xml.");
   assert.equal(await message(['{"hello": "world"}'], "x.json"), "Baseline can’t read this JSON file. It reads Baseline’s own export, and Fitbit’s weight files from Google Takeout.");
@@ -318,7 +496,7 @@ test("files Baseline can't read say what to do instead", async () => {
   assert.equal(await message(["{not json"], "x.json"), "This file isn’t valid JSON, so Baseline can’t read it.");
   assert.equal(await message(["Name,Calories\nToast,90\n"], "food.csv"), "Baseline couldn’t find a date column and a weight column in this file. Check that its first line names them, such as “Date” and “Weight”.");
   assert.equal(await message([""], "empty.csv"), "This file is empty.");
-  assert.equal(await message([new Uint8Array([1, 2, 0, 4, 5])], "photo.csv"), "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.xml.");
+  assert.equal(await message([new Uint8Array([1, 2, 0, 4, 5])], "photo.csv"), "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.");
   assert.equal(await message(["Date,Weight\n2026-01-05,84.5\n"], "a.csv").then(() => readImportFiles([new File(["Date,Weight\n"], "a.csv"), new File(["[]"], "weight-2026-01-01.json")]).catch(error => error.message)),
     "These files come from different apps. Choose files from one app at a time.");
 });
