@@ -88,7 +88,12 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Wait for the proxy
+        # On start, the proxy makes its own table in Postgres once, and goes on
+        # without it if Postgres wasn't up yet. Services start in no set order,
+        # but steps run only once Postgres is healthy, so a restart here makes
+        # sure the table is there. A second CREATE TABLE fails harmlessly.
         run: |
+          docker restart "${{ job.services['neon-proxy'].id }}"
           for attempt in $(seq 60); do
             if curl -s -o /dev/null http://127.0.0.1:4444/; then exit 0; fi
             sleep 1
