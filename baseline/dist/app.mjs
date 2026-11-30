@@ -2,6 +2,7 @@ import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, FAST_LOSS_DAYS, F
 import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, readOutbox, signOutWarning, storageKeyFor, takeLogLink, writeLogCache, writeOutbox } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
+import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -601,10 +602,6 @@ function showLogStatus() {
   }));
 }
 
-function icon(name) {
-  return '<svg class="icon" aria-hidden="true"><use href="./icons.svg#' + name + '"></use></svg>';
-}
-
 function shortDate(date) {
   return date.slice(0, 4) === today.slice(0, 4) ? prettyDate(date) : prettyDate(date, "full");
 }
@@ -712,13 +709,6 @@ const logAge = () => dayOf(today) - dayOf(state.entries[0].date);
 // log where it has shown before, as after a break.
 const trendPending = () => "Your weekly trend " + (weeklyTrendShown(state.entries, today) ? "returns" : "shows") +
   " after " + RATE_MIN_ENTRIES + " weigh-ins over " + RATE_MIN_SPAN / 7 + " weeks.";
-
-// Body fat as shown, to 0.1 of a percent: "24.3%".
-const percent = value => oneDecimal(value) + "%";
-
-function signedPercent(change) {
-  return (change < 0 ? "−" : change > 0 ? "+" : "") + percent(Math.abs(change));
-}
 
 // Waists follow the height unit: centimeters, or inches for feet and inches.
 const waist = cm => formatWaist(cm, state.units.height);
@@ -852,12 +842,6 @@ function setRate(id, text, empty = false) {
   $(id).classList.toggle("is-empty", empty);
 }
 
-function duration(days) {
-  if (days < 14) return days + (days === 1 ? " day" : " days");
-  if (days < 63) return "about " + Math.round(days / 7) + " weeks";
-  return "about " + Math.round(days / 30.44) + " months";
-}
-
 // When a row of the forecast is due. `soon` adds how long until then, as for
 // the next milestone: "Nov 26 · in 2 days".
 function expected(row, soon = false) {
@@ -954,10 +938,6 @@ function signedAmount(kg) {
   return (kg < 0 ? "−" : kg > 0 ? "+" : "") + amount(kg);
 }
 
-function daysAgo(days) {
-  return days === 0 ? "Today" : days === 1 ? "Yesterday" : days + " days ago";
-}
-
 // One label and value in a row of figures, styled like the facts. A null
 // value shows a quiet dash, read out as `missing`. A `quiet` value is a word
 // rather than a figure, such as "Steady", or a figure that isn't clear yet.
@@ -1038,22 +1018,10 @@ function rateCell(rate) {
     '</span><span class="table-unit">' + name + '<span class="long-label">/wk</span></span>';
 }
 
-const rateSign = perWeek => perWeek < 0 ? "−" : perWeek > 0 ? "+" : "";
-
-// Marks a weekly trend that isn't clear yet in the tables.
-const UNCLEAR_MARK = '<span class="unclear-mark" aria-hidden="true">~</span><span class="sr-only">Not clear yet, about </span>';
-
-const escapeHtml = text => text.replace(/[&<>"']/g, char => "&#" + char.charCodeAt(0) + ";");
-
 // A table's date: the weekday this year, and shorter on phones.
 function dateCell(date) {
   return '<td><time datetime="' + date + '"><span class="long-label">' + (date.slice(0, 4) === today.slice(0, 4) ? prettyDate(date, "weekday") : prettyDate(date, "full")) +
     '</span><span class="short-label">' + shortDate(date) + "</span></time></td>";
-}
-
-// A quiet dash in a table, with what it means for screen readers.
-function dashCell(meaning) {
-  return '<span class="dash" aria-hidden="true">—</span><span class="sr-only">' + meaning + "</span>";
 }
 
 // A weigh-in's row, and its note on a row of its own underneath.
@@ -1173,19 +1141,6 @@ function milestoneNote(indices) {
   }
   if (goal) parts.push("your goal of " + weight(progress.goal));
   return "Reached " + parts.join(steps.length > 1 ? ", and " : " and ") + ".";
-}
-
-const monthName = report => prettyDate(report.first, "month");
-
-// A run of months without weigh-ins, newest first, as one line. `before` is
-// the month with weigh-ins that came before them.
-function gapText(run, before) {
-  if (run[0].partial) return run.length === 1 ? "No weigh-ins yet in " + monthName(run[0]) + "." : "No weigh-ins since " + monthName(before) + ".";
-  if (run.length === 1) return "No weigh-ins in " + monthName(run[0]) + ".";
-  const [newest, oldest] = [run[0], run.at(-1)];
-  // The year once, unless the run crosses into a new one.
-  const from = newest.first.slice(0, 4) === oldest.first.slice(0, 4) ? prettyDate(oldest.first, "monthName") : monthName(oldest);
-  return "No weigh-ins " + (run.length === 2 ? "in " + from + " and " : "from " + from + " to ") + monthName(newest) + ".";
 }
 
 function monthItem(report) {
@@ -2060,10 +2015,6 @@ function applyUnits() {
   }
 }
 
-const unitNames = { kg: "kilograms", lb: "pounds", st: "stones and pounds", cm: "centimeters", ft: "feet and inches" };
-// Height and waist share a unit, so either switch changes both.
-const lengthMessage = choice => choice === "ft" ? "Height now shows in feet and inches, and waist in inches." : "Height and waist now show in centimeters.";
-
 function changeUnits(units, message) {
   if (units.weight === state.units.weight && units.height === state.units.height) return;
   changeState({ op: "set-units", units }, () => notify(message));
@@ -2222,13 +2173,8 @@ function previewFat() {
 // Reminders are push notifications (see sw.js and server/reminders.mjs). The
 // hour and time zone belong to the account; each device that turns reminders
 // on adds its own push subscription.
-const hourFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const hourLabel = hour => hourFormat.format(new Date(2026, 0, 1, hour));
 const deviceZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
-// "America/New_York" reads as "New York".
-const zoneName = zone => zone.split("/").at(-1).replaceAll("_", " ");
 const onThisDevice = () => Boolean(deviceEndpoint && state.reminder?.devices.includes(deviceEndpoint));
-const devicesText = count => count === 1 ? "1 other device" : count + " other devices";
 
 function showReminder() {
   const reminder = state.reminder;
@@ -2436,7 +2382,6 @@ const loadImporters = () => importLoading ??= import("./importers.mjs").then(lib
   importLoading = null;
   throw error;
 });
-const count = (number, one, many = one + "s") => number.toLocaleString("en-US") + " " + (number === 1 ? one : many);
 
 // Stops reading a file, and closes the panel.
 function cancelImport() {
@@ -2504,8 +2449,6 @@ function resolveImporting() {
   return { resolved: job.resolved, preview: job.resolved.ready ? importLib.previewImport(job.resolved.rows, state.entries) : null };
 }
 
-const unitWords = { kg: "kilograms", lb: "pounds", st: "stones and pounds", mixed: "kilograms and pounds, as each row says" };
-
 function listOf(id, lines) {
   $(id).replaceChildren(...lines.map(text => {
     const item = document.createElement("li");
@@ -2537,8 +2480,6 @@ function importGroup(head, examples, describe, more = 0) {
 }
 // The first few of `rows`, for importGroup.
 const firstOf = (head, rows, describe) => importGroup(head, rows.slice(0, IMPORT_EXAMPLES), describe, rows.length - IMPORT_EXAMPLES);
-
-const noted = row => row.note ? " · “" + row.note + "”" : "";
 
 // The Import section: the line after the last import, the panel for a file,
 // and the recent imports. Every value from a file goes in as text.
