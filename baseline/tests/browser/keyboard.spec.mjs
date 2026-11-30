@@ -7,8 +7,10 @@ import { TODAY, USER_ID, expect, numberIn, seededLog, test } from "./fixtures.mj
 // button, puts focus where the app chooses, keeps Tab and Shift+Tab inside,
 // and closes on Escape and on its close button with focus back on that
 // button. A dialog waiting on the server stays open on Escape. The charts
-// answer the arrow keys, Home, End and Escape; the skip link moves focus into
-// the page; and Undo on the toast after a delete can be reached and pressed.
+// answer the arrow keys, Home, End and Escape; and the skip link moves focus
+// into the page. After a save or a delete from a row's dialog, focus stays on
+// the table, and Undo on the toast, reached by Tab, puts it on the row it
+// restores. Moving focus elsewhere first keeps it there.
 //
 // Once a page has loaded, nothing is clicked: elements are focused, as Tab
 // would reach them, and keys are pressed. The one exception is choosing a
@@ -17,9 +19,6 @@ import { TODAY, USER_ID, expect, numberIn, seededLog, test } from "./fixtures.mj
 // numbers in them, not their wording.
 
 const IMPORT_FILE = fileURLToPath(new URL("../fixtures/libra-weights.csv", import.meta.url));
-
-// The id of the focused element, or its tag when it has none, such as BODY.
-const focused = page => page.evaluate(() => document.activeElement?.id || document.activeElement?.localName || null);
 
 // Whether the focused element matches `selector`.
 const isFocused = (page, selector) => page.evaluate(selector => document.activeElement?.matches(selector) ?? false, selector);
@@ -297,38 +296,221 @@ for (const hash of ["#overview", "#settings"]) {
   });
 }
 
-test("after deleting a weigh-in from the keyboard, Undo on the toast is reached by Tab and puts it back", async ({ page, store }) => {
-  const log = seededLog(30);
-  store.seed(USER_ID, log);
-  // The latest weigh-in with one decimal place, as the entry table shows weights.
-  const deleted = normalizeState(log).entries.findLast(entry => Math.round(entry.weight * 10) === entry.weight * 10);
-  const row = page.locator('#entry-table tr[data-edit="' + deleted.date + '"]');
-  const undo = page.locator("#toast-actions").getByRole("button");
-  await openView(page, "#weight-log");
-  await expect.poll(() => numberIn(row.locator(".entry-weight"))).toBe(deleted.weight);
+// Saving or deleting from a row's dialog rebuilds the table, which removes
+// the pencil that focus went back to. Focus stays on the table instead:
+// on the same row's pencil after a save, and after a delete on the row that
+// took its place, the next older one, or else the one before it. Undo puts
+// it on the restored row's pencil. It's never left on the body.
+test.describe("focus after a change from a row's dialog", () => {
+  const pencil = date => '#entry-table button[data-edit="' + date + '"]';
+  const waistPencil = date => '#waist-rows button[data-waist-edit="' + date + '"]';
+  const undo = page => page.locator("#toast-actions").getByRole("button", { name: "Undo" });
 
-  await openWithEnter(page, page.locator('#entry-table button[data-edit="' + deleted.date + '"]'), "#edit-dialog");
-  await tabTo(page, "#delete-entry");
-  await page.keyboard.press("Enter");
-  await expect(page.locator("#keep-entry")).toBeFocused();
-  await tabTo(page, "#confirm-delete");
-  await page.keyboard.press("Enter");
-  await expect(page.locator("#edit-dialog")).toBeHidden();
-  await expect(row).toHaveCount(0);
-  await expect(undo).toHaveCount(1);
-  // The row whose button opened the dialog has gone, so focus doesn't return
-  // to it, and the app doesn't move focus into the toast either.
-  expect(await focused(page)).toBe("body");
-
-  // Undo is the last stop on the page, so Shift+Tab reaches it.
-  await tabTo(page, "#toast-actions button", { back: true });
-  await page.keyboard.press("Enter");
-  await expect.poll(() => numberIn(row.locator(".entry-weight"))).toBe(deleted.weight);
-  await expect.poll(async () => (await store.run(USER_ID)).log.entries.find(entry => entry.date === deleted.date)).toEqual(deleted);
-
-  // Focus goes on to an element still on the page and showing, not the body.
-  await expect.poll(() => page.evaluate(() => {
+  // Focus is on a connected, showing element other than the body.
+  const focusOnPage = page => expect.poll(() => page.evaluate(() => {
     const element = document.activeElement;
     return element !== document.body && element.isConnected && element.checkVisibility();
-  })).toBe(true);
+  }), { message: "focus is on an element showing on the page" }).toBe(true);
+
+  // Opens the edit dialog from a weigh-in's pencil and confirms Delete.
+  async function deleteWeighIn(page, date) {
+    await openWithEnter(page, page.locator(pencil(date)), "#edit-dialog");
+    await tabTo(page, "#delete-entry");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#keep-entry")).toBeFocused();
+    await tabTo(page, "#confirm-delete");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#edit-dialog")).toBeHidden();
+  }
+
+  // Opens the waist dialog from a measurement's pencil and confirms Delete.
+  async function deleteWaist(page, date) {
+    await openWithEnter(page, page.locator(waistPencil(date)), "#waist-dialog");
+    await tabTo(page, "#delete-waist");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#keep-waist")).toBeFocused();
+    await tabTo(page, "#confirm-waist-delete");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#waist-dialog")).toBeHidden();
+  }
+
+  // Undo is after the page's last stop, so Tab from the table reaches it.
+  async function pressUndo(page) {
+    await expect(undo(page)).toHaveCount(1);
+    await tabTo(page, "#toast-actions button");
+    await page.keyboard.press("Enter");
+  }
+
+  test("Save in the edit dialog leaves focus on that weigh-in's pencil", async ({ page, store }) => {
+    const log = seededLog(30);
+    store.seed(USER_ID, log);
+    const date = normalizeState(log).entries.at(-3).date;
+    await openView(page, "#weight-log");
+    await openWithEnter(page, page.locator(pencil(date)), "#edit-dialog");
+    await tabTo(page, "#edit-note");
+    await page.keyboard.type("after the gym");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#edit-dialog")).toBeHidden();
+    await expect(page.locator(pencil(date))).toBeFocused();
+    // The server's reply rebuilds the table again, and focus stays.
+    await expect.poll(async () => (await store.run(USER_ID)).log.entries.find(entry => entry.date === date)?.note).toBe("after the gym");
+    await expect(page.locator('#entry-table tr.note-row[data-edit="' + date + '"]')).toHaveText(/after the gym/);
+    await expect(page.locator(pencil(date))).toBeFocused();
+  });
+
+  test("deleting a weigh-in moves focus to the next older row's pencil, and Undo to the restored row's", async ({ page, store }) => {
+    const log = seededLog(30);
+    store.seed(USER_ID, log);
+    const entries = normalizeState(log).entries;
+    // The latest weigh-in with one decimal place, as the entry table shows weights.
+    const index = entries.findLastIndex(entry => Math.round(entry.weight * 10) === entry.weight * 10);
+    const deleted = entries[index];
+    const row = page.locator('#entry-table tr[data-edit="' + deleted.date + '"]');
+    await openView(page, "#weight-log");
+    await expect.poll(() => numberIn(row.locator(".entry-weight"))).toBe(deleted.weight);
+
+    await deleteWeighIn(page, deleted.date);
+    await expect(row).toHaveCount(0);
+    await expect(page.locator(pencil(entries[index - 1].date))).toBeFocused();
+    await expect.poll(async () => (await store.run(USER_ID)).log.entries.some(entry => entry.date === deleted.date)).toBe(false);
+    await expect(page.locator(pencil(entries[index - 1].date))).toBeFocused();
+
+    await pressUndo(page);
+    await expect.poll(() => numberIn(row.locator(".entry-weight"))).toBe(deleted.weight);
+    await expect.poll(async () => (await store.run(USER_ID)).log.entries.find(entry => entry.date === deleted.date)).toEqual(deleted);
+    await expect(page.locator(pencil(deleted.date))).toBeFocused();
+  });
+
+  test("deleting the oldest weigh-in shown moves focus to the row before it", async ({ page, store }) => {
+    const log = seededLog(2);
+    store.seed(USER_ID, log);
+    const [oldest, newest] = normalizeState(log).entries;
+    await openView(page, "#weight-log");
+    await deleteWeighIn(page, oldest.date);
+    await expect(page.locator(pencil(oldest.date))).toHaveCount(0);
+    await expect(page.locator(pencil(newest.date))).toBeFocused();
+  });
+
+  test("deleting the only weigh-in moves focus to the line that says the log is empty", async ({ page, store }) => {
+    const log = seededLog(1);
+    store.seed(USER_ID, log);
+    const [only] = normalizeState(log).entries;
+    await openView(page, "#weight-log");
+    await deleteWeighIn(page, only.date);
+    await expect(page.locator("#table-empty")).toBeVisible();
+    await expect(page.locator("#table-empty")).toBeFocused();
+    await expect.poll(async () => (await store.run(USER_ID)).log.entries).toEqual([]);
+    await expect(page.locator("#table-empty")).toBeFocused();
+  });
+
+  test("a change the server is still saving doesn't take focus back from the log form", async ({ page, store }) => {
+    const log = seededLog(30);
+    store.seed(USER_ID, log);
+    const entries = normalizeState(log).entries;
+    const deleted = entries.at(-2);
+    await openView(page, "#overview");
+
+    // The deletion is held until the test lets it through.
+    let arrive;
+    const arrived = new Promise(resolve => { arrive = resolve; });
+    let release;
+    const released = new Promise(resolve => { release = resolve; });
+    await page.route("**/api/log", async route => {
+      const request = route.request();
+      if (request.method() === "POST" && JSON.parse(request.postData()).op === "delete-weight") {
+        arrive();
+        await released;
+      }
+      await route.fallback();
+    });
+
+    await deleteWeighIn(page, deleted.date);
+    await arrived;
+    await expect(page.locator(pencil(entries.at(-3).date))).toBeFocused();
+
+    // The user moves on to the log form before the server answers.
+    await page.locator("#entry-weight").focus();
+    await page.keyboard.type("79.5");
+    release();
+    await expect.poll(async () => (await store.run(USER_ID)).log.entries.some(entry => entry.date === deleted.date)).toBe(false);
+    // Give the reply's rebuild of the table a frame to show.
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await expect(page.locator("#entry-weight")).toBeFocused();
+    await expect(page.locator("#entry-weight")).toHaveValue("79.5");
+  });
+
+  test.describe("waist measurements", () => {
+    const waists = [{ date: "2026-11-20", waist: 92 }, { date: "2026-12-01", waist: 91 }, { date: "2026-12-10", waist: 90 }];
+    const seed = (store, list = waists) => store.seed(USER_ID, { ...seededLog(30), height: 180, sex: "male", waists: list });
+
+    test("Save waist leaves focus on that measurement's pencil", async ({ page, store }) => {
+      seed(store);
+      const date = waists[1].date;
+      await openView(page, "#overview");
+      await openWithEnter(page, page.locator(waistPencil(date)), "#waist-dialog");
+      await expect(page.locator("#waist-size")).toBeFocused();
+      await page.keyboard.press("Control+A");
+      await page.keyboard.type("89.5");
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#waist-dialog")).toBeHidden();
+      await expect(page.locator(waistPencil(date))).toBeFocused();
+      await expect.poll(async () => (await store.run(USER_ID)).log.waists.find(item => item.date === date)?.waist).toBe(89.5);
+      await expect(page.locator(waistPencil(date))).toBeFocused();
+    });
+
+    test("deleting one moves focus to the next older measurement's pencil, and Undo to the restored one's", async ({ page, store }) => {
+      seed(store);
+      const [older, deleted] = waists;
+      await openView(page, "#overview");
+      await deleteWaist(page, deleted.date);
+      await expect(page.locator(waistPencil(deleted.date))).toHaveCount(0);
+      await expect(page.locator(waistPencil(older.date))).toBeFocused();
+      await expect.poll(async () => (await store.run(USER_ID)).log.waists.some(item => item.date === deleted.date)).toBe(false);
+      await expect(page.locator(waistPencil(older.date))).toBeFocused();
+
+      await pressUndo(page);
+      await expect.poll(async () => (await store.run(USER_ID)).log.waists.find(item => item.date === deleted.date)?.waist).toBe(deleted.waist);
+      await expect(page.locator(waistPencil(deleted.date))).toBeFocused();
+    });
+
+    test("deleting the oldest moves focus to the one before it", async ({ page, store }) => {
+      seed(store);
+      await openView(page, "#overview");
+      await deleteWaist(page, waists[0].date);
+      await expect(page.locator(waistPencil(waists[0].date))).toHaveCount(0);
+      await expect(page.locator(waistPencil(waists[1].date))).toBeFocused();
+    });
+
+    test("deleting the only one moves focus to Log waist", async ({ page, store }) => {
+      seed(store, [waists[0]]);
+      await openView(page, "#overview");
+      await deleteWaist(page, waists[0].date);
+      await expect(page.locator("#waist-table-wrap")).toBeHidden();
+      await expect(page.locator("#fat-head [data-waist]")).toBeFocused();
+    });
+  });
+
+  test("removing the goal from Edit goal, which goes with the forecast, moves focus to the goal's Set, and Undo to a goal control", async ({ page, store }) => {
+    store.seed(USER_ID, { ...seededLog(30), goal: { weight: 75, startDate: "2026-11-14", startWeight: 81.5, rate: 0.5 } });
+    await openView(page, "#overview");
+    const editGoal = page.locator("#forecast [data-goal]");
+    await expect(editGoal).toBeVisible();
+    await openWithEnter(page, editGoal, "#goal-dialog");
+    await tabTo(page, "#clear-goal");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#keep-goal")).toBeFocused();
+    await tabTo(page, "#confirm-clear-goal");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(page.locator("#forecast")).toBeHidden();
+    await expect(page.locator("#goal-label")).toBeFocused();
+    await expect(page.locator("#goal-label")).toHaveText("Set");
+    await expect.poll(async () => (await store.run(USER_ID)).log.goal).toBe(null);
+    await expect(page.locator("#goal-label")).toBeFocused();
+
+    await pressUndo(page);
+    await expect.poll(async () => (await store.run(USER_ID)).log.goal?.weight).toBe(75);
+    await expect(page.locator("#goal-label")).toBeFocused();
+    await focusOnPage(page);
+  });
 });
