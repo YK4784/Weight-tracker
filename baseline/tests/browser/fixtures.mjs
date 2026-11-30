@@ -18,17 +18,22 @@ const TOKEN = "smoke-token";
 // applyOp, turns down one that saves data before the account has agreed to
 // the health data policy, and returns { log }.
 //
-// applyOp doesn't know merge-import, undo-import or delete-data, which only
-// the SQL in server/store.mjs (writes and run) applies, so they're done here
-// as it does them. normalizeState keeps no batch ids, so the store keeps, per
-// user, the import each imported weigh-in still belongs to (weigh_ins.import_batch)
-// and the imports (import_batches).
+// applyOp doesn't know merge-import, undo-import, delete-data or
+// delete-account, which only the SQL in server/store.mjs (writes and run)
+// applies, so they're done here as it does them. normalizeState keeps no batch
+// ids, so the store keeps, per user, the import each imported weigh-in still
+// belongs to (weigh_ins.import_batch) and the imports (import_batches).
+//
+// A plain read, like the SQL's SELECTs, adds no rows, so `holds` tells an
+// account with no rows at all from one with an empty profile.
 export function memoryStore() {
   const logs = new Map();
   const batchOf = new Map(); // userId → Map(date → batch id)
   const batches = new Map(); // userId → [{ id, source, createdAt }]
   return {
     seed(userId, log) { logs.set(userId, normalizeState(log)); },
+    // Whether the store has any row for the user.
+    holds(userId) { return logs.has(userId) || Boolean(batchOf.get(userId)?.size) || Boolean(batches.get(userId)?.length); },
     async run(userId, change = null) {
       let state = logs.get(userId) ?? normalizeState({});
       if (needsConsent(change) && !hasConsent(state)) throw new ConsentRequired();
@@ -60,15 +65,27 @@ export function memoryStore() {
         state = normalizeState({ started: true });
         imported.clear();
         imports = [];
+      } else if (change?.op === "delete-account") {
+        // Every row goes (deleteRows), and unlike delete-data, no profile is
+        // put back: the reads that follow find nothing.
+        state = normalizeState({});
+        imported.clear();
+        imports = [];
       } else if (change) {
         state = applyOp(state, change);
         // Saving a weigh-in again takes it out of its import, and deleting it
         // removes it, so undoing the import leaves either alone.
         if (["save-weight", "update-weight", "delete-weight"].includes(change.op)) imported.delete(change.date);
       }
-      logs.set(userId, state);
-      batchOf.set(userId, imported);
-      batches.set(userId, imports);
+      if (change?.op === "delete-account") {
+        logs.delete(userId);
+        batchOf.delete(userId);
+        batches.delete(userId);
+      } else if (change) {
+        logs.set(userId, state);
+        batchOf.set(userId, imported);
+        batches.set(userId, imports);
+      }
       const { version, ...log } = state;
       // The imports with weigh-ins left to undo, newest first, as run's last read.
       const counts = new Map();
