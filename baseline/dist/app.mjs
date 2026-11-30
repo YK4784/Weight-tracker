@@ -4,6 +4,7 @@ import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fas
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
+import { Refused, Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -26,7 +27,6 @@ let state = null; // The log on screen: `saved` with the changes on their way re
 let saved = null; // The log as the server last returned it, or as it was cached on this device.
 let cachedAt = null; // When the cached copy on screen was saved. Null once the server has answered.
 let cacheUpdating = false; // Whether the server's copy is on its way to replace the cached one.
-let queue = Promise.resolve(); // Requests reach the server one at a time, in order.
 
 // The outbox holds every change that can wait (see QUEUEABLE_OPS) from the
 // moment it's made until the server has it, so a change survives a failed
@@ -104,68 +104,8 @@ function connectClerk() {
   return clerkReady;
 }
 
-// A request that couldn't reach the server: the device is offline, the network
-// failed or took too long, or sign-in couldn't load or give a token. It may
-// work later.
-class Unreachable extends Error {
-  constructor(cause) {
-    super("Couldn’t reach Baseline.", { cause });
-    this.name = "Unreachable";
-  }
-}
-
-// The server answered with an error status.
-class Refused extends Error {
-  constructor(status) {
-    super("The log request failed with status " + status + ".");
-    this.name = "Refused";
-    this.status = status;
-  }
-}
-
-const REQUEST_TIMEOUT = 15_000;
-
-// Reads the log, or applies one change to it on the server (see server/ops.mjs),
-// for the account `userId`. It waits for Clerk and a session token first, so a
-// change made to the cached log before Clerk has loaded is sent once it has.
-// Resolves to { log, ... } as the server returns it. Rejects with Unreachable
-// when the server can't be reached, and Refused when it answers with an error.
-async function sendLog(change, userId) {
-  if (navigator.onLine === false) throw new Unreachable(new Error("The browser is offline."));
-  let instance;
-  try { instance = await connectClerk(); } catch (error) { throw error instanceof AuthSetupError ? error : new Unreachable(error); }
-  // A change made to one account's log is never sent as another account.
-  if (!userId || instance.user?.id !== userId) throw new Error("The log's account isn't the one signed in.");
-  let token;
-  try { token = await instance.session?.getToken(); } catch (error) { throw new Unreachable(error); }
-  // Clerk still has the user, so a missing token means it couldn't refresh one.
-  if (!token) throw new Unreachable(new Error("No session token."));
-  let response;
-  try {
-    response = await fetch("/api/log", {
-      method: change ? "POST" : "GET",
-      headers: { Authorization: "Bearer " + token, ...(change && { "Content-Type": "application/json" }) },
-      body: change ? JSON.stringify(change) : undefined,
-      cache: "no-store",
-      signal: AbortSignal.timeout?.(REQUEST_TIMEOUT)
-    });
-    // A redirect comes from a network that wants a sign-in of its own, as some Wi-Fi does.
-    if (response.ok && !response.redirected) return await response.json();
-  } catch (error) {
-    throw new Unreachable(error);
-  }
-  if (response.redirected) throw new Unreachable(new Error("The request was redirected."));
-  throw new Refused(response.status);
-}
-
-// Runs `task` once the requests before it have finished.
-function enqueue(task) {
-  const result = queue.then(task);
-  queue = result.catch(() => {});
-  return result;
-}
-
-const newId = () => crypto.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2);
+// sendLog loads Clerk through this, so it's set before anything is sent.
+setClerkLoader(connectClerk);
 
 // Reads this account's outbox again, in case another tab changed it.
 function loadOutbox() {
@@ -271,33 +211,6 @@ function saveFailed(change, done = null, kept = null, offer = null) {
     action: { label: "Try again", run: () => changeState(change, done, kept, offer) }
   }).target = changeTarget(change);
 }
-
-// What a change was, for a message: "the weigh-in for Nov 23".
-function changeName(change) {
-  const day = validDate(change.date) ? " for " + prettyDate(change.date) : "";
-  switch (change.op) {
-    case "save-weight":
-    case "update-weight": return "the weigh-in" + day;
-    case "delete-weight": return "the deletion of the weigh-in" + day;
-    case "save-waist": return "the waist measurement" + day;
-    case "delete-waist": return "the deletion of the waist measurement" + day;
-    case "set-goal": return "your goal";
-    case "clear-goal": return "the removal of your goal";
-    case "set-height": return "your height";
-    case "set-units": return "your choice of units";
-    case "set-preferences": return "your choice of what the overview shows";
-    case "consent": return "your agreement to the health data policy";
-    default: return "a change";
-  }
-}
-
-// Whether the server turned a change down because the account hasn't agreed
-// to the health data policy (see needsConsent in server/ops.mjs). The change
-// waits for the agreement rather than being dropped.
-const lacksConsent = error => error instanceof Refused && error.status === 403;
-
-// Whether the server turned a change down for good, rather than failing for now.
-const turnedDown = error => error instanceof Refused && error.status >= 400 && error.status < 500 && ![401, 403, 408, 429].includes(error.status);
 
 // The server has no agreement for this account, as after the data was deleted
 // on another device, so the log on screen hasn't either. The consent step
@@ -1401,7 +1314,7 @@ function beginSession(id, email, confirmed) {
   state = saved = null;
   cachedAt = null;
   cacheUpdating = false;
-  queue = Promise.resolve();
+  resetQueue();
   loadOutbox();
   return session;
 }
