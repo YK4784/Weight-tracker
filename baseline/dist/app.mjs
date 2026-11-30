@@ -3,6 +3,7 @@ import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, readOutbox, signOutWarning, storageKeyFor, takeLogLink, writeLogCache, writeOutbox } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
+import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -72,130 +73,12 @@ let fieldUnits = null; // The units the inputs are set up for, which follow stat
 let worker = null; // The service worker's registration, which receives reminders. Null until it's ready or where there is none.
 let deviceEndpoint = null; // This device's push subscription, if it has one.
 
-// The toast at the bottom of the page. Its message goes through a status
-// region, so screen readers announce it. It can carry an action button, such
-// as "Try again". An error stays until it's dismissed or its action succeeds.
-// Anything else fades after `duration` ms, but not while the mouse is over it
-// or focus is in it.
-const TOAST_DURATION = 4000;
-// A message that offers something, such as showing weights in another unit, stays longer.
-const OFFER_DURATION = 10_000;
-// A message that offers Undo, after a deletion (see deleteWithUndo).
-const UNDO_DURATION = 8000;
-let toast = null; // What the toast shows: { error, duration, acting, target }. Null while it's closed.
-let toastTimer;
-let toastHover = false;
-// Where focus was before it moved into the toast. After Undo, a function
-// that finds where it goes instead: the row or goal put back (see deleteWithUndo).
-let toastReturn = null;
-
-// `action` is { label, run }. While `run` is working its button does nothing,
-// and once it's done the toast closes, unless `run` showed a message of its own.
-// Returns what the toast shows, or null if the message was left out.
-function notify(message, { action = null, error = false, duration = TOAST_DURATION } = {}) {
-  // A confirmation doesn't push an error out of view, unless it comes from that error's own action.
-  if (toast?.error && !error && !toast.acting) return null;
-  const element = $("toast");
-  const hadFocus = element.contains(document.activeElement);
-  const shown = toast = { error, duration, acting: false };
-  $("toast-message").textContent = message;
-  const buttons = [];
-  if (action) {
-    buttons.push(toastButton(action.label, async button => {
-      if (shown.acting) return;
-      shown.acting = true;
-      button.setAttribute("aria-disabled", "true");
-      try { await action.run(); } catch (failure) { console.error(failure); }
-      shown.acting = false;
-      button.removeAttribute("aria-disabled");
-      if (toast === shown) closeToast();
-    }));
-  }
-  if (error) buttons.push(toastButton("Dismiss", closeToast));
-  $("toast-actions").replaceChildren(...buttons);
-  element.classList.toggle("has-actions", buttons.length > 0);
-  element.classList.add("is-open");
-  // Replacing the buttons would drop focus, so it moves to the new ones, or back where it came from.
-  if (hadFocus) buttons[0] ? buttons[0].focus() : returnFocus();
-  startToastTimer();
-  return shown;
-}
-
-function toastButton(label, onClick) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "toast-button";
-  button.textContent = label;
-  button.addEventListener("click", () => onClick(button));
-  return button;
-}
-
-function closeToast() {
-  clearTimeout(toastTimer);
-  const hadFocus = $("toast").contains(document.activeElement);
-  toast = null;
-  toastHover = false;
-  $("toast").classList.remove("is-open", "has-actions");
-  $("toast-message").textContent = "";
-  $("toast-actions").replaceChildren();
-  if (hadFocus) returnFocus();
-}
-
-function returnFocus() {
-  const back = typeof toastReturn === "function" ? toastReturn() : toastReturn;
-  const target = back?.isConnected && back.checkVisibility?.() !== false ? back : $("main").hidden ? $("auth") : $("main");
-  target.focus({ preventScroll: true });
-}
-
-// Whether focus has been lost: it's on the body, or on an element that has
-// gone from the page or is hidden, as when a dialog's opener goes with a change.
-function focusLost() {
-  const active = document.activeElement;
-  return !active || active === document.body || !active.isConnected || !active.checkVisibility();
-}
-
-// The first of `elements` that's on the page and showing.
-const firstShown = elements => elements.find(element => element?.isConnected && element.checkVisibility()) ?? null;
-
-// Puts focus on the first of `elements` that's showing, but only once it has
-// been lost, so it never moves from where the user has since put it.
-function refocus(elements) {
-  if (focusLost()) firstShown(elements)?.focus({ preventScroll: true });
-}
-
-// The pencil of `date`'s row in `table`, found by `attribute` (data-edit or
-// data-waist-edit). If that row isn't shown, the pencil of the row that took
-// its place: the next older one, or else the newer one before it. Null when
-// the table shows no rows. Rows go newest first.
-function rowButton(table, attribute, date) {
-  const buttons = [...table.querySelectorAll("button[" + attribute + "]")].filter(button => button.checkVisibility());
-  const day = button => button.getAttribute(attribute);
-  return buttons.find(button => day(button) === date) ?? buttons.find(button => day(button) < date) ?? buttons.findLast(button => day(button) > date) ?? null;
-}
-
-// Rebuilding a table's rows removes the pencil that has focus, as when a
-// dialog opened from it closes and the table shows the change. Focus then
-// goes to the same row's pencil, or if the row has gone, the one that took
-// its place (see rowButton), or else the first of `fallback()` that's
-// showing, so it doesn't drop to the top of the page.
-function rebuildRows(table, attribute, rebuild, fallback) {
-  const active = document.activeElement;
-  const date = active?.localName === "button" && table.contains(active) ? active.getAttribute(attribute) : null;
-  rebuild();
-  if (date !== null && !active.isConnected) refocus([rowButton(table, attribute, date), ...fallback()]);
-}
-
 // Where focus goes when the entries or the waist measurements have no row to take it.
 const entriesFallback = () => [$("table-empty"), $("main")];
 const waistFallback = () => [...$("body-fat").querySelectorAll("[data-waist]"), $("main")];
 // The goal's controls, for focus once the button that opened the goal dialog
 // has gone, as Edit goal goes with the forecast.
 const goalControls = () => [$("goal-label"), ...document.querySelectorAll("[data-goal]"), $("main")];
-
-function startToastTimer() {
-  clearTimeout(toastTimer);
-  if (toast && !toast.error && !toastHover && !$("toast").contains(document.activeElement)) toastTimer = setTimeout(closeToast, toast.duration);
-}
 
 // Loads Clerk and starts following who is signed in. Resolves to Clerk once
 // it has loaded and said who that is. After a failure, the next call tries again.
@@ -3053,7 +2936,7 @@ function deleteWithUndo(change, message, restored, back) {
     duration: UNDO_DURATION,
     run: () => {
       if (!state || account?.id !== userId) return null;
-      toastReturn = back;
+      setToastReturn(back);
       return changeState(inverse, () => notify(restored));
     }
   };
@@ -3644,22 +3527,7 @@ document.querySelector(".wordmark").addEventListener("click", event => { if (!st
 $("auth-retry").addEventListener("click", () => location.reload());
 $("log-retry").addEventListener("click", () => { if (clerk?.user) openLog(clerk.user); });
 // The toast holds still while the mouse is over it or focus is in it.
-$("toast").addEventListener("pointerenter", event => {
-  if (event.pointerType !== "mouse") return;
-  toastHover = true;
-  clearTimeout(toastTimer);
-});
-$("toast").addEventListener("pointerleave", event => {
-  if (event.pointerType !== "mouse") return;
-  toastHover = false;
-  startToastTimer();
-});
-$("toast").addEventListener("focusin", event => {
-  if (!$("toast").contains(event.relatedTarget)) toastReturn = event.relatedTarget;
-  clearTimeout(toastTimer);
-});
-// Once focus has settled somewhere else.
-$("toast").addEventListener("focusout", () => setTimeout(startToastTimer));
+watchToast();
 // Coming back to the tab, or back online, sends what's waiting on this device
 // and picks up changes made elsewhere. iOS has no Background Sync, so the page
 // does this itself.
