@@ -3,11 +3,13 @@ import { fileURLToPath } from "node:url";
 import { createHandler } from "../../../server/api.mjs";
 import { ConsentRequired, needsConsent } from "../../../server/ops.mjs";
 import { outboxKeyFor } from "../../dist/account.mjs";
-import { CONSENT_VERSION, applyOp, hasConsent, normalizeState } from "../../dist/model.mjs";
+import { CONSENT_VERSION, IMPORTS_LISTED, applyOp, hasConsent, normalizeState } from "../../dist/model.mjs";
 
 // The time the page and the API both take as now: noon in New York on a Monday.
 export const NOW = new Date("2026-12-14T17:00:00Z");
 export const TODAY = "2026-12-14";
+// NOW as the server records a time, to the second.
+const NOW_SECOND = NOW.toISOString().replace(/\.\d+Z$/, "Z");
 export const USER_ID = "user_smoke";
 const TOKEN = "smoke-token";
 
@@ -15,23 +17,65 @@ const TOKEN = "smoke-token";
 // createStore in server/store.mjs: it applies a change with model.mjs's
 // applyOp, turns down one that saves data before the account has agreed to
 // the health data policy, and returns { log }.
+//
+// applyOp doesn't know merge-import, undo-import or delete-data, which only
+// the SQL in server/store.mjs (writes and run) applies, so they're done here
+// as it does them. normalizeState keeps no batch ids, so the store keeps, per
+// user, the import each imported weigh-in still belongs to (weigh_ins.import_batch)
+// and the imports (import_batches).
 export function memoryStore() {
   const logs = new Map();
+  const batchOf = new Map(); // userId → Map(date → batch id)
+  const batches = new Map(); // userId → [{ id, source, createdAt }]
   return {
     seed(userId, log) { logs.set(userId, normalizeState(log)); },
     async run(userId, change = null) {
       let state = logs.get(userId) ?? normalizeState({});
       if (needsConsent(change) && !hasConsent(state)) throw new ConsentRequired();
+      const imported = batchOf.get(userId) ?? new Map();
+      let imports = batches.get(userId) ?? [];
       const result = {};
       if (change?.op === "update-weight") result.found = state.entries.some(entry => entry.date === change.date);
       if (change?.op === "consent") {
-        // The server records when the agreement arrives, to the second.
-        if (!hasConsent(state)) state = normalizeState({ ...state, consent: { version: change.version, at: NOW.toISOString().replace(/\.\d+Z$/, "Z") } });
+        // The server records when the agreement arrives.
+        if (!hasConsent(state)) state = normalizeState({ ...state, consent: { version: change.version, at: NOW_SECOND } });
+      } else if (change?.op === "merge-import") {
+        // Adds weigh-ins only on dates the log doesn't have, each under the
+        // batch, which the batch's first request makes. Starts the log.
+        if (!imports.some(item => item.id === change.batch)) imports = [...imports, { id: change.batch, source: change.source, createdAt: NOW_SECOND }];
+        const have = new Set(state.entries.map(entry => entry.date));
+        const added = change.entries.filter(entry => !have.has(entry.date));
+        state = normalizeState({ ...state, started: true, entries: [...state.entries, ...added] });
+        for (const entry of added) imported.set(entry.date, change.batch);
+        result.added = added.length;
+      } else if (change?.op === "undo-import") {
+        // Removes the import, and its weigh-ins that are still in it.
+        imports = imports.filter(item => item.id !== change.batch);
+        const gone = new Set([...imported].filter(([, batch]) => batch === change.batch).map(([date]) => date));
+        state = normalizeState({ ...state, entries: state.entries.filter(entry => !gone.has(entry.date)) });
+        for (const date of gone) imported.delete(date);
+        result.removed = gone.size;
+      } else if (change?.op === "delete-data") {
+        // Every row goes, and a bare profile that stays started takes its place.
+        state = normalizeState({ started: true });
+        imported.clear();
+        imports = [];
       } else if (change) {
         state = applyOp(state, change);
+        // Saving a weigh-in again takes it out of its import, and deleting it
+        // removes it, so undoing the import leaves either alone.
+        if (["save-weight", "update-weight", "delete-weight"].includes(change.op)) imported.delete(change.date);
       }
       logs.set(userId, state);
+      batchOf.set(userId, imported);
+      batches.set(userId, imports);
       const { version, ...log } = state;
+      // The imports with weigh-ins left to undo, newest first, as run's last read.
+      const counts = new Map();
+      for (const batch of imported.values()) counts.set(batch, (counts.get(batch) ?? 0) + 1);
+      log.imports = imports.filter(item => counts.has(item.id))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+        .slice(0, IMPORTS_LISTED).map(item => ({ ...item, count: counts.get(item.id) }));
       return { log, ...result };
     }
   };
@@ -41,14 +85,16 @@ export const test = base.extend({
   // The in-memory store behind /api/log, empty at the start of each test.
   store: async ({}, use) => use(memoryStore()),
 
-  // The changes the page sent to /api/log, in order.
+  // The changes the page sent to /api/log, in order: `sent` has each one's
+  // op, and `changes` the whole of each, as sent.
   sent: async ({}, use) => use([]),
+  changes: async ({}, use) => use([]),
 
   // What went wrong on the page: uncaught errors, console errors, CSP
   // violations and reports sent to /api/csp-report.
   problems: async ({}, use) => use({ errors: [], consoleErrors: [], violations: [], reports: [] }),
 
-  page: async ({ page, store, sent, problems }, use) => {
+  page: async ({ page, store, sent, changes, problems }, use) => {
     const context = page.context();
     await page.clock.setFixedTime(NOW);
     await context.addInitScript({ path: fileURLToPath(new URL("./fake-clerk.js", import.meta.url)) });
@@ -69,7 +115,11 @@ export const test = base.extend({
     await context.route("**/api/log", async route => {
       const request = route.request();
       const body = request.postDataBuffer();
-      if (request.method() === "POST") sent.push(JSON.parse(body.toString()).op);
+      if (request.method() === "POST") {
+        const change = JSON.parse(body.toString());
+        sent.push(change.op);
+        changes.push(change);
+      }
       const response = await handle(new Request(request.url(), { method: request.method(), headers: await request.allHeaders(), body: body ?? undefined }));
       await route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()) });
     });
