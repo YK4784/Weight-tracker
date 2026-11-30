@@ -17,6 +17,7 @@
     "jose": "^6.2.18"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
     "@playwright/test": "1.65.1"
   }
 }
