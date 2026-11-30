@@ -2,6 +2,9 @@ import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, FAST_LOSS_DAYS, F
 import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, readOutbox, signOutWarning, storageKeyFor, takeLogLink, writeLogCache, writeOutbox } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
+import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
+import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
+import { Refused, Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -24,7 +27,6 @@ let state = null; // The log on screen: `saved` with the changes on their way re
 let saved = null; // The log as the server last returned it, or as it was cached on this device.
 let cachedAt = null; // When the cached copy on screen was saved. Null once the server has answered.
 let cacheUpdating = false; // Whether the server's copy is on its way to replace the cached one.
-let queue = Promise.resolve(); // Requests reach the server one at a time, in order.
 
 // The outbox holds every change that can wait (see QUEUEABLE_OPS) from the
 // moment it's made until the server has it, so a change survives a failed
@@ -71,130 +73,12 @@ let fieldUnits = null; // The units the inputs are set up for, which follow stat
 let worker = null; // The service worker's registration, which receives reminders. Null until it's ready or where there is none.
 let deviceEndpoint = null; // This device's push subscription, if it has one.
 
-// The toast at the bottom of the page. Its message goes through a status
-// region, so screen readers announce it. It can carry an action button, such
-// as "Try again". An error stays until it's dismissed or its action succeeds.
-// Anything else fades after `duration` ms, but not while the mouse is over it
-// or focus is in it.
-const TOAST_DURATION = 4000;
-// A message that offers something, such as showing weights in another unit, stays longer.
-const OFFER_DURATION = 10_000;
-// A message that offers Undo, after a deletion (see deleteWithUndo).
-const UNDO_DURATION = 8000;
-let toast = null; // What the toast shows: { error, duration, acting, target }. Null while it's closed.
-let toastTimer;
-let toastHover = false;
-// Where focus was before it moved into the toast. After Undo, a function
-// that finds where it goes instead: the row or goal put back (see deleteWithUndo).
-let toastReturn = null;
-
-// `action` is { label, run }. While `run` is working its button does nothing,
-// and once it's done the toast closes, unless `run` showed a message of its own.
-// Returns what the toast shows, or null if the message was left out.
-function notify(message, { action = null, error = false, duration = TOAST_DURATION } = {}) {
-  // A confirmation doesn't push an error out of view, unless it comes from that error's own action.
-  if (toast?.error && !error && !toast.acting) return null;
-  const element = $("toast");
-  const hadFocus = element.contains(document.activeElement);
-  const shown = toast = { error, duration, acting: false };
-  $("toast-message").textContent = message;
-  const buttons = [];
-  if (action) {
-    buttons.push(toastButton(action.label, async button => {
-      if (shown.acting) return;
-      shown.acting = true;
-      button.setAttribute("aria-disabled", "true");
-      try { await action.run(); } catch (failure) { console.error(failure); }
-      shown.acting = false;
-      button.removeAttribute("aria-disabled");
-      if (toast === shown) closeToast();
-    }));
-  }
-  if (error) buttons.push(toastButton("Dismiss", closeToast));
-  $("toast-actions").replaceChildren(...buttons);
-  element.classList.toggle("has-actions", buttons.length > 0);
-  element.classList.add("is-open");
-  // Replacing the buttons would drop focus, so it moves to the new ones, or back where it came from.
-  if (hadFocus) buttons[0] ? buttons[0].focus() : returnFocus();
-  startToastTimer();
-  return shown;
-}
-
-function toastButton(label, onClick) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "toast-button";
-  button.textContent = label;
-  button.addEventListener("click", () => onClick(button));
-  return button;
-}
-
-function closeToast() {
-  clearTimeout(toastTimer);
-  const hadFocus = $("toast").contains(document.activeElement);
-  toast = null;
-  toastHover = false;
-  $("toast").classList.remove("is-open", "has-actions");
-  $("toast-message").textContent = "";
-  $("toast-actions").replaceChildren();
-  if (hadFocus) returnFocus();
-}
-
-function returnFocus() {
-  const back = typeof toastReturn === "function" ? toastReturn() : toastReturn;
-  const target = back?.isConnected && back.checkVisibility?.() !== false ? back : $("main").hidden ? $("auth") : $("main");
-  target.focus({ preventScroll: true });
-}
-
-// Whether focus has been lost: it's on the body, or on an element that has
-// gone from the page or is hidden, as when a dialog's opener goes with a change.
-function focusLost() {
-  const active = document.activeElement;
-  return !active || active === document.body || !active.isConnected || !active.checkVisibility();
-}
-
-// The first of `elements` that's on the page and showing.
-const firstShown = elements => elements.find(element => element?.isConnected && element.checkVisibility()) ?? null;
-
-// Puts focus on the first of `elements` that's showing, but only once it has
-// been lost, so it never moves from where the user has since put it.
-function refocus(elements) {
-  if (focusLost()) firstShown(elements)?.focus({ preventScroll: true });
-}
-
-// The pencil of `date`'s row in `table`, found by `attribute` (data-edit or
-// data-waist-edit). If that row isn't shown, the pencil of the row that took
-// its place: the next older one, or else the newer one before it. Null when
-// the table shows no rows. Rows go newest first.
-function rowButton(table, attribute, date) {
-  const buttons = [...table.querySelectorAll("button[" + attribute + "]")].filter(button => button.checkVisibility());
-  const day = button => button.getAttribute(attribute);
-  return buttons.find(button => day(button) === date) ?? buttons.find(button => day(button) < date) ?? buttons.findLast(button => day(button) > date) ?? null;
-}
-
-// Rebuilding a table's rows removes the pencil that has focus, as when a
-// dialog opened from it closes and the table shows the change. Focus then
-// goes to the same row's pencil, or if the row has gone, the one that took
-// its place (see rowButton), or else the first of `fallback()` that's
-// showing, so it doesn't drop to the top of the page.
-function rebuildRows(table, attribute, rebuild, fallback) {
-  const active = document.activeElement;
-  const date = active?.localName === "button" && table.contains(active) ? active.getAttribute(attribute) : null;
-  rebuild();
-  if (date !== null && !active.isConnected) refocus([rowButton(table, attribute, date), ...fallback()]);
-}
-
 // Where focus goes when the entries or the waist measurements have no row to take it.
 const entriesFallback = () => [$("table-empty"), $("main")];
 const waistFallback = () => [...$("body-fat").querySelectorAll("[data-waist]"), $("main")];
 // The goal's controls, for focus once the button that opened the goal dialog
 // has gone, as Edit goal goes with the forecast.
 const goalControls = () => [$("goal-label"), ...document.querySelectorAll("[data-goal]"), $("main")];
-
-function startToastTimer() {
-  clearTimeout(toastTimer);
-  if (toast && !toast.error && !toastHover && !$("toast").contains(document.activeElement)) toastTimer = setTimeout(closeToast, toast.duration);
-}
 
 // Loads Clerk and starts following who is signed in. Resolves to Clerk once
 // it has loaded and said who that is. After a failure, the next call tries again.
@@ -220,68 +104,8 @@ function connectClerk() {
   return clerkReady;
 }
 
-// A request that couldn't reach the server: the device is offline, the network
-// failed or took too long, or sign-in couldn't load or give a token. It may
-// work later.
-class Unreachable extends Error {
-  constructor(cause) {
-    super("Couldn’t reach Baseline.", { cause });
-    this.name = "Unreachable";
-  }
-}
-
-// The server answered with an error status.
-class Refused extends Error {
-  constructor(status) {
-    super("The log request failed with status " + status + ".");
-    this.name = "Refused";
-    this.status = status;
-  }
-}
-
-const REQUEST_TIMEOUT = 15_000;
-
-// Reads the log, or applies one change to it on the server (see server/ops.mjs),
-// for the account `userId`. It waits for Clerk and a session token first, so a
-// change made to the cached log before Clerk has loaded is sent once it has.
-// Resolves to { log, ... } as the server returns it. Rejects with Unreachable
-// when the server can't be reached, and Refused when it answers with an error.
-async function sendLog(change, userId) {
-  if (navigator.onLine === false) throw new Unreachable(new Error("The browser is offline."));
-  let instance;
-  try { instance = await connectClerk(); } catch (error) { throw error instanceof AuthSetupError ? error : new Unreachable(error); }
-  // A change made to one account's log is never sent as another account.
-  if (!userId || instance.user?.id !== userId) throw new Error("The log's account isn't the one signed in.");
-  let token;
-  try { token = await instance.session?.getToken(); } catch (error) { throw new Unreachable(error); }
-  // Clerk still has the user, so a missing token means it couldn't refresh one.
-  if (!token) throw new Unreachable(new Error("No session token."));
-  let response;
-  try {
-    response = await fetch("/api/log", {
-      method: change ? "POST" : "GET",
-      headers: { Authorization: "Bearer " + token, ...(change && { "Content-Type": "application/json" }) },
-      body: change ? JSON.stringify(change) : undefined,
-      cache: "no-store",
-      signal: AbortSignal.timeout?.(REQUEST_TIMEOUT)
-    });
-    // A redirect comes from a network that wants a sign-in of its own, as some Wi-Fi does.
-    if (response.ok && !response.redirected) return await response.json();
-  } catch (error) {
-    throw new Unreachable(error);
-  }
-  if (response.redirected) throw new Unreachable(new Error("The request was redirected."));
-  throw new Refused(response.status);
-}
-
-// Runs `task` once the requests before it have finished.
-function enqueue(task) {
-  const result = queue.then(task);
-  queue = result.catch(() => {});
-  return result;
-}
-
-const newId = () => crypto.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2);
+// sendLog loads Clerk through this, so it's set before anything is sent.
+setClerkLoader(connectClerk);
 
 // Reads this account's outbox again, in case another tab changed it.
 function loadOutbox() {
@@ -387,33 +211,6 @@ function saveFailed(change, done = null, kept = null, offer = null) {
     action: { label: "Try again", run: () => changeState(change, done, kept, offer) }
   }).target = changeTarget(change);
 }
-
-// What a change was, for a message: "the weigh-in for Nov 23".
-function changeName(change) {
-  const day = validDate(change.date) ? " for " + prettyDate(change.date) : "";
-  switch (change.op) {
-    case "save-weight":
-    case "update-weight": return "the weigh-in" + day;
-    case "delete-weight": return "the deletion of the weigh-in" + day;
-    case "save-waist": return "the waist measurement" + day;
-    case "delete-waist": return "the deletion of the waist measurement" + day;
-    case "set-goal": return "your goal";
-    case "clear-goal": return "the removal of your goal";
-    case "set-height": return "your height";
-    case "set-units": return "your choice of units";
-    case "set-preferences": return "your choice of what the overview shows";
-    case "consent": return "your agreement to the health data policy";
-    default: return "a change";
-  }
-}
-
-// Whether the server turned a change down because the account hasn't agreed
-// to the health data policy (see needsConsent in server/ops.mjs). The change
-// waits for the agreement rather than being dropped.
-const lacksConsent = error => error instanceof Refused && error.status === 403;
-
-// Whether the server turned a change down for good, rather than failing for now.
-const turnedDown = error => error instanceof Refused && error.status >= 400 && error.status < 500 && ![401, 403, 408, 429].includes(error.status);
 
 // The server has no agreement for this account, as after the data was deleted
 // on another device, so the log on screen hasn't either. The consent step
@@ -601,10 +398,6 @@ function showLogStatus() {
   }));
 }
 
-function icon(name) {
-  return '<svg class="icon" aria-hidden="true"><use href="./icons.svg#' + name + '"></use></svg>';
-}
-
 function shortDate(date) {
   return date.slice(0, 4) === today.slice(0, 4) ? prettyDate(date) : prettyDate(date, "full");
 }
@@ -712,13 +505,6 @@ const logAge = () => dayOf(today) - dayOf(state.entries[0].date);
 // log where it has shown before, as after a break.
 const trendPending = () => "Your weekly trend " + (weeklyTrendShown(state.entries, today) ? "returns" : "shows") +
   " after " + RATE_MIN_ENTRIES + " weigh-ins over " + RATE_MIN_SPAN / 7 + " weeks.";
-
-// Body fat as shown, to 0.1 of a percent: "24.3%".
-const percent = value => oneDecimal(value) + "%";
-
-function signedPercent(change) {
-  return (change < 0 ? "−" : change > 0 ? "+" : "") + percent(Math.abs(change));
-}
 
 // Waists follow the height unit: centimeters, or inches for feet and inches.
 const waist = cm => formatWaist(cm, state.units.height);
@@ -852,12 +638,6 @@ function setRate(id, text, empty = false) {
   $(id).classList.toggle("is-empty", empty);
 }
 
-function duration(days) {
-  if (days < 14) return days + (days === 1 ? " day" : " days");
-  if (days < 63) return "about " + Math.round(days / 7) + " weeks";
-  return "about " + Math.round(days / 30.44) + " months";
-}
-
 // When a row of the forecast is due. `soon` adds how long until then, as for
 // the next milestone: "Nov 26 · in 2 days".
 function expected(row, soon = false) {
@@ -954,10 +734,6 @@ function signedAmount(kg) {
   return (kg < 0 ? "−" : kg > 0 ? "+" : "") + amount(kg);
 }
 
-function daysAgo(days) {
-  return days === 0 ? "Today" : days === 1 ? "Yesterday" : days + " days ago";
-}
-
 // One label and value in a row of figures, styled like the facts. A null
 // value shows a quiet dash, read out as `missing`. A `quiet` value is a word
 // rather than a figure, such as "Steady", or a figure that isn't clear yet.
@@ -1038,22 +814,10 @@ function rateCell(rate) {
     '</span><span class="table-unit">' + name + '<span class="long-label">/wk</span></span>';
 }
 
-const rateSign = perWeek => perWeek < 0 ? "−" : perWeek > 0 ? "+" : "";
-
-// Marks a weekly trend that isn't clear yet in the tables.
-const UNCLEAR_MARK = '<span class="unclear-mark" aria-hidden="true">~</span><span class="sr-only">Not clear yet, about </span>';
-
-const escapeHtml = text => text.replace(/[&<>"']/g, char => "&#" + char.charCodeAt(0) + ";");
-
 // A table's date: the weekday this year, and shorter on phones.
 function dateCell(date) {
   return '<td><time datetime="' + date + '"><span class="long-label">' + (date.slice(0, 4) === today.slice(0, 4) ? prettyDate(date, "weekday") : prettyDate(date, "full")) +
     '</span><span class="short-label">' + shortDate(date) + "</span></time></td>";
-}
-
-// A quiet dash in a table, with what it means for screen readers.
-function dashCell(meaning) {
-  return '<span class="dash" aria-hidden="true">—</span><span class="sr-only">' + meaning + "</span>";
 }
 
 // A weigh-in's row, and its note on a row of its own underneath.
@@ -1173,19 +937,6 @@ function milestoneNote(indices) {
   }
   if (goal) parts.push("your goal of " + weight(progress.goal));
   return "Reached " + parts.join(steps.length > 1 ? ", and " : " and ") + ".";
-}
-
-const monthName = report => prettyDate(report.first, "month");
-
-// A run of months without weigh-ins, newest first, as one line. `before` is
-// the month with weigh-ins that came before them.
-function gapText(run, before) {
-  if (run[0].partial) return run.length === 1 ? "No weigh-ins yet in " + monthName(run[0]) + "." : "No weigh-ins since " + monthName(before) + ".";
-  if (run.length === 1) return "No weigh-ins in " + monthName(run[0]) + ".";
-  const [newest, oldest] = [run[0], run.at(-1)];
-  // The year once, unless the run crosses into a new one.
-  const from = newest.first.slice(0, 4) === oldest.first.slice(0, 4) ? prettyDate(oldest.first, "monthName") : monthName(oldest);
-  return "No weigh-ins " + (run.length === 2 ? "in " + from + " and " : "from " + from + " to ") + monthName(newest) + ".";
 }
 
 function monthItem(report) {
@@ -1563,7 +1314,7 @@ function beginSession(id, email, confirmed) {
   state = saved = null;
   cachedAt = null;
   cacheUpdating = false;
-  queue = Promise.resolve();
+  resetQueue();
   loadOutbox();
   return session;
 }
@@ -2060,10 +1811,6 @@ function applyUnits() {
   }
 }
 
-const unitNames = { kg: "kilograms", lb: "pounds", st: "stones and pounds", cm: "centimeters", ft: "feet and inches" };
-// Height and waist share a unit, so either switch changes both.
-const lengthMessage = choice => choice === "ft" ? "Height now shows in feet and inches, and waist in inches." : "Height and waist now show in centimeters.";
-
 function changeUnits(units, message) {
   if (units.weight === state.units.weight && units.height === state.units.height) return;
   changeState({ op: "set-units", units }, () => notify(message));
@@ -2222,13 +1969,8 @@ function previewFat() {
 // Reminders are push notifications (see sw.js and server/reminders.mjs). The
 // hour and time zone belong to the account; each device that turns reminders
 // on adds its own push subscription.
-const hourFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const hourLabel = hour => hourFormat.format(new Date(2026, 0, 1, hour));
 const deviceZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
-// "America/New_York" reads as "New York".
-const zoneName = zone => zone.split("/").at(-1).replaceAll("_", " ");
 const onThisDevice = () => Boolean(deviceEndpoint && state.reminder?.devices.includes(deviceEndpoint));
-const devicesText = count => count === 1 ? "1 other device" : count + " other devices";
 
 function showReminder() {
   const reminder = state.reminder;
@@ -2436,7 +2178,6 @@ const loadImporters = () => importLoading ??= import("./importers.mjs").then(lib
   importLoading = null;
   throw error;
 });
-const count = (number, one, many = one + "s") => number.toLocaleString("en-US") + " " + (number === 1 ? one : many);
 
 // Stops reading a file, and closes the panel.
 function cancelImport() {
@@ -2504,8 +2245,6 @@ function resolveImporting() {
   return { resolved: job.resolved, preview: job.resolved.ready ? importLib.previewImport(job.resolved.rows, state.entries) : null };
 }
 
-const unitWords = { kg: "kilograms", lb: "pounds", st: "stones and pounds", mixed: "kilograms and pounds, as each row says" };
-
 function listOf(id, lines) {
   $(id).replaceChildren(...lines.map(text => {
     const item = document.createElement("li");
@@ -2537,8 +2276,6 @@ function importGroup(head, examples, describe, more = 0) {
 }
 // The first few of `rows`, for importGroup.
 const firstOf = (head, rows, describe) => importGroup(head, rows.slice(0, IMPORT_EXAMPLES), describe, rows.length - IMPORT_EXAMPLES);
-
-const noted = row => row.note ? " · “" + row.note + "”" : "";
 
 // The Import section: the line after the last import, the panel for a file,
 // and the recent imports. Every value from a file goes in as text.
@@ -3112,7 +2849,7 @@ function deleteWithUndo(change, message, restored, back) {
     duration: UNDO_DURATION,
     run: () => {
       if (!state || account?.id !== userId) return null;
-      toastReturn = back;
+      setToastReturn(back);
       return changeState(inverse, () => notify(restored));
     }
   };
@@ -3703,22 +3440,7 @@ document.querySelector(".wordmark").addEventListener("click", event => { if (!st
 $("auth-retry").addEventListener("click", () => location.reload());
 $("log-retry").addEventListener("click", () => { if (clerk?.user) openLog(clerk.user); });
 // The toast holds still while the mouse is over it or focus is in it.
-$("toast").addEventListener("pointerenter", event => {
-  if (event.pointerType !== "mouse") return;
-  toastHover = true;
-  clearTimeout(toastTimer);
-});
-$("toast").addEventListener("pointerleave", event => {
-  if (event.pointerType !== "mouse") return;
-  toastHover = false;
-  startToastTimer();
-});
-$("toast").addEventListener("focusin", event => {
-  if (!$("toast").contains(event.relatedTarget)) toastReturn = event.relatedTarget;
-  clearTimeout(toastTimer);
-});
-// Once focus has settled somewhere else.
-$("toast").addEventListener("focusout", () => setTimeout(startToastTimer));
+watchToast();
 // Coming back to the tab, or back online, sends what's waiting on this device
 // and picks up changes made elsewhere. iOS has no Background Sync, so the page
 // does this itself.
