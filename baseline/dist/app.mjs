@@ -65,6 +65,7 @@ let editingDate = null;
 let autoFill = true; // The log form shows the weigh-in on its date until the user types in it.
 let entryEdits = 0; // Counts what's typed into the log form, so a save that's answered later doesn't refill it.
 let sheetAutoFill = true; // The log sheet shows today's weigh-in until the user types in it.
+let sheetReturn = null; // What had focus as the log sheet opened, to return to as it closes.
 let sheetEdits = 0; // Counts what's typed into the log sheet, as entryEdits does for the form.
 let fieldUnits = null; // The units the inputs are set up for, which follow state.units.
 let worker = null; // The service worker's registration, which receives reminders. Null until it's ready or where there is none.
@@ -1783,6 +1784,7 @@ function openSheet(focus = "sheet-weight") {
   syncDay();
   const sheet = $("log-sheet");
   if (!sheet.open) {
+    sheetReturn = document.activeElement;
     fitSheet();
     window.visualViewport?.addEventListener("resize", fitSheet);
     window.visualViewport?.addEventListener("scroll", fitSheet);
@@ -3231,7 +3233,21 @@ $("log-sheet").addEventListener("close", () => {
   window.visualViewport?.removeEventListener("resize", fitSheet);
   window.visualViewport?.removeEventListener("scroll", fitSheet);
   $("log-sheet").classList.remove("over-keyboard");
+  returnFromSheet();
 });
+
+// The log bar hides while a dialog is open or a field has focus, so the
+// browser can't put focus back on it as the sheet closes: focus stays in the
+// closed sheet, then drops to the page. It goes back to what opened the sheet,
+// unless something else has taken it since.
+function returnFromSheet() {
+  const opener = sheetReturn;
+  sheetReturn = null;
+  const active = document.activeElement;
+  if (!opener?.isConnected || opener === document.body || active && active !== document.body && !$("log-sheet").contains(active)) return;
+  active?.blur();
+  if (opener.checkVisibility()) opener.focus({ preventScroll: true });
+}
 
 // A word when a weigh-in carries the average past a milestone. Needs an average
 // before the weigh-in too, so returning after a break doesn't count every milestone.
