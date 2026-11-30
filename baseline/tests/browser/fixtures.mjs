@@ -2,6 +2,7 @@ import { test as base, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { createHandler } from "../../../server/api.mjs";
 import { ConsentRequired, needsConsent } from "../../../server/ops.mjs";
+import { outboxKeyFor } from "../../dist/account.mjs";
 import { CONSENT_VERSION, applyOp, hasConsent, normalizeState } from "../../dist/model.mjs";
 
 // The time the page and the API both take as now: noon in New York on a Monday.
@@ -79,8 +80,49 @@ export const test = base.extend({
     page.on("pageerror", error => problems.errors.push(error.message));
     page.on("console", message => { if (message.type() === "error") problems.consoleErrors.push(message.text()); });
     await use(page);
+  },
+
+  // Takes the browser offline and back. context.setOffline(true) alone makes
+  // navigator.onLine false, but routed requests are still answered, and with
+  // service workers blocked a reload fails. So while offline, /api/log fails
+  // as with no connection, and the page's own files come from the copy kept
+  // on the last load online, as sw.js would serve them.
+  network: async ({ page }, use) => {
+    const context = page.context();
+    let offline = false;
+    const copies = new Map(); // The page's files as last served online, by URL.
+    await context.route(url => url.hostname === "127.0.0.1" && !url.pathname.startsWith("/api/"), async route => {
+      const request = route.request();
+      if (request.method() !== "GET") return route.fallback();
+      if (offline) {
+        const copy = copies.get(request.url());
+        return copy ? route.fulfill(copy) : route.abort("internetdisconnected");
+      }
+      const response = await route.fetch();
+      const copy = { status: response.status(), headers: response.headers(), body: await response.body() };
+      if (response.ok()) copies.set(request.url(), copy);
+      return route.fulfill(copy);
+    });
+    // Added after the page's route to the API, so it runs first.
+    await context.route("**/api/log", route => offline ? route.abort("internetdisconnected") : route.fallback());
+    await use({
+      async offline() {
+        offline = true;
+        await context.setOffline(true);
+      },
+      // The page's `online` event fires once the browser is back, and by then
+      // requests get through.
+      async online() {
+        offline = false;
+        await context.setOffline(false);
+      }
+    });
   }
 });
+
+// The changes waiting on this device for the server, as account.mjs keeps
+// them in localStorage: [{ id, change }], oldest first.
+export const outbox = page => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.changes ?? [], outboxKeyFor(USER_ID));
 
 // The CSP violations the page has seen since it last loaded.
 export const violations = page => page.evaluate(() => window.__cspViolations);
