@@ -1,0 +1,171 @@
+import AxeBuilder from "@axe-core/playwright";
+import { fileURLToPath } from "node:url";
+import { outboxKeyFor } from "../../dist/account.mjs";
+import { CONSENT_VERSION } from "../../dist/model.mjs";
+import { USER_ID, expect, seededLog, test } from "./fixtures.mjs";
+
+// An automated accessibility scan with axe, of every screen and dialog in the
+// light and the dark theme, at phone and desktop widths, and a check that no
+// view scrolls sideways. axe's WCAG 2.0, 2.1 and 2.2 A and AA rules all run:
+// none is turned off and no element is left out.
+//
+// It sets each width itself, so only the desktop project runs it (see
+// playwright.config.mjs).
+
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const THEMES = ["light", "dark"];
+const WIDTHS = [360, 390, 1280];
+// The widths the dialogs are scanned at: the narrowest phone, and a desktop.
+const DIALOG_WIDTHS = [360, 1280];
+const HEIGHT = { 360: 780, 390: 844, 1280: 800 };
+const THEME_KEY = "baseline.theme.v1"; // As theme.js keeps the choice.
+const IMPORT_FILE = fileURLToPath(new URL("../fixtures/libra-weights.csv", import.meta.url));
+
+const VIEWS = [
+  ["Overview", "#overview", "#overview-view"],
+  ["Log", "#weight-log", "#entries"],
+  ["Settings", "#settings", "#settings-view"],
+  ["Your data", "#your-data", "#data-view"]
+];
+
+// A log that has agreed to the policy and hasn't started, so the first-run
+// screen shows.
+const agreedOnly = { consent: { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" } };
+
+// Opens the page in `theme` at `width` px: the theme is chosen in
+// localStorage before theme.js runs, as the theme button leaves it.
+async function open(page, { theme, width, hash = "" }) {
+  await page.setViewportSize({ width, height: HEIGHT[width] });
+  await page.addInitScript(([key, value]) => {
+    try { localStorage.setItem(key, value); } catch { /* The test then fails on the theme check. */ }
+  }, [THEME_KEY, theme]);
+  await page.goto("/" + hash);
+}
+
+// The theme showing is the one asked for, so a dark run can't scan the light theme.
+async function expectTheme(page, theme) {
+  expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
+  expect(await page.evaluate(() => document.querySelector('meta[name="color-scheme"]').content)).toBe(theme);
+}
+
+// Waits for running animations, such as the sheet sliding in, to end, so
+// colors and positions are final when axe reads them. One that never ends,
+// like a spinner, isn't waited for.
+const settle = page => page.evaluate(() => Promise.all(document.getAnimations()
+  .filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity)
+  .map(animation => animation.finished.catch(() => {}))));
+
+// axe's violations, each with the elements it found, so a failure says where.
+async function scan(page) {
+  await settle(page);
+  const { violations } = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  return violations.map(violation => ({
+    rule: violation.id,
+    impact: violation.impact,
+    help: violation.help,
+    nodes: violation.nodes.map(node => node.target.join(" "))
+  }));
+}
+
+// Nothing is wider than the window.
+const expectNoSideScroll = async page => {
+  const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth
+  }));
+  expect(scrollWidth, "the page scrolls sideways").toBeLessThanOrEqual(clientWidth);
+};
+
+// The scan itself works: a button with no name, added to the page, is found.
+// Without this, a scan that ran no rules would pass every test below.
+test("the scan finds a planted violation", async ({ page }) => {
+  await open(page, { theme: "light", width: 1280 });
+  await expect(page.locator("#consent")).toBeVisible();
+  await page.evaluate(() => {
+    const button = document.createElement("button");
+    button.id = "planted";
+    document.getElementById("consent").append(button);
+  });
+  expect(await scan(page)).toContainEqual(expect.objectContaining({ rule: "button-name", nodes: ["#planted"] }));
+});
+
+for (const theme of THEMES) {
+  test.describe(theme + " theme", () => {
+    for (const width of WIDTHS) {
+      test.describe(width + " px", () => {
+        test("the consent step", async ({ page }) => {
+          await open(page, { theme, width });
+          await expect(page.locator("#consent")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        test("the first-run screen", async ({ page, store }) => {
+          store.seed(USER_ID, agreedOnly);
+          await open(page, { theme, width });
+          await expect(page.locator("#first-run")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        for (const [name, hash, view] of VIEWS) {
+          test(name, async ({ page, store }) => {
+            store.seed(USER_ID, seededLog(30));
+            await open(page, { theme, width, hash });
+            await expect(page.locator(view)).toBeVisible();
+            await expectTheme(page, theme);
+            expect(await scan(page)).toEqual([]);
+            await expectNoSideScroll(page);
+          });
+        }
+      });
+    }
+
+    // Each dialog, opened through its own button.
+    const DIALOGS = [
+      ["the log sheet", "#log-sheet", "#overview", async page => page.locator("#log-bar-button").click()],
+      ["the height dialog", "#profile-dialog", "#settings", async page => page.locator("#height-label").click()],
+      ["the goal dialog", "#goal-dialog", "#overview", async page => page.locator("#goal-label").click()],
+      ["the waist dialog", "#waist-dialog", "#overview", async page => page.locator("#fat-label").click()],
+      ["the reminder dialog", "#reminder-dialog", "#settings", async page => page.locator("#reminder-label").click()],
+      ["the edit dialog", "#edit-dialog", "#weight-log", async page => page.locator("#entry-table button[data-edit]").first().click()],
+      ["the delete dialog", "#erase-dialog", "#your-data", async page => page.locator("#delete-data").click()],
+      ["the sign-out dialog", "#sign-out-dialog", "#settings", async page => {
+        // Signing out asks first only when changes are waiting to sync, as
+        // another tab can leave them. The outbox is read on the click.
+        await page.evaluate(([key, userId]) => {
+          localStorage.setItem(key, JSON.stringify({ userId, changes: [{ id: "waiting", change: { op: "save-weight", date: "2026-12-13", weight: 79.9 } }] }));
+        }, [outboxKeyFor(USER_ID), USER_ID]);
+        await page.locator("#sign-out").click();
+      }],
+      ["the undo-import dialog", "#undo-import-dialog", "#your-data", async page => {
+        // An import, as data.spec.mjs makes one, lists its Undo import.
+        await page.locator("#import-file").setInputFiles(IMPORT_FILE);
+        await expect(page.locator("#import-submit")).toBeEnabled();
+        await page.locator("#import-submit").click();
+        await page.locator("#import-list [data-undo-import]").first().click();
+      }]
+    ];
+
+    for (const width of DIALOG_WIDTHS) {
+      test.describe(width + " px", () => {
+        for (const [name, dialog, hash, openDialog] of DIALOGS) {
+          test(name, async ({ page, store }) => {
+            // The log bar that opens the sheet shows only on narrow screens.
+            test.skip(dialog === "#log-sheet" && width > 860, "The log sheet opens from the phone's log bar.");
+            store.seed(USER_ID, seededLog(30));
+            await open(page, { theme, width, hash });
+            await expect(page.locator(VIEWS.find(([, viewHash]) => viewHash === hash)[2])).toBeVisible();
+            await openDialog(page);
+            await expect(page.locator(dialog)).toBeVisible();
+            await expect(page.locator(dialog)).toHaveAttribute("open", "");
+            await expectTheme(page, theme);
+            expect(await scan(page)).toEqual([]);
+          });
+        }
+      });
+    }
+  });
+}

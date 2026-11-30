@@ -65,6 +65,7 @@ let editingDate = null;
 let autoFill = true; // The log form shows the weigh-in on its date until the user types in it.
 let entryEdits = 0; // Counts what's typed into the log form, so a save that's answered later doesn't refill it.
 let sheetAutoFill = true; // The log sheet shows today's weigh-in until the user types in it.
+let sheetReturn = null; // What had focus as the log sheet opened, to return to as it closes.
 let sheetEdits = 0; // Counts what's typed into the log sheet, as entryEdits does for the form.
 let fieldUnits = null; // The units the inputs are set up for, which follow state.units.
 let worker = null; // The service worker's registration, which receives reminders. Null until it's ready or where there is none.
@@ -83,7 +84,9 @@ const UNDO_DURATION = 8000;
 let toast = null; // What the toast shows: { error, duration, acting, target }. Null while it's closed.
 let toastTimer;
 let toastHover = false;
-let toastReturn = null; // Where focus was before it moved into the toast.
+// Where focus was before it moved into the toast. After Undo, a function
+// that finds where it goes instead: the row or goal put back (see deleteWithUndo).
+let toastReturn = null;
 
 // `action` is { label, run }. While `run` is working its button does nothing,
 // and once it's done the toast closes, unless `run` showed a message of its own.
@@ -138,9 +141,55 @@ function closeToast() {
 }
 
 function returnFocus() {
-  const target = toastReturn?.isConnected && toastReturn.checkVisibility?.() !== false ? toastReturn : $("main").hidden ? $("auth") : $("main");
+  const back = typeof toastReturn === "function" ? toastReturn() : toastReturn;
+  const target = back?.isConnected && back.checkVisibility?.() !== false ? back : $("main").hidden ? $("auth") : $("main");
   target.focus({ preventScroll: true });
 }
+
+// Whether focus has been lost: it's on the body, or on an element that has
+// gone from the page or is hidden, as when a dialog's opener goes with a change.
+function focusLost() {
+  const active = document.activeElement;
+  return !active || active === document.body || !active.isConnected || !active.checkVisibility();
+}
+
+// The first of `elements` that's on the page and showing.
+const firstShown = elements => elements.find(element => element?.isConnected && element.checkVisibility()) ?? null;
+
+// Puts focus on the first of `elements` that's showing, but only once it has
+// been lost, so it never moves from where the user has since put it.
+function refocus(elements) {
+  if (focusLost()) firstShown(elements)?.focus({ preventScroll: true });
+}
+
+// The pencil of `date`'s row in `table`, found by `attribute` (data-edit or
+// data-waist-edit). If that row isn't shown, the pencil of the row that took
+// its place: the next older one, or else the newer one before it. Null when
+// the table shows no rows. Rows go newest first.
+function rowButton(table, attribute, date) {
+  const buttons = [...table.querySelectorAll("button[" + attribute + "]")].filter(button => button.checkVisibility());
+  const day = button => button.getAttribute(attribute);
+  return buttons.find(button => day(button) === date) ?? buttons.find(button => day(button) < date) ?? buttons.findLast(button => day(button) > date) ?? null;
+}
+
+// Rebuilding a table's rows removes the pencil that has focus, as when a
+// dialog opened from it closes and the table shows the change. Focus then
+// goes to the same row's pencil, or if the row has gone, the one that took
+// its place (see rowButton), or else the first of `fallback()` that's
+// showing, so it doesn't drop to the top of the page.
+function rebuildRows(table, attribute, rebuild, fallback) {
+  const active = document.activeElement;
+  const date = active?.localName === "button" && table.contains(active) ? active.getAttribute(attribute) : null;
+  rebuild();
+  if (date !== null && !active.isConnected) refocus([rowButton(table, attribute, date), ...fallback()]);
+}
+
+// Where focus goes when the entries or the waist measurements have no row to take it.
+const entriesFallback = () => [$("table-empty"), $("main")];
+const waistFallback = () => [...$("body-fat").querySelectorAll("[data-waist]"), $("main")];
+// The goal's controls, for focus once the button that opened the goal dialog
+// has gone, as Edit goal goes with the forecast.
+const goalControls = () => [$("goal-label"), ...document.querySelectorAll("[data-goal]"), $("main")];
 
 function startToastTimer() {
   clearTimeout(toastTimer);
@@ -1034,12 +1083,14 @@ function showTable(isLog) {
   $("view-log").hidden = isLog || !total;
   $("action-heading").hidden = !total;
   const table = $("entry-table");
-  for (const body of [...table.tBodies]) body.remove();
   const groups = isLog ? groupByMonth(rows) : [{ month: null, rows }];
-  table.insertAdjacentHTML("beforeend", groups.map(group => "<tbody>" +
-    (group.month ? '<tr class="month-row"><th scope="rowgroup" colspan="5">' + prettyDate(group.month + "-01", "month") + "</th></tr>" : "") +
-    group.rows.map(entryRows).join("") + "</tbody>").join(""));
   $("table-empty").hidden = total > 0;
+  rebuildRows(table, "data-edit", () => {
+    for (const body of [...table.tBodies]) body.remove();
+    table.insertAdjacentHTML("beforeend", groups.map(group => "<tbody>" +
+      (group.month ? '<tr class="month-row"><th scope="rowgroup" colspan="5">' + prettyDate(group.month + "-01", "month") + "</th></tr>" : "") +
+      group.rows.map(entryRows).join("") + "</tbody>").join(""));
+  }, entriesFallback);
   $("pagination").hidden = !isLog || pages <= 1;
   $("page-count").textContent = "Page " + (page + 1) + " of " + pages;
   $("prev-page").disabled = page === 0;
@@ -1082,11 +1133,11 @@ function showWaistRows() {
   const rows = [...fat].reverse();
   const shown = allWaists ? rows : rows.slice(0, WAIST_ROWS);
   $("waist-table-wrap").hidden = !rows.length;
-  $("waist-rows").innerHTML = shown.map(point => '<tr data-waist-edit="' + point.date + '">' + dateCell(point.date) +
+  rebuildRows($("waist-rows"), "data-waist-edit", () => { $("waist-rows").innerHTML = shown.map(point => '<tr data-waist-edit="' + point.date + '">' + dateCell(point.date) +
     '<td class="num">' + waistParts(point.waist, state.units.height).map(([number, name]) => number + '<span class="table-unit">' + name + "</span>").join("") + "</td>" +
     '<td class="num">' + (point.weight === null ? dashCell("No weigh-ins in the 10 days up to it") : weightCell(point.weight)) + "</td>" +
     '<td class="num fat-cell">' + (point.bodyFat === null ? dashCell("No estimate") : percent(point.bodyFat)) + "</td>" +
-    '<td class="row-action"><button type="button" class="icon-button" data-waist-edit="' + point.date + '" aria-label="Edit waist measurement for ' + prettyDate(point.date, "full") + '">' + icon("pencil") + "</button></td></tr>").join("");
+    '<td class="row-action"><button type="button" class="icon-button" data-waist-edit="' + point.date + '" aria-label="Edit waist measurement for ' + prettyDate(point.date, "full") + '">' + icon("pencil") + "</button></td></tr>").join(""); }, waistFallback);
   const more = $("waist-more");
   more.hidden = rows.length <= WAIST_ROWS;
   more.textContent = allWaists ? "Show fewer" : "Show all " + rows.length;
@@ -1783,6 +1834,7 @@ function openSheet(focus = "sheet-weight") {
   syncDay();
   const sheet = $("log-sheet");
   if (!sheet.open) {
+    sheetReturn = document.activeElement;
     fitSheet();
     window.visualViewport?.addEventListener("resize", fitSheet);
     window.visualViewport?.addEventListener("scroll", fitSheet);
@@ -3049,14 +3101,20 @@ const offered = offer => offer ? { action: offer, duration: offer.duration ?? OF
 // the change that puts back what was there, built from the log on screen just
 // before (see inverseOf in model.mjs). It's sent like any other change, so it
 // works however far the deletion has got, offline included. Deleting the whole
-// log or the account, and turning reminders off, have no Undo.
-function deleteWithUndo(change, message, restored) {
+// log or the account, and turning reminders off, have no Undo. Once Undo
+// has put it back, focus goes from the toast to what `back()` returns, such
+// as the restored row's pencil.
+function deleteWithUndo(change, message, restored, back) {
   const inverse = inverseOf(change, state);
   const userId = account.id;
   const offer = inverse && {
     label: "Undo",
     duration: UNDO_DURATION,
-    run: () => state && account?.id === userId ? changeState(inverse, () => notify(restored)) : null
+    run: () => {
+      if (!state || account?.id !== userId) return null;
+      toastReturn = back;
+      return changeState(inverse, () => notify(restored));
+    }
   };
   changeState(change, () => notify(message, offered(offer)), null, offer);
 }
@@ -3231,7 +3289,21 @@ $("log-sheet").addEventListener("close", () => {
   window.visualViewport?.removeEventListener("resize", fitSheet);
   window.visualViewport?.removeEventListener("scroll", fitSheet);
   $("log-sheet").classList.remove("over-keyboard");
+  returnFromSheet();
 });
+
+// The log bar hides while a dialog is open or a field has focus, so the
+// browser can't put focus back on it as the sheet closes: focus stays in the
+// closed sheet, then drops to the page. It goes back to what opened the sheet,
+// unless something else has taken it since.
+function returnFromSheet() {
+  const opener = sheetReturn;
+  sheetReturn = null;
+  const active = document.activeElement;
+  if (!opener?.isConnected || opener === document.body || active && active !== document.body && !$("log-sheet").contains(active)) return;
+  active?.blur();
+  if (opener.checkVisibility()) opener.focus({ preventScroll: true });
+}
 
 // A word when a weigh-in carries the average past a milestone. Needs an average
 // before the weigh-in too, so returning after a break doesn't count every milestone.
@@ -3310,7 +3382,9 @@ $("keep-goal").addEventListener("click", () => {
 });
 $("confirm-clear-goal").addEventListener("click", () => {
   $("goal-dialog").close();
-  deleteWithUndo({ op: "clear-goal" }, "Goal removed.", "Goal restored.");
+  deleteWithUndo({ op: "clear-goal" }, "Goal removed.", "Goal restored.", () => firstShown(goalControls()));
+  // Edit goal goes with the forecast, so focus may have gone with it.
+  refocus(goalControls());
 });
 for (const button of document.querySelectorAll("[data-reminder]")) button.addEventListener("click", openReminder);
 // Reminders change which devices the server sends to, so they need a
@@ -3414,7 +3488,7 @@ $("keep-waist").addEventListener("click", () => {
 $("confirm-waist-delete").addEventListener("click", () => {
   const date = deletingWaist;
   $("waist-dialog").close();
-  deleteWithUndo({ op: "delete-waist", date }, "Waist measurement deleted.", "Waist measurement restored.");
+  deleteWithUndo({ op: "delete-waist", date }, "Waist measurement deleted.", "Waist measurement restored.", () => rowButton($("waist-rows"), "data-waist-edit", date));
 });
 $("waist-dialog").addEventListener("close", () => { deletingWaist = null; });
 $("profile-form").addEventListener("submit", event => {
@@ -3477,7 +3551,7 @@ $("keep-entry").addEventListener("click", () => {
 $("confirm-delete").addEventListener("click", () => {
   const date = editingDate;
   $("edit-dialog").close();
-  deleteWithUndo({ op: "delete-weight", date }, "Weigh-in deleted.", "Weigh-in restored.");
+  deleteWithUndo({ op: "delete-weight", date }, "Weigh-in deleted.", "Weigh-in restored.", () => rowButton($("entry-table"), "data-edit", date));
 });
 $("edit-dialog").addEventListener("close", () => {
   editingDate = null;

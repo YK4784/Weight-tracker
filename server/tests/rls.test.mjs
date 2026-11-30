@@ -3,7 +3,7 @@ import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test, { after, before } from "node:test";
 import { parseEnv } from "node:util";
-import { neon } from "@neondatabase/serverless";
+import { neon, neonConfig } from "@neondatabase/serverless";
 import { CONSENT_VERSION, dateOf, dayOf } from "../../baseline/dist/model.mjs";
 import { parseOp } from "../ops.mjs";
 import { sendReminders } from "../reminders.mjs";
@@ -12,15 +12,30 @@ import { createStore } from "../store.mjs";
 // Proves the row-level security in schema.mjs against a real Neon database.
 // It runs only when TEST_DATABASE_URL is set to the owner's connection string
 // for a Neon branch, best a schema-only one (see README.md, "Check row-level
-// security on a branch"), and is skipped otherwise. Never point it at the
-// production database: it creates a role, and adds and deletes rows.
+// security on a branch"), or for the local Postgres in docker-compose.rls.yml,
+// and is skipped otherwise. Never point it at the production database: it
+// creates a role, and adds and deletes rows. With RLS_TESTS_REQUIRED=1, as in
+// CI, a missing TEST_DATABASE_URL fails the file instead of skipping it.
 //
 // It makes its own login role, baseline_rls_test, with the same grants as
 // baseline_app in README.md, and drops it afterwards. To test a role you made
 // yourself instead, set TEST_DATABASE_URL_APP to its connection string.
 const OWNER_URL = process.env.TEST_DATABASE_URL;
 const GIVEN_APP_URL = process.env.TEST_DATABASE_URL_APP;
+if (!OWNER_URL && process.env.RLS_TESTS_REQUIRED === "1") {
+  throw new Error("RLS_TESTS_REQUIRED=1 is set but TEST_DATABASE_URL isn't, so the row-level security tests can't run. Set TEST_DATABASE_URL (see README.md, \"Check row-level security on a branch\").");
+}
 const skip = !OWNER_URL && "set TEST_DATABASE_URL to a Neon branch's connection string to run it (see README.md)";
+
+// The host db.localtest.me means the local Postgres behind local-neon-http-proxy
+// (docker-compose.rls.yml, and the rls job in CI). The driver then sends its
+// queries to the proxy on 127.0.0.1, since db.localtest.me resolves to ::1 on
+// some machines. Any other host keeps Neon's own endpoint.
+const LOCAL_HOST = "db.localtest.me";
+const LOCAL_PROXY = "http://127.0.0.1:" + (process.env.NEON_LOCAL_PROXY_PORT || "4444") + "/sql";
+if (OWNER_URL && new URL(OWNER_URL).hostname === LOCAL_HOST) {
+  neonConfig.fetchEndpoint = host => host === LOCAL_HOST ? LOCAL_PROXY : `https://${host}/sql`;
+}
 
 const TABLES = ["profiles", "weigh_ins", "waist_measurements", "push_subscriptions", "import_batches"];
 const ROLE = "baseline_rls_test";

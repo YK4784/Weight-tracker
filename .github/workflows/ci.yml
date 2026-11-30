@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run before it.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: npm test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The importer tests read zips through Node's web streams, which
+        # match the browsers' only from Node 24: on 22, pipes read the whole
+        # file ahead, and on 20, a bad zip fails with an Error, not a TypeError.
+        node: [24.x, 26.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  browser:
+    name: Browser smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+  rls:
+    name: Row-level security tests
+    runs-on: ubuntu-latest
+    # A disposable Postgres behind Neon's HTTP proxy, the same two pinned images
+    # as docker-compose.rls.yml. They never see real data or secrets.
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: main
+        options: >-
+          --health-cmd "pg_isready -U postgres -d main"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      neon-proxy:
+        image: ghcr.io/timowilhelm/local-neon-http-proxy@sha256:cd2ae14edf2feafbc3330492de5c80506f77274c3bd013154cdef697bdeb768a
+        env:
+          PG_CONNECTION_STRING: postgres://postgres:postgres@postgres:5432/main
+        ports:
+          - 4444:4444
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@db.localtest.me:5432/main
+      # Fails the run if the variable above goes missing, instead of skipping.
+      RLS_TESTS_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: npm
+      - run: npm ci
+      - name: Wait for the proxy
+        # On start, the proxy makes its own table in Postgres once, and goes on
+        # without it if Postgres wasn't up yet. Services start in no set order,
+        # but steps run only once Postgres is healthy, so a restart here makes
+        # sure the table is there. A second CREATE TABLE fails harmlessly.
+        run: |
+          docker restart "${{ job.services['neon-proxy'].id }}"
+          for attempt in $(seq 60); do
+            if curl -s -o /dev/null http://127.0.0.1:4444/; then exit 0; fi
+            sleep 1
+          done
+          echo "The Neon proxy didn't answer on port 4444 within 60 seconds." >&2
+          exit 1
+      - run: node --test server/tests/rls.test.mjs
