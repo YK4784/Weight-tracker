@@ -93,7 +93,7 @@ const DIALOGS = [
       }, [outboxKeyFor(USER_ID), USER_ID]);
       return page.locator("#sign-out");
     } },
-  { name: "the undo-import dialog", dialog: "#undo-import-dialog", hash: "#your-data", focus: "#undo-import-cancel",
+  { name: "the undo-import dialog", dialog: "#undo-import-dialog", hash: "#settings", focus: "#undo-import-cancel",
     opener: async page => {
       // An import, as data.spec.mjs makes one, lists its Undo import. The
       // file is chosen with setInputFiles, the one step the keyboard can't do.

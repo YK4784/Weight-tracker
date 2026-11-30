@@ -140,7 +140,7 @@ for (const theme of THEMES) {
         }, [outboxKeyFor(USER_ID), USER_ID]);
         await page.locator("#sign-out").click();
       }],
-      ["the undo-import dialog", "#undo-import-dialog", "#your-data", async page => {
+      ["the undo-import dialog", "#undo-import-dialog", "#settings", async page => {
         // An import, as data.spec.mjs makes one, lists its Undo import.
         await page.locator("#import-file").setInputFiles(IMPORT_FILE);
         await expect(page.locator("#import-submit")).toBeEnabled();

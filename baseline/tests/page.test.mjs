@@ -221,10 +221,15 @@ test("small controls get a 44px hit area, and removing the goal asks first", asy
   assert.match(goal, /<button class="button secondary" type="button" id="keep-goal">Keep goal<\/button><button class="button danger" type="button" id="confirm-clear-goal">Remove goal<\/button>/);
 });
 
-test("Import sits beside Download on Your data, reads files on the device, and asks before undoing", async () => {
+test("Import sits on Settings above Your data, reads files on the device, and asks before undoing", async () => {
   const importAt = page.indexOf('id="import"');
-  assert.ok(importAt > page.indexOf('id="data-view"') && importAt < page.indexOf('id="download-csv"'), "on Your data, next to Download");
-  assert.equal(page.slice(importAt, page.indexOf('id="download-csv"')).match(/<section\b/g)?.length, 1, "the next section is Download or delete");
+  assert.ok(importAt > page.indexOf('id="settings-view"') && importAt < page.indexOf('id="data-view"'), "on Settings, not Your data");
+  assert.ok(importAt > page.indexOf('id="show-title"') && importAt < page.indexOf('id="data-title"'), "between Show on overview and Your data");
+  assert.equal(page.slice(importAt, page.indexOf('id="data-title"')).match(/<section\b/g)?.length, 1, "the next section is Your data");
+  const yourData = page.slice(page.indexOf('id="data-view"'), page.indexOf('class="app-footer"'));
+  assert.doesNotMatch(yourData, /import weigh-ins|id="import/, "Your data no longer offers Import");
+  assert.match(yourData, /<dt>Files you import<\/dt>/, "but still says what happens to imported files");
+  assert.doesNotMatch(page.slice(page.indexOf('id="data-title"'), page.indexOf('id="account-title"')), /importing/, "the Your data row no longer lists importing");
   const importSection = section(page, "import");
   assert.match(importSection, /Bring in weigh-ins from a CSV file or another app’s export\. You’ll see what will change before anything is saved\./);
   assert.match(importSection, /<p class="import-hint">From Apple Health: in the Health app, tap your picture, then Export All Health Data\. Save export\.zip to Files, then choose it here\.<\/p>/);

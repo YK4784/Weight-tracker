@@ -1985,7 +1985,8 @@ function showReminder() {
 }
 
 // The settings page: units (see applyUnits), height, the reminder, what the
-// overview shows, your data and your account (see showAccount).
+// overview shows, Import (see showImport), your data and your account (see
+// showAccount).
 function showSettings() {
   const height = state.height;
   $("height-value").textContent = height ? heightParts(height, state.units.height).map(part => part.join(" ")).join(" ") : "Not set";
@@ -1994,6 +1995,7 @@ function showSettings() {
   $("height-label").setAttribute("aria-label", height ? "Edit height, currently " + spokenHeight(height, state.units.height) : "Add your height for BMI");
   showReminder();
   for (const input of document.querySelectorAll("[data-preference]")) input.checked = state.preferences[input.dataset.preference];
+  showImport();
 }
 
 // What each preference's checkbox says once its change is saved.
@@ -2149,10 +2151,9 @@ function showYourData() {
   $("delete-note").textContent = "Delete my data empties your log on every device and keeps your account." +
     (whole ? " Delete my account deletes your log, then your account." : "");
   showAgreement();
-  showImport();
 }
 
-// Import: weigh-ins from a file, in Your data. The file is read on this
+// Import: weigh-ins from a file, in Settings. The file is read on this
 // device, off the page's thread (import-worker.mjs), and only the weigh-ins
 // in it are sent. Before anything is saved, a preview compares them with the
 // log on screen (see importers.mjs). Importing adds weigh-ins only on dates
@@ -2231,7 +2232,7 @@ const showReadProgress = job => ({ read, total }) => {
 
 // Moves focus to the panel's heading, so a screen reader starts there.
 function focusImport() {
-  if (currentView() === "data" && !$("import-panel").hidden) $("import-file-name").focus({ preventScroll: true });
+  if (currentView() === "settings" && !$("import-panel").hidden) $("import-file-name").focus({ preventScroll: true });
 }
 
 // What the file holds, read with the user's answers, and how it compares with the log on screen.

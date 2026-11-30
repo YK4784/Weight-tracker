@@ -67,8 +67,13 @@ test.describe("importing a file", () => {
     const importedDates = preview.fresh.map(item => item.date);
     const last = preview.fresh.at(-1);
 
-    await page.goto("/#your-data");
-    await expect(page.locator("#data-view")).toBeVisible();
+    // Import is on the Settings page, and not on Your data.
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await expect(page.locator("#settings-view #import")).toHaveCount(1);
+    await expect(page.locator("#data-view #import")).toHaveCount(0);
+    await expect(page.locator("#import-choose")).toBeVisible();
+    await expect(page.locator("#import .import-hint")).toBeVisible();
     await expect(page.locator("#import-panel")).toBeHidden();
     await expect(page.locator("#import-recent")).toBeHidden();
 
@@ -125,8 +130,8 @@ test.describe("importing a file", () => {
     await expect.poll(async () => (await stored(store)).entries.find(entry => entry.date === edited.date)?.weight).toBe(edited.weight);
 
     // Undo goes through its dialog, and takes out only the weigh-ins still in the import.
-    await page.goto("/#your-data");
-    await expect(page.locator("#data-view")).toBeVisible();
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
     await page.locator('#import-list [data-undo-import="' + merge.batch + '"]').click();
     await expect(page.locator("#undo-import-dialog")).toBeVisible();
     await page.locator("#confirm-undo-import").click();
@@ -142,6 +147,78 @@ test.describe("importing a file", () => {
     await expect.poll(() => rowWeight(page, edited.date)).toBe(edited.weight);
     for (const item of preview.fresh.slice(0, -1)) await expect(row(page, item.date)).toHaveCount(0);
     for (const entry of seeded) await expect.poll(() => rowWeight(page, entry.date)).toBe(entry.weight);
+    await expectClean(page, problems);
+  });
+
+  test("reads Apple Health's export.zip from Settings, and imports its weigh-ins", async ({ page, store, changes, problems }) => {
+    // The zip holds this export.xml, so its weigh-ins are the ones the page should find.
+    const xml = await readFile(fileURLToPath(new URL("../fixtures/apple-health-export.xml", import.meta.url)));
+    const health = resolveImport(await readImportFiles([new File([xml], "export.xml")]), { today: TODAY, timeZone: "America/New_York", log: seeded.map(entry => entry.weight), accountUnit: "kg" });
+    expect(health.ready).toBe(true);
+    const fresh = previewImport(health.rows, seeded).fresh;
+    expect(fresh.length).toBeGreaterThan(1);
+
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles(fileURLToPath(new URL("../fixtures/apple-health-export.zip", import.meta.url)));
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-file-name")).toHaveText("apple-health-export.zip");
+    await expect(page.locator("#import-kind")).toBeVisible();
+    await expect(page.locator("#import-submit")).toBeEnabled();
+    expect(await numberIn(page.locator("#import-submit"))).toBe(fresh.length);
+
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(() => ops(changes, "merge-import").length).toBe(1);
+    const [merge] = ops(changes, "merge-import");
+    expect(merge).toEqual({ op: "merge-import", batch: expect.any(String), source: "apple-health", entries: importParts(fresh, 5000)[0] });
+    await expect(page.locator("#import-result")).toBeVisible();
+    await expect(page.locator("#import-list [data-undo-import]")).toHaveAttribute("data-undo-import", merge.batch);
+    expect((await stored(store)).imports).toEqual([expect.objectContaining({ id: merge.batch, source: "apple-health", count: fresh.length })]);
+    await expectClean(page, problems);
+  });
+
+  test("an import still reading when you leave Settings is there when you come back", async ({ page, problems }) => {
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    // The importer loads with the first file chosen. Holding it back keeps the
+    // file reading until the test lets it through.
+    let release;
+    const released = new Promise(resolve => { release = resolve; });
+    await page.route("**/importers.mjs", async route => {
+      await released;
+      await route.fallback();
+    });
+    await page.locator("#import-file").setInputFiles(fileURLToPath(new URL("../fixtures/" + FILE, import.meta.url)));
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-reading")).toBeVisible();
+    await expect(page.locator("#import-file-name")).toHaveText(FILE);
+
+    // Off to the overview, as a link there would go, and back.
+    await page.evaluate(() => { location.hash = "#overview"; });
+    await expect(page.locator("#overview-view")).toBeVisible();
+    await expect(page.locator("#settings-view")).toBeHidden();
+    await page.evaluate(() => { location.hash = "#settings"; });
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-reading")).toBeVisible();
+    await expect(page.locator("#import-progress")).toContainText("Reading");
+    await expect(page.locator("#import-file-name")).toHaveText(FILE);
+
+    // Once read, the preview shows, with focus on its heading.
+    release();
+    await expect(page.locator("#import-summary")).toBeVisible();
+    await expect(page.locator("#import-reading")).toBeHidden();
+    await expect(page.locator("#import-submit")).toBeEnabled();
+    expect(await numberIn(page.locator("#import-submit"))).toBe(preview.fresh.length);
+    await expect(page.locator("#import-file-name")).toBeFocused();
+
+    // Leaving again keeps the preview.
+    await page.evaluate(() => { location.hash = "#weight-log"; });
+    await expect(page.locator("#entries")).toBeVisible();
+    await page.evaluate(() => { location.hash = "#settings"; });
+    await expect(page.locator("#import-summary")).toBeVisible();
+    await expect(page.locator("#import-submit")).toBeEnabled();
     await expectClean(page, problems);
   });
 });
