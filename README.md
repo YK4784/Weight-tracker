@@ -325,7 +325,7 @@ Open [Baseline locally](http://127.0.0.1:4173/). `npm start` serves the page fro
 
 Run `npm run test:browser` for the browser smoke tests in `baseline/tests/browser/`. They open the real page in headless Chromium, on a desktop screen and a phone screen, served by `npm start` with the Content Security Policy enforced. A stand-in for Clerk signs in a test user, and `/api/log` is the real API over a log kept in memory, so they need no accounts, keys or database. They check a new account's consent step, first-run screen and first weigh-in, a month of weigh-ins on the overview and its chart, the copy of the log kept on the device, the phone's log bar, and that the overview, the log, Settings and Your data load without errors or CSP violations. Run `npx playwright install chromium` once first, adding `--with-deps` on a machine without Chromium's system libraries.
 
-GitHub Actions runs `npm test` on Node.js 20 and 22, and the browser smoke tests, on every push and pull request (see `.github/workflows/ci.yml`).
+GitHub Actions runs `npm test` on Node.js 24 and 26, and the browser smoke tests, on every push and pull request (see `.github/workflows/ci.yml`).
 
 ## Using the tracker
 
