@@ -1,0 +1,290 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { DELETE_WORD } from "../../../server/ops.mjs";
+import { LEGACY_STORAGE_KEY, LOG_LINK_KEY, logCacheKeyFor, outboxKeyFor, storageKeyFor } from "../../dist/account.mjs";
+import { importParts, previewImport, readImportFiles, resolveImport } from "../../dist/importers.mjs";
+import { CONSENT_VERSION, calculateTrend, normalizeState, prettyDate } from "../../dist/model.mjs";
+import { TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations } from "./fixtures.mjs";
+
+// The flows that bring in or remove many weigh-ins at once: an import, with
+// its preview and undo; a #log link, signed in and signed out; and deleting
+// the log. Elements are found by id, role and number, not by copy.
+
+// The log as the store has it now.
+const stored = async store => (await store.run(USER_ID)).log;
+
+const day = offset => new Date(Date.parse(TODAY) + offset * 86_400_000).toISOString().slice(0, 10);
+
+// The weight a row of the entry table shows for `date`.
+const row = (page, date) => page.locator('#entry-table tr[data-edit="' + date + '"]');
+const rowWeight = (page, date) => numberIn(row(page, date).locator(".entry-weight"));
+
+// No CSP violations, CSP reports, page errors or console errors.
+async function expectClean(page, problems) {
+  expect(await violations(page)).toEqual([]);
+  expect(problems.reports).toEqual([]);
+  expect(problems.errors).toEqual([]);
+  expect(problems.consoleErrors).toEqual([]);
+}
+
+const ops = (changes, op) => changes.filter(change => change.op === op);
+
+test.describe("importing a file", () => {
+  const FILE = "libra-weights.csv";
+  // A short log that ends before the file's first date, so every weigh-in in
+  // the file is new and the last of them becomes the latest weigh-in.
+  const log = {
+    started: true,
+    consent: { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" },
+    units: { weight: "kg", height: "cm" },
+    entries: [
+      { date: "2026-01-01", weight: 86.2 },
+      { date: "2026-01-02", weight: 86 },
+      { date: "2026-01-03", weight: 85.9 },
+      { date: "2026-01-04", weight: 85.7 }
+    ]
+  };
+  const seeded = normalizeState(log).entries;
+
+  // What the importer makes of the file, read as the page reads it: in the
+  // browser's time zone (see playwright.config.mjs), against the log.
+  let preview;
+  let sentEntries;
+  test.beforeAll(async () => {
+    const bytes = await readFile(fileURLToPath(new URL("../fixtures/" + FILE, import.meta.url)));
+    const file = await readImportFiles([new File([bytes], FILE)]);
+    const resolved = resolveImport(file, { today: TODAY, timeZone: "America/New_York", log: seeded.map(entry => entry.weight), accountUnit: "kg" });
+    preview = previewImport(resolved.rows, seeded);
+    [sentEntries] = importParts(preview.fresh, 5000);
+  });
+
+  test.beforeEach(async ({ store }) => store.seed(USER_ID, log));
+
+  test("shows a preview, merges the new dates, and undo removes only what wasn't edited since", async ({ page, store, changes, problems }) => {
+    expect(preview.fresh.length).toBeGreaterThan(1);
+    expect(preview.same).toEqual([]);
+    expect(preview.different).toEqual([]);
+    const importedDates = preview.fresh.map(item => item.date);
+    const last = preview.fresh.at(-1);
+
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-recent")).toBeHidden();
+
+    // The file is read in the import worker, which the CSP's worker-src allows,
+    // and not on the page, where the app reads it if the worker can't start.
+    const worker = page.waitForEvent("worker");
+    await page.locator("#import-file").setInputFiles(fileURLToPath(new URL("../fixtures/" + FILE, import.meta.url)));
+    expect(new URL((await worker).url()).pathname).toBe("/import-worker.mjs");
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-summary")).toBeVisible();
+    await expect(page.locator("#import-submit")).toBeEnabled();
+    // The new dates, counted on the button and in the preview's first group, and the range they span.
+    expect(await numberIn(page.locator("#import-submit"))).toBe(preview.fresh.length);
+    expect(await numberIn(page.locator("#import-groups .import-group-head").first())).toBe(preview.fresh.length);
+    await expect(page.locator("#import-range")).toContainText(prettyDate(preview.from, "full"));
+    await expect(page.locator("#import-range")).toContainText(prettyDate(preview.to, "full"));
+    // Nothing is sent before the import is confirmed.
+    expect(ops(changes, "merge-import")).toEqual([]);
+
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(() => ops(changes, "merge-import").length).toBe(1);
+    const [merge] = ops(changes, "merge-import");
+    expect(merge).toEqual({ op: "merge-import", batch: expect.any(String), source: "libra", entries: sentEntries });
+
+    // The store has the new dates, from Libra, and the log's own are unchanged.
+    const afterMerge = (await stored(store)).entries;
+    expect(afterMerge.filter(entry => importedDates.includes(entry.date)))
+      .toEqual(preview.fresh.map(item => ({ date: item.date, weight: item.weightKg, note: item.note, source: "libra" })));
+    expect(afterMerge.filter(entry => !importedDates.includes(entry.date))).toEqual(seeded);
+    expect((await stored(store)).imports).toEqual([expect.objectContaining({ id: merge.batch, source: "libra", count: importedDates.length })]);
+
+    // The recent imports list it, with its undo.
+    await expect(page.locator("#import-recent")).toBeVisible();
+    await expect(page.locator("#import-list [data-undo-import]")).toHaveCount(1);
+    await expect(page.locator("#import-list [data-undo-import]")).toHaveAttribute("data-undo-import", merge.batch);
+
+    // The overview's latest weigh-in and average are the file's.
+    await page.goto("/#overview");
+    await expect(page.locator("#hero")).toBeVisible();
+    await expect.poll(() => numberIn(page.locator("#weight-value"))).toBeCloseTo(last.weightKg, 1);
+    await expect.poll(() => numberIn(page.locator("#hero"))).toBeCloseTo(calculateTrend(afterMerge, TODAY).readings.at(-1).average, 1);
+
+    // The log has a row for each, and one of them is edited.
+    await page.goto("/#weight-log");
+    await expect(page.locator("#entries")).toBeVisible();
+    for (const item of preview.fresh) await expect.poll(() => rowWeight(page, item.date)).toBeCloseTo(item.weightKg, 1);
+    const edited = { date: last.date, weight: Math.round((last.weightKg - 0.4) * 10) / 10 };
+    await page.locator('#entry-table button[data-edit="' + edited.date + '"]').click();
+    await expect(page.locator("#edit-dialog")).toBeVisible();
+    await page.locator("#edit-weight").fill(String(edited.weight));
+    await page.locator("#edit-form [type=submit]").click();
+    await expect(page.locator("#edit-dialog")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).entries.find(entry => entry.date === edited.date)?.weight).toBe(edited.weight);
+
+    // Undo goes through its dialog, and takes out only the weigh-ins still in the import.
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    await page.locator('#import-list [data-undo-import="' + merge.batch + '"]').click();
+    await expect(page.locator("#undo-import-dialog")).toBeVisible();
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#undo-import-dialog")).toBeHidden();
+    await expect.poll(() => ops(changes, "undo-import")).toEqual([{ op: "undo-import", batch: merge.batch }]);
+    await expect.poll(async () => (await stored(store)).entries).toEqual([...seeded, { date: edited.date, weight: edited.weight, note: last.note }]);
+    expect((await stored(store)).imports).toEqual([]);
+    await expect(page.locator("#import-recent")).toBeHidden();
+
+    // And the log on screen agrees.
+    await page.goto("/#weight-log");
+    await expect(page.locator("#entries")).toBeVisible();
+    await expect.poll(() => rowWeight(page, edited.date)).toBe(edited.weight);
+    for (const item of preview.fresh.slice(0, -1)) await expect(row(page, item.date)).toHaveCount(0);
+    for (const entry of seeded) await expect.poll(() => rowWeight(page, entry.date)).toBe(entry.weight);
+    await expectClean(page, problems);
+  });
+});
+
+test.describe("a #log link", () => {
+  const WEIGHT = 80.4;
+  const NOTE = "after run";
+  const date = day(-3);
+  // A month of weigh-ins near 80 kg, with none on the link's date.
+  const base = seededLog(30);
+  const log = { ...base, entries: base.entries.filter(entry => entry.date !== date) };
+  const link = (on, note = NOTE) => "/#log?weight=" + WEIGHT + "&unit=kg&date=" + on + "&note=" + encodeURIComponent(note);
+
+  test.beforeEach(async ({ store }) => store.seed(USER_ID, log));
+
+  // The form a link to another day opens, on desktop and phone alike, filled
+  // in with its date and weight. Its Save is focused, and nothing is saved yet.
+  async function expectFilledForm(page, changes) {
+    await expect(page.locator("#entry-date")).toHaveValue(date);
+    await expect(page.locator("#entry-weight")).toHaveValue(String(WEIGHT));
+    await expect(page.locator("#entry-save")).toBeFocused();
+    await expect(page.locator("#log-sheet")).toBeHidden();
+    expect(ops(changes, "save-weight")).toEqual([]);
+  }
+
+  test("signed in, fills in the form, and Save sends what it holds", async ({ page, store, changes, problems }) => {
+    await page.goto(link(date));
+    await expect(page.locator("#hero")).toBeVisible();
+    await expectFilledForm(page, changes);
+    // The address goes back to the overview, so a reload doesn't fill it in again.
+    await expect.poll(() => page.evaluate(() => location.hash)).toBe("#overview");
+
+    await page.locator("#entry-save").click();
+    await expect.poll(() => ops(changes, "save-weight")).toEqual([{ op: "save-weight", date, weight: WEIGHT }]);
+    await expect.poll(async () => (await stored(store)).entries.find(entry => entry.date === date)).toEqual({ date, weight: WEIGHT, note: null });
+    await expectClean(page, problems);
+  });
+
+  // The log form has no note field, so only the sheet, which is for today on
+  // phones, takes a link's note (see openLogEntry in app.mjs).
+  test("signed in, for today, fills in the sheet with the note on a phone, and the form elsewhere", async ({ page, store, changes, problems }, testInfo) => {
+    await page.goto(link(TODAY));
+    await expect(page.locator("#hero")).toBeVisible();
+    if (testInfo.project.name === "phone") {
+      await expect(page.locator("#log-sheet")).toBeVisible();
+      await expect(page.locator("#sheet-weight")).toHaveValue(String(WEIGHT));
+      await expect(page.locator("#sheet-note")).toHaveValue(NOTE);
+      await expect(page.locator("#sheet-save")).toBeFocused();
+      await page.locator("#sheet-save").click();
+      await expect(page.locator("#log-sheet")).toBeHidden();
+      await expect.poll(() => ops(changes, "save-weight")).toEqual([{ op: "save-weight", date: TODAY, weight: WEIGHT, note: NOTE }]);
+      await expect.poll(async () => (await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: WEIGHT, note: NOTE });
+    } else {
+      await expect(page.locator("#entry-date")).toHaveValue(TODAY);
+      await expect(page.locator("#entry-weight")).toHaveValue(String(WEIGHT));
+      await expect(page.locator("#entry-save")).toBeFocused();
+      await page.locator("#entry-save").click();
+      await expect.poll(() => ops(changes, "save-weight")).toEqual([{ op: "save-weight", date: TODAY, weight: WEIGHT }]);
+      await expect.poll(async () => (await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: WEIGHT, note: null });
+    }
+    await expectClean(page, problems);
+  });
+
+  test("opened signed out, waits for sign-in, then fills in the form once", async ({ page, changes, problems }) => {
+    await page.addInitScript(() => { window.__fakeClerkSignedOut = true; });
+    await page.goto(link(date));
+    await expect(page.locator("#sign-in")).toBeVisible();
+    await expect(page.locator("#main")).toBeHidden();
+    // The sign-in page takes over the address, and the link waits in this tab.
+    await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), LOG_LINK_KEY)).toMatch(/^#log\?/);
+    expect(changes).toEqual([]);
+
+    await page.evaluate(() => window.__fakeClerkSignIn());
+    await expect(page.locator("#hero")).toBeVisible();
+    await expectFilledForm(page, changes);
+    expect(await page.evaluate(key => sessionStorage.getItem(key), LOG_LINK_KEY)).toBeNull();
+
+    // Still signed in after a reload, which opens the overview and fills nothing in.
+    await page.reload();
+    await expect(page.locator("#hero")).toBeVisible();
+    await expect(page.locator("#entry-date")).toHaveValue(TODAY);
+    await expect(page.locator("#entry-weight")).toHaveValue("");
+    await expect(page.locator("#log-sheet")).toBeHidden();
+    expect(ops(changes, "save-weight")).toEqual([]);
+    await expectClean(page, problems);
+  });
+});
+
+test.describe("deleting my data", () => {
+  const log = seededLog(30);
+
+  test.beforeEach(async ({ store }) => store.seed(USER_ID, log));
+
+  test("needs the word typed, empties the log on the server and this device, and starts afresh", async ({ page, store, changes, problems }) => {
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    // This device has a copy of the log. Give it the rest of what it can hold
+    // of one: a change waiting in the outbox, as another tab leaves it, and
+    // logs from before accounts.
+    const cached = () => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.log.entries.length ?? 0, logCacheKeyFor(USER_ID));
+    await expect.poll(cached).toBe(log.entries.length);
+    await page.evaluate(([outboxKey, userId, legacy, own]) => {
+      localStorage.setItem(outboxKey, JSON.stringify({ userId, changes: [{ id: "waiting", change: { op: "save-weight", date: "2026-12-13", weight: 79.9 } }] }));
+      localStorage.setItem(legacy, JSON.stringify({ entries: [{ date: "2026-01-01", weight: 90 }] }));
+      localStorage.setItem(own, JSON.stringify({ entries: [{ date: "2026-01-02", weight: 90 }] }));
+    }, [outboxKeyFor(USER_ID), USER_ID, LEGACY_STORAGE_KEY, storageKeyFor(USER_ID)]);
+    expect(await outbox(page)).toHaveLength(1);
+
+    await page.locator("#delete-data").click();
+    await expect(page.locator("#erase-dialog")).toBeVisible();
+    await expect(page.locator("#erase-submit")).toBeDisabled();
+    await page.locator("#erase-word").fill(DELETE_WORD.slice(0, -1));
+    await expect(page.locator("#erase-submit")).toBeDisabled();
+    await page.locator("#erase-word").fill("x" + DELETE_WORD);
+    await expect(page.locator("#erase-submit")).toBeDisabled();
+    // Nothing is sent before the word is typed.
+    expect(ops(changes, "delete-data")).toEqual([]);
+    await page.locator("#erase-word").fill(DELETE_WORD);
+    await expect(page.locator("#erase-submit")).toBeEnabled();
+    await page.locator("#erase-submit").click();
+
+    await expect(page.locator("#erase-dialog")).toBeHidden();
+    expect(ops(changes, "delete-data")).toEqual([{ op: "delete-data", confirm: DELETE_WORD }]);
+    const after = await stored(store);
+    expect(after.entries).toEqual([]);
+    expect(after.consent).toBeNull();
+    expect(after.imports).toEqual([]);
+
+    // The page asks for agreement again, as for a new account, and none of the old figures show.
+    await expect(page.locator("#consent")).toBeVisible();
+    await expect(page.locator("#hero")).toBeHidden();
+    await expect(page.locator("#consent-agree")).not.toBeChecked();
+
+    // This device holds nothing of the old log: no copy with weigh-ins, no outbox, no older log.
+    expect(await cached()).toBe(0);
+    expect(await outbox(page)).toEqual([]);
+    expect(await page.evaluate(keys => keys.map(key => localStorage.getItem(key)), [outboxKeyFor(USER_ID), LEGACY_STORAGE_KEY, storageKeyFor(USER_ID)])).toEqual([null, null, null]);
+
+    // A reload shows the same, from the server.
+    await page.reload();
+    await expect(page.locator("#consent")).toBeVisible();
+    await expect(page.locator("#hero")).toBeHidden();
+    expect(await cached()).toBe(0);
+    await expectClean(page, problems);
+  });
+});
