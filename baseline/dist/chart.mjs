@@ -54,6 +54,51 @@ function lineLabel(kg, unit) {
   return parts.length > 1 ? parts[0].join(" ") + " " + parts[1][0] : parts[0][0];
 }
 
+// A range printed beside a line: "84.1–86.0", or "13 st 3.2 – 13 st 7.1" for
+// stones, spaced as formatRange spaces it. A range that shows as one weight is
+// that weight.
+function rangeLabel(low, high, unit) {
+  const from = lineLabel(low, unit);
+  const to = lineLabel(high, unit);
+  if (from === to) return to;
+  return from + (unit === "st" ? " – " : "–") + to;
+}
+
+// What the chart says about `point`, one of the days of `forecast` (see
+// forecastTrend in model.mjs), in `unit`. It follows the weekly trend's state,
+// as the forecast's words under the chart do. A moving trend gives the
+// forecast average, with its likely range. A trend that is steady or isn't
+// clear yet gives only the likely range, since one figure would claim more
+// than the weigh-ins support. Returns:
+// - `label`: the value beside the forecast's open dot.
+// - `figure` and `caption`: the tooltip's bold figure and the words after it,
+//   and `detail`, the line under them. A range in stones fills the line, so
+//   its words go under it.
+// - `spoken`: the day for a screen reader, after its date.
+// - `summary`: the forecast through that day, for the chart's accessible name.
+export function forecastWording(forecast, point, unit = "kg") {
+  const through = "Forecast through " + prettyDate(point.date, "full");
+  const likely = spokenRange(point.low, point.high, unit);
+  if (forecast.state === "moving") {
+    return {
+      label: lineLabel(point.average, unit),
+      figure: formatWeight(point.average, unit),
+      caption: "forecast average",
+      detail: "Likely " + formatRange(point.low, point.high, unit),
+      spoken: "Forecast 10-day average " + spokenWeight(point.average, unit) + ", likely " + likely + ".",
+      summary: through + " if your weekly trend holds: about " + spokenWeight(point.average, unit) + ", likely " + likely + "."
+    };
+  }
+  return {
+    label: rangeLabel(point.low, point.high, unit),
+    figure: formatRange(point.low, point.high, unit),
+    caption: "",
+    detail: "Likely forecast average",
+    spoken: "Forecast 10-day average likely " + likely + ".",
+    summary: through + ": " + (forecast.state === "steady" ? "your weight is steady" : "your weekly trend isn’t clear yet") + ", so your average would likely be " + likely + "."
+  };
+}
+
 // Where to put a label centered at `y` so it stays `gap` away from another label
 // centered at `avoid`: on its own side of it if that fits within [min, max],
 // otherwise on the other side.
@@ -438,8 +483,9 @@ export class TrendChart extends Chart {
     ], goal === null ? null : goal * scale, stones ? STONE_STEPS : null);
     // The value at the end of the line: the last weigh-in's average, or with a
     // forecast, its last day's.
+    // A forecast's value follows its weekly trend (see forecastWording).
     const labelled = ahead.at(-1) ?? reading;
-    const endLabel = labelled ? lineLabel(labelled.average, unit) : "";
+    const endLabel = ahead.length ? forecastWording(this.forecast, labelled, unit).label : labelled ? lineLabel(labelled.average, unit) : "";
     const goalLabel = goal === null ? "" : lineLabel(goal, unit);
     const ticks = [];
     for (let tick = Math.ceil((bottom - 1e-8) / step) * step; tick <= top + 1e-8; tick += step) {
@@ -581,7 +627,7 @@ export class TrendChart extends Chart {
     this.canvas.setAttribute("aria-label", "Daily weights and 10-day moving averages, " + prettyDate(dateOf(start), "full") + " through " + prettyDate(this.today, "full") + "." +
       (reading ? " Last weigh-in " + prettyDate(reading.date, "full") + ", with a 10-day average of " + spokenWeight(reading.average, unit) + "." : "") +
       (parts.some(part => part.thin) ? " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds the last weigh-in’s average after it." : "") +
-      (final ? " Forecast through " + prettyDate(final.date, "full") + " if your weekly trend holds: about " + spokenWeight(final.average, unit) + ", likely " + spokenRange(final.low, final.high, unit) + "." : "") +
+      (final ? " " + forecastWording(this.forecast, final, unit).summary : "") +
       (goal === null ? "" : " Goal " + spokenWeight(goal, unit) + ".") +
       (this.noted.length ? " Days with notes are marked below the chart." : ""));
   }
@@ -613,13 +659,12 @@ export class TrendChart extends Chart {
     if (point.forecast) {
       this.cursor.append(svg("circle", { class: "cursor-forecast", cx: xx, cy: coord(y(point.average)), r: 4.5 }));
       this.cursor.setAttribute("visibility", "visible");
+      const words = forecastWording(this.forecast, point, this.unit);
       this.tooltip.innerHTML = "<strong>" + heading + "</strong>" +
-        '<div class="tip-row"><i class="key-forecast"></i><b>' + formatWeight(point.average, this.unit) + "</b>forecast average</div>" +
-        '<div class="tip-detail">Likely ' + formatRange(point.low, point.high, this.unit) + "</div>";
+        '<div class="tip-row"><i class="key-forecast"></i><b>' + words.figure + "</b>" + words.caption + "</div>" +
+        '<div class="tip-detail">' + words.detail + "</div>";
       this.placeTooltip(xx, y(point.average));
-      if (announce) {
-        this.announce.textContent = heading + ". Forecast 10-day average " + spokenWeight(point.average, this.unit) + ", likely " + spokenRange(point.low, point.high, this.unit) + ".";
-      }
+      if (announce) this.announce.textContent = heading + ". " + words.spoken;
       return;
     }
     if (point.weight !== null) this.cursor.append(svg("circle", { class: "cursor-dot", cx: xx, cy: coord(y(point.weight)), r: 4.5 }));
