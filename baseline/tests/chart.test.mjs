@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calendarTicks, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
-import { THIN_COUNT, calculateTrend, dateOf, dayOf } from "../dist/model.mjs";
+import { calendarTicks, forecastWording, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
+import { THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatRange, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
 
@@ -217,4 +217,73 @@ test("lines from weigh-ins to the average need their weigh-ins 5 px apart, at th
   assert.equal(roomForStems([], 0.5), true);
   // Mostly daily with a few long breaks: the breaks don't make room.
   assert.equal(roomForStems([0, 1, 2, 3, 4, 30, 31, 32, 60], 3), false);
+});
+
+// A month of daily weigh-ins through the day before 2026-12-14, the weight on
+// the day `i` days before that date being `weightOn(i)`, in kg.
+function monthOf(weightOn) {
+  const entries = [];
+  for (let i = 30; i >= 1; i--) entries.push({ date: dateOf(dayOf("2026-12-14") - i), weight: Math.round(weightOn(i) * 100) / 100 });
+  return normalizeState({ entries }).entries;
+}
+
+// Logs whose weekly trend is in each of its three states.
+const TREND_LOGS = {
+  moving: monthOf(i => 80 + i * 0.1 + (i % 3 === 0 ? 0.3 : 0)),
+  steady: monthOf(i => 80 + (i % 2 ? 0.05 : -0.05)),
+  unclear: monthOf(i => 80 + (i % 2 ? 1.2 : -1.2) + (i % 4 === 0 ? 0.8 : 0))
+};
+
+// The numbers in `text`, as written: "12 st 8.0 – 12 st 8.7" has 12, 8.0, 12 and 8.7.
+const numbersIn = text => text.match(/\d+(\.\d+)?/g) ?? [];
+// A weight's numbers as the chart prints them: ["79.1"], or ["12", "6.4"] in stones.
+const figuresOf = (kg, unit) => weightParts(kg, unit).map(([number]) => number);
+
+for (const unit of ["kg", "st"]) {
+  test("the chart's forecast gives a moving trend's average and its likely range, in " + unit, () => {
+    const forecast = forecastTrend(TREND_LOGS.moving, "2026-12-14", 14, unit);
+    assert.equal(forecast.state, "moving");
+    const last = forecast.points.at(-1);
+    const words = forecastWording(forecast, last, unit);
+    assert.deepEqual(numbersIn(words.label), figuresOf(last.average, unit), "the label is the average");
+    assert.deepEqual(numbersIn(words.figure), figuresOf(last.average, unit));
+    assert.deepEqual(numbersIn(words.detail), numbersIn(formatRange(last.low, last.high, unit)));
+    assert.ok(words.spoken.includes(spokenWeight(last.average, unit) + ", likely " + spokenRange(last.low, last.high, unit)));
+    assert.ok(words.summary.includes("about " + spokenWeight(last.average, unit) + ", likely " + spokenRange(last.low, last.high, unit)));
+  });
+
+  for (const state of ["steady", "unclear"]) {
+    test("the chart's forecast gives only the likely range for " + (state === "unclear" ? "an " : "a ") + state + " trend, in " + unit, () => {
+      const forecast = forecastTrend(TREND_LOGS[state], "2026-12-14", 14, unit);
+      assert.equal(forecast.state, state);
+      const last = forecast.points.at(-1);
+      const words = forecastWording(forecast, last, unit);
+      const range = [...figuresOf(last.low, unit), ...figuresOf(last.high, unit)];
+      // The centre's last figure, such as 80.0 or the 8.4 of 12 st 8.4, is
+      // neither end's, so finding it would mean the centre is given.
+      const center = figuresOf(last.average, unit).at(-1);
+      assert.ok(center !== figuresOf(last.low, unit).at(-1) && center !== figuresOf(last.high, unit).at(-1));
+      // The same pair of figures as the words under the chart, from formatRange.
+      assert.deepEqual(numbersIn(formatRange(last.low, last.high, unit)), range);
+      assert.deepEqual(numbersIn(words.label), range);
+      assert.deepEqual(numbersIn(words.figure), range);
+      assert.equal(words.detail, "Likely forecast average");
+      assert.deepEqual(numbersIn(words.spoken).slice(1), range, "after the 10 of 10-day, only the range");
+      assert.deepEqual(numbersIn(words.summary).slice(-range.length), range);
+      for (const text of [words.label, words.figure, words.spoken, words.summary]) {
+        assert.ok(!numbersIn(text).includes(center), "no centre figure in " + text);
+      }
+      assert.doesNotMatch(words.summary, /about/);
+      assert.match(words.summary, state === "steady" ? /your weight is steady/ : /your weekly trend isn’t clear yet/);
+    });
+  }
+}
+
+test("a forecast range that prints as one weight is that weight, as in formatRange", () => {
+  const forecast = forecastTrend(TREND_LOGS.steady, "2026-12-14", 14, "kg");
+  const first = forecast.points[0];
+  assert.equal(formatRange(first.low, first.high, "kg"), "80.0 kg", "the band is narrow the day after the last weigh-in");
+  const words = forecastWording(forecast, first, "kg");
+  assert.equal(words.label, "80.0");
+  assert.equal(words.figure, "80.0 kg");
 });
