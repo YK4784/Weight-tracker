@@ -1,0 +1,30 @@
+# A disposable Postgres behind Neon's HTTP proxy, for server/tests/rls.test.mjs.
+# CI's rls job runs the same two images. See README.md, "Check row-level
+# security on a branch":
+#
+#   docker compose -f docker-compose.rls.yml up -d
+#   npm run test:rls
+#   docker compose -f docker-compose.rls.yml down -v
+#
+# The images are pinned by digest, since their tags move.
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: main
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d main"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  neon-proxy:
+    image: ghcr.io/timowilhelm/local-neon-http-proxy@sha256:cd2ae14edf2feafbc3330492de5c80506f77274c3bd013154cdef697bdeb768a
+    environment:
+      PG_CONNECTION_STRING: postgres://postgres:postgres@postgres:5432/main
+    ports:
+      - "127.0.0.1:${NEON_LOCAL_PROXY_PORT:-4444}:4444"
+    depends_on:
+      postgres:
+        condition: service_healthy
