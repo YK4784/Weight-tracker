@@ -46,6 +46,8 @@ const tag = randomBytes(4).toString("hex");
 const A = "rls_test_a_" + tag;
 const B = "rls_test_b_" + tag;
 const C = "rls_test_c_" + tag;
+const D = "rls_test_d_" + tag;
+const E = "rls_test_e_" + tag;
 
 // The endpoint's host without "-pooler": a Neon branch has hosts of its own.
 const endpointOf = url => {
@@ -117,7 +119,7 @@ before(async () => {
 after(async () => {
   if (skip || !owner) return;
   await owner.transaction([
-    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C]]))
+    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E]]))
   ]);
   if (createdRole) {
     const [[{ schema }]] = await owner.transaction([owner`SELECT current_schema() AS schema`]);
@@ -215,6 +217,49 @@ test("an import adds only new dates, into a batch of this account's, and undoing
   assert.deepEqual(undone.log.imports, []);
   // A second import stays, for the reads below.
   await store.run(A, change({ op: "merge-import", batch: randomUUID(), source: "apple-health", entries: [{ date: daysAgo(10), weight: 82 }] }));
+});
+
+test("an import's waists go in only on new dates, into a batch of this account's, set the formula only where there's none, and undo with it", { skip }, async () => {
+  await store.run(D, change({ op: "consent", version: CONSENT_VERSION }));
+  await store.run(D, change({ op: "save-weight", date: daysAgo(4), weight: 80 }));
+  const batch = randomUUID();
+  // A file whose weigh-ins are all in the log: only its waists go in, and the batch starts with them.
+  const weighIns = await store.run(D, change({ op: "merge-import", batch, source: "baseline", entries: [{ date: daysAgo(4), weight: 80 }] }));
+  assert.equal(weighIns.added, 0);
+  assert.deepEqual(weighIns.log.imports, []);
+  const waists = [{ date: daysAgo(6), waist: 88.5 }, { date: daysAgo(5), waist: 88 }, { date: daysAgo(4), waist: 87.25 }];
+  const added = await store.run(D, change({ op: "merge-waists", batch, source: "baseline", waists, sex: "male" }));
+  assert.equal(added.addedWaists, 3);
+  assert.deepEqual(added.log.waists, waists);
+  assert.equal(added.log.sex, "male");
+  assert.deepEqual(added.log.imports.map(item => [item.id, item.count, item.waists]), [[batch, 0, 3]], "an import of only waists is listed");
+  // Never a waist or a formula the log has.
+  const again = await store.run(D, change({ op: "merge-waists", batch, source: "baseline", waists: [{ date: daysAgo(4), waist: 99 }, { date: daysAgo(3), waist: 86 }], sex: "female" }));
+  assert.equal(again.addedWaists, 1);
+  assert.deepEqual(again.log.waists.map(item => item.waist), [88.5, 88, 87.25, 86]);
+  assert.equal(again.log.sex, "male");
+  // B can't add waists to D's batch, or undo it, and gets no formula from trying.
+  const borrowed = await store.run(B, change({ op: "merge-waists", batch, source: "baseline", waists: [{ date: daysAgo(9), waist: 70 }], sex: "male" }));
+  assert.equal(borrowed.addedWaists, 0);
+  assert.deepEqual(borrowed.log.imports, []);
+  assert.equal(borrowed.log.sex, "female", "B's own formula stays");
+  assert.ok(!borrowed.log.waists.some(item => item.date === daysAgo(9)));
+  const refused = await store.run(B, change({ op: "undo-import", batch }));
+  assert.deepEqual([refused.removed, refused.removedWaists], [0, 0]);
+  // Saving one again takes it out of the batch, so undoing leaves it; so is a waist saved before.
+  await store.run(D, change({ op: "save-waist", date: daysAgo(5), waist: 88, sex: "male" }));
+  assert.deepEqual((await store.run(D)).log.imports.map(item => item.waists), [3]);
+  const undone = await store.run(D, change({ op: "undo-import", batch }));
+  assert.deepEqual([undone.removed, undone.removedWaists], [0, 3]);
+  assert.deepEqual(undone.log.waists, [{ date: daysAgo(5), waist: 88 }]);
+  assert.equal(undone.log.sex, "male", "undo keeps the formula");
+  assert.deepEqual(undone.log.imports, []);
+  // Without a waist going in, the formula isn't set.
+  // A file without a formula sets none.
+  await store.run(E, change({ op: "consent", version: CONSENT_VERSION }));
+  const none = await store.run(E, change({ op: "merge-waists", batch: randomUUID(), source: "baseline", waists: [{ date: daysAgo(4), waist: 80 }] }));
+  assert.equal(none.addedWaists, 1);
+  assert.equal(none.log.sex, null);
 });
 
 test("a query without a WHERE clause returns only the signed-in user's rows", { skip }, async () => {

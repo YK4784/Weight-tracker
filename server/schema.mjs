@@ -113,6 +113,10 @@ export const schema = [
   `ALTER TABLE weigh_ins
     ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64),
     ADD COLUMN IF NOT EXISTS source text CHECK (source ~ '^[a-z0-9][a-z0-9-]{0,31}$')`,
+  // The import a waist measurement came from (see merge-waists in store.mjs),
+  // as for weigh-ins: saving it again takes it out. Null for one saved in Baseline.
+  `ALTER TABLE waist_measurements
+    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
   // Runs first in the transaction of every change that saves data (see
   // needsConsent in ops.mjs), and fails it unless the account agreed to
   // `version`. FOR SHARE holds the profile row until the change commits, so a

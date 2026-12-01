@@ -6,6 +6,9 @@ export const MAX_IMPORT_ENTRIES = 20_000;
 // import in parts of this size with the same batch, which keeps each request
 // well under Vercel's 4.5 MB limit on a request body.
 export const MAX_MERGE_ENTRIES = 5000;
+// The most waist measurements one merge-waists request carries. The app sends
+// more in parts of this size with the same batch, as it does weigh-ins.
+export const MAX_MERGE_WAISTS = 5000;
 // An import's batch id, which the app makes with crypto.randomUUID().
 const BATCH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // What a deletion's `confirm` must be. The app sends it once the user has typed it.
@@ -80,7 +83,28 @@ export function parseOp(body, now = new Date()) {
       }
       return { op: body.op, batch: body.batch, source: body.source, entries };
     }
-    // Removes the weigh-ins an import added that haven't been saved again since.
+    // Waist measurements from Baseline's own export, added only on dates the log
+    // doesn't have (see store.mjs), under the same `batch` and `source` as the
+    // import's weigh-ins, so undoing the import removes them too. A file whose
+    // weigh-ins are all in the log can still send its waists, and the batch
+    // starts here. Each is checked as save-waist checks one, and no date may
+    // come twice. `sex`, the body fat formula, is optional, and is saved only
+    // where the account has none and a waist went in.
+    case "merge-waists": {
+      if (typeof body.batch !== "string" || !BATCH.test(body.batch) || !validSource(body.source)) return null;
+      if (!Array.isArray(body.waists) || !body.waists.length || body.waists.length > MAX_MERGE_WAISTS) return null;
+      if (body.sex !== undefined && body.sex !== null && !SEXES.includes(body.sex)) return null;
+      const dates = new Set();
+      const waists = [];
+      for (const item of body.waists) {
+        if (!validDate(item?.date) || item.date > latest || !inRange(item.waist, WAIST_MIN, WAIST_MAX) || dates.has(item.date)) return null;
+        dates.add(item.date);
+        waists.push({ date: item.date, waist: roundWaist(item.waist) });
+      }
+      return { op: body.op, batch: body.batch, source: body.source, waists, sex: body.sex ?? null };
+    }
+    // Removes the weigh-ins and waist measurements an import added that
+    // haven't been saved again since.
     case "undo-import":
       return typeof body.batch === "string" && BATCH.test(body.batch) ? { op: body.op, batch: body.batch } : null;
     case "delete-weight":

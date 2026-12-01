@@ -152,3 +152,13 @@ test("download names carry the date", () => {
   assert.equal(csvFileName("2026-11-23"), "baseline-weigh-ins-2026-11-23.csv");
   assert.equal(jsonFileName("2026-11-23"), "baseline-export-2026-11-23.json");
 });
+
+test("the JSON export reads back with the same waist measurements and body fat formula", async () => {
+  const { readJson, resolveImport, waistRestore } = await import("../dist/importers.mjs");
+  const exportedLog = normalizeState({ ...log(), waists: [{ date: "2026-10-01", waist: 90.17 }, { date: "2026-11-02", waist: 86.61 }, { date: "2026-11-03", waist: 86.36 }] });
+  const file = readJson(exportJson(exportedLog, new Date("2026-11-23T09:41:00Z")), "baseline-export-2026-11-23.json");
+  const result = resolveImport(file, { today: "2026-11-23", timeZone: "UTC" });
+  assert.deepEqual(result.restore.waists, exportedLog.waists);
+  assert.equal(result.restore.sex, "female");
+  assert.deepEqual(waistRestore(result.restore, normalizeState({})), { fresh: exportedLog.waists, kept: [], sex: "female" });
+});
