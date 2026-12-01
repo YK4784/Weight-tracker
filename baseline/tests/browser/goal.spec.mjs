@@ -1,0 +1,451 @@
+import { KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, fromTenths, goalProgress, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, toTenths, weightParts } from "../../dist/model.mjs";
+import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
+
+// The goal: setting it in the goal dialog, its progress under the average, the
+// cap on its target rate, the forecast of when it's reached, the note about
+// fast loss, and how they all follow the weight unit. Every expected figure is
+// worked out here in Node with model.mjs, as app.mjs works it out, and checked
+// as numbers, so changing the words around them doesn't break these tests.
+
+const DAY = 86_400_000;
+const dateBefore = days => new Date(Date.parse(TODAY) - days * DAY).toISOString().slice(0, 10);
+
+// A log that has agreed to the policy, in `unit`, with a weigh-in of
+// `weightOn(i)` kg on each day `i` days before today, from `days` days before
+// through today, or through yesterday when `today` is false.
+function logOf(weightOn, { days = 30, today = true, unit = "kg", ...extra } = {}) {
+  const entries = [];
+  for (let i = days; i >= (today ? 0 : 1); i--) entries.push({ date: dateBefore(i), weight: Math.round(weightOn(i) * 100) / 100 });
+  return { ...seededLog(0), units: { weight: unit, height: "cm" }, entries, ...extra };
+}
+
+// Weekly trends that are moving down and not clear yet (see forecast.spec.mjs).
+const MOVING = i => 80 + i * 0.1 + (i % 3 === 0 ? 0.3 : 0);
+const UNCLEAR = i => 80 + (i % 2 ? 1.2 : -1.2) + (i % 4 === 0 ? 0.8 : 0);
+
+// What the overview works out for `log` today (see render in app.mjs).
+function seen(log, unit = log.units.weight) {
+  const { entries, goal } = normalizeState(log);
+  const average = calculateTrend(entries, TODAY).current.average;
+  const { lastDate } = logStatus(entries, TODAY);
+  return {
+    entries, goal, average, lastDate,
+    progress: goalProgress(goal, average, unit),
+    weeklyRate: rateAsOf(entries, TODAY, unit),
+    overall: overallRate(goal, average, lastDate, unit)
+  };
+}
+
+// The figures a weight shows: ["79.1"], or ["12", "6.4"] in stones.
+const figures = (kg, unit = "kg") => weightParts(kg, unit).map(([number]) => number);
+// The figure of an amount, such as 0.4 from "0.4 kg".
+const amountOf = (kg, unit = "kg") => formatAmount(kg, unit).split(" ")[0];
+// A date as the overview writes it: without the year in this year.
+const shortDate = date => date.slice(0, 4) === TODAY.slice(0, 4) ? prettyDate(date) : prettyDate(date, "full");
+// The target rate as typed, to at most two decimals.
+const rateFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+
+const escape = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Text whose numbers are exactly `numbers`, in order, whatever the words
+// around them. With `rest`, more may follow the last of them.
+const numbersOnly = (numbers, { rest = false } = {}) =>
+  new RegExp("^\\D*" + numbers.map(escape).join("\\D+") + (rest ? "(\\D.*)?$" : "\\D*$"), "s");
+
+// The numbers in the progress line under the average (see showProgress).
+function progressNumbers(progress, unit = "kg") {
+  const { direction, reached, behindStart, next, milestones, overall, toGo, difference, goal } = progress;
+  if (direction === "maintain") return difference === 0 ? figures(goal, unit) : [amountOf(difference, unit), ...figures(goal, unit)];
+  if (reached) return difference ? [amountOf(difference, unit), ...figures(goal, unit)] : [];
+  if (behindStart) return [amountOf(toGo, unit), amountOf(behindStart, unit)];
+  const count = milestones.length;
+  const milestone = next.index < count ? [amountOf(next.toGo, unit), String(next.index), String(count), ...figures(next.weight, unit)] : [];
+  return [amountOf(toGo, unit), ...milestone, String(Math.floor(overall * 100))];
+}
+
+// The forecast's table lists `rows`, each with its milestone, weight and date.
+async function expectRows(page, rows, progress, unit = "kg") {
+  const count = progress.milestones.length;
+  const table = page.locator("#forecast-rows");
+  await expect(page.locator("#forecast-table")).toBeVisible();
+  await expect(table.locator("td:nth-child(1)")).toHaveText(rows.map(row => numbersOnly(row.index === count ? [] : [row.index, count])));
+  await expect(table.locator("td:nth-child(2)")).toHaveText(rows.map(row => numbersOnly(figures(row.weight, unit))));
+  await expect(table.locator("td:nth-child(3)")).toHaveText(rows.map(row => new RegExp("^" + escape(shortDate(row.date)) + "(\\D|$)")));
+}
+
+// The forecast's lead names the goal's date for `rows` at `perWeek`.
+async function expectLead(page, rows, perWeek, unit = "kg") {
+  const lead = page.locator("#forecast-lead");
+  await expect(lead.locator("strong")).toHaveText(shortDate(rows.at(-1).date));
+  await expect(lead).toContainText(rateFormat.format(Math.abs(unit === "kg" ? perWeek : perWeek / KG_PER_LB)));
+}
+
+// No forecast: no table, and no date in the lead.
+async function expectNoForecastDate(page) {
+  await expect(page.locator("#forecast")).toBeVisible();
+  await expect(page.locator("#forecast-table")).toBeHidden();
+  await expect(page.locator("#forecast-lead strong")).toHaveCount(0);
+}
+
+const setGoals = changes => changes.filter(change => change.op === "set-goal");
+
+async function openOverview(page) {
+  await page.goto("/");
+  await expect(page.locator("#hero")).toBeVisible();
+}
+
+// Every test ends with no CSP violations, console errors or page errors.
+test.afterEach(async ({ page, problems }) => {
+  expect(await violations(page)).toEqual([]);
+  expect(problems.reports).toEqual([]);
+  expect(problems.errors).toEqual([]);
+  expect(problems.consoleErrors).toEqual([]);
+});
+
+test.describe("setting a goal", () => {
+  // A new log, 12 days old, so the overview still offers a goal.
+  const log = logOf(i => 80 + i * 0.1, { days: 12 });
+  const { entries } = normalizeState(log);
+  const averageOn = date => calculateTrend(entries, date).current?.average;
+
+  test("fills the start weight from the 10-day average, previews the plan and saves exactly what was typed", async ({ page, store, changes }) => {
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#goal-value")).toHaveClass(/is-empty/);
+    await page.locator("#goal-invite [data-goal]").click();
+    const dialog = page.locator("#goal-dialog");
+    await expect(dialog).toBeVisible();
+    const startDate = page.locator("#goal-start-date");
+    const startWeight = page.locator("#goal-start-weight");
+    const hint = page.locator("#goal-start-hint");
+
+    // Today, with today's average.
+    await expect(startDate).toHaveValue(TODAY);
+    await expect(startWeight).toHaveValue(figures(averageOn(TODAY))[0]);
+    await expect(hint).toBeVisible();
+    await expect(hint).toContainText(shortDate(TODAY));
+    const filledHint = await hint.textContent();
+
+    // An earlier day brings that day's average.
+    const earlier = dateBefore(5);
+    expect(averageOn(earlier)).not.toBeCloseTo(averageOn(TODAY), 1);
+    await startDate.fill(earlier);
+    await expect(startWeight).toHaveValue(figures(averageOn(earlier))[0]);
+    await expect(hint).toContainText(shortDate(earlier));
+
+    // A day with no weigh-in in the 10 days up to it leaves the field empty, and says so.
+    const before = dateBefore(25);
+    expect(averageOn(before)).toBeUndefined();
+    await startDate.fill(before);
+    await expect(startWeight).toHaveValue("");
+    await expect(hint).toBeVisible();
+    await expect(hint).toContainText(shortDate(before));
+    await expect(hint).not.toHaveText(filledHint.replace(shortDate(TODAY), shortDate(before)));
+    await expect(page.locator("#goal-preview")).toBeHidden();
+
+    // Back to a day with weigh-ins, then the goal itself.
+    const start = dateBefore(3);
+    await startDate.fill(start);
+    const startShown = figures(averageOn(start))[0];
+    await expect(startWeight).toHaveValue(startShown);
+    await page.locator("#goal-weight").fill("75");
+    await page.locator("#goal-rate").fill("0.5");
+    await page.locator("#goal-milestones").fill("4");
+
+    const goal = normalizeGoal({ weight: 75, startDate: start, startWeight: Number(startShown), rate: 0.5, milestones: 4 });
+    const plan = goalProgress(goal, goal.startWeight);
+    const tenths = Math.abs(toTenths(plan.goal) - toTenths(plan.start));
+    const count = plan.milestones.length;
+    expect(count).toBe(4);
+    await expect(page.locator("#goal-preview")).toHaveText(numbersOnly([amountOf(fromTenths(tenths)), count, amountOf(fromTenths(tenths / count)), "0.5"], { rest: true }));
+
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toEqual(goal);
+
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(goal.weight)));
+    await expect(page.locator("#legend-goal")).toBeVisible();
+    await expect(page.locator("#goal-invite")).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(goal.weight)));
+    expect((await store.run(USER_ID)).log.goal).toEqual(goal);
+    expect(setGoals(changes)).toHaveLength(1);
+  });
+});
+
+test.describe("progress toward the goal", () => {
+  async function expectProgress(page, log) {
+    const { progress } = seen(log);
+    await openOverview(page);
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(page.locator("#progress-note")).toHaveText(numbersOnly(progressNumbers(progress)));
+    return progress;
+  }
+
+  test("part-way: what's left, the next milestone and the share done, on a bar with a tick between milestones", async ({ page, store }) => {
+    const log = logOf(MOVING, { goal: { weight: 74, startDate: dateBefore(28), startWeight: 84, rate: 0.5, milestones: 8 } });
+    const { progress } = seen(log);
+    expect(progress).toMatchObject({ direction: "lose", reached: false, behindStart: 0 });
+    expect(progress.next.index).toBeGreaterThan(1);
+    expect(progress.next.index).toBeLessThan(progress.milestones.length);
+    store.seed(USER_ID, log);
+    await expectProgress(page, log);
+    await expect(page.locator("#progress-track")).toBeVisible();
+    await expect(page.locator("#progress-track .progress-tick")).toHaveCount(progress.milestones.length - 1);
+    const width = await page.locator("#progress-fill").evaluate(fill => parseFloat(fill.style.width));
+    expect(width).toBeCloseTo(progress.overall * 100, 6);
+  });
+
+  test("a reached goal fills the bar and hides the forecast", async ({ page, store }) => {
+    const log = logOf(MOVING, { goal: { weight: 81, startDate: dateBefore(28), startWeight: 84, rate: 0.5, milestones: 4 } });
+    const { progress } = seen(log);
+    expect(progress.reached).toBe(true);
+    expect(progress.difference).not.toBe(0);
+    store.seed(USER_ID, log);
+    await expectProgress(page, log);
+    expect(await page.locator("#progress-fill").evaluate(fill => parseFloat(fill.style.width))).toBe(100);
+    await expect(page.locator("#forecast")).toBeHidden();
+  });
+
+  test("behind its start: what's left and how far behind, on an empty bar", async ({ page, store }) => {
+    const log = logOf(MOVING, { goal: { weight: 72, startDate: dateBefore(28), startWeight: 79, rate: null, milestones: 4 } });
+    const { progress } = seen(log);
+    expect(progress.behindStart).toBeGreaterThan(0);
+    store.seed(USER_ID, log);
+    await expectProgress(page, log);
+    expect(await page.locator("#progress-fill").evaluate(fill => parseFloat(fill.style.width))).toBe(0);
+  });
+
+  test("a goal to maintain has no bar and no forecast", async ({ page, store }) => {
+    const log = logOf(MOVING, { goal: { weight: 80, startDate: dateBefore(28), startWeight: 80, rate: null, milestones: 4 } });
+    const { progress } = seen(log);
+    expect(progress.direction).toBe("maintain");
+    expect(progress.difference).not.toBe(0);
+    store.seed(USER_ID, log);
+    await expectProgress(page, log);
+    await expect(page.locator("#progress-track")).toBeHidden();
+    await expect(page.locator("#forecast")).toBeHidden();
+  });
+
+  test("on a day after the last weigh-in, the line says which day it's as of", async ({ page, store }) => {
+    const log = logOf(MOVING, { today: false, goal: { weight: 74, startDate: dateBefore(28), startWeight: 84, rate: 0.5, milestones: 8 } });
+    const { progress, lastDate } = seen(log);
+    expect(lastDate).toBe(dateBefore(1));
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    const note = page.locator("#progress-note");
+    await expect(note).toHaveText(new RegExp("^As of " + escape(shortDate(lastDate)) + "\\D"));
+    // After the date, the same numbers as on a day with a weigh-in.
+    const text = await note.textContent();
+    expect(text.slice(text.indexOf(shortDate(lastDate)) + shortDate(lastDate).length)).toMatch(numbersOnly(progressNumbers(progress)));
+  });
+});
+
+test.describe("the target rate's cap", () => {
+  const log = logOf(MOVING);
+
+  test("a rate past the cap for the start weight can't be saved, and one at the cap can", async ({ page, store, sent, changes }) => {
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    const startWeight = Number(await page.locator("#goal-start-weight").inputValue());
+    const limit = goalRateLimit(roundWeight(startWeight), "kg");
+    expect(limit).toBeGreaterThan(0);
+    await page.locator("#goal-weight").fill("72");
+    const rate = page.locator("#goal-rate");
+    const validity = () => rate.evaluate(input => ({ valid: input.validity.valid, custom: input.validity.customError, message: input.validationMessage }));
+
+    await rate.fill((limit + 0.01).toFixed(2));
+    await expect.poll(async () => (await validity()).valid).toBe(false);
+    // The page's own message, not the browser's for the field's max: it names
+    // the limit and the start weight it's for.
+    const { custom, message } = await validity();
+    expect(custom).toBe(true);
+    expect(message.match(/\d+(\.\d+)?/g)).toEqual(expect.arrayContaining([rateFormat.format(limit), ...figures(roundWeight(startWeight))]));
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    expect(sent).not.toContain("set-goal");
+
+    await rate.fill(String(limit));
+    await expect.poll(async () => (await validity()).valid).toBe(true);
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal.rate).toBe(roundRate(limit));
+  });
+
+  test("a loss faster than 1% of the start weight a week brings a note, and a gain never does", async ({ page, store }) => {
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    const startWeight = roundWeight(Number(await page.locator("#goal-start-weight").inputValue()));
+    // Rates either side of 1% of the start weight a week, both within the cap.
+    const slow = Math.floor(startWeight * 0.95) / 100;
+    const fast = Math.ceil(startWeight * 1.05) / 100;
+    expect(fastGoalRate(slow, startWeight)).toBe(false);
+    expect(fastGoalRate(fast, startWeight)).toBe(true);
+    expect(fast).toBeLessThanOrEqual(goalRateLimit(startWeight, "kg"));
+    const note = page.locator("#goal-rate-note");
+
+    await page.locator("#goal-weight").fill(String(Math.round(startWeight - 8)));
+    await page.locator("#goal-rate").fill(String(slow));
+    await expect(note).toHaveText("");
+    await page.locator("#goal-rate").fill(String(fast));
+    await expect(note).not.toHaveText("");
+
+    // The same rate on a gain goal.
+    await page.locator("#goal-weight").fill(String(Math.round(startWeight + 8)));
+    await expect(note).toHaveText("");
+    expect(await page.locator("#goal-rate").evaluate(input => input.validity.valid)).toBe(true);
+  });
+
+  test("in pounds, a goal and a rate save as the matching kilograms and read back as typed", async ({ page, store, changes }) => {
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb" }));
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-weight-unit")).toHaveText("lb");
+    const startTyped = await page.locator("#goal-start-weight").inputValue();
+    const startPounds = Number(startTyped);
+    await page.locator("#goal-weight").fill("160.5");
+    await page.locator("#goal-rate").fill("1.25");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    const { goal } = setGoals(changes)[0];
+    expect(goal.weight).toBe(roundWeight(160.5 * KG_PER_LB));
+    expect(goal.startWeight).toBe(roundWeight(startPounds * KG_PER_LB));
+    expect(goal.rate).toBe(roundRate(1.25 * KG_PER_LB));
+
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await expect(page.locator("#goal-weight")).toHaveValue("160.5");
+    await expect(page.locator("#goal-rate")).toHaveValue("1.25");
+    await expect(page.locator("#goal-start-weight")).toHaveValue(startTyped);
+  });
+});
+
+test.describe("the goal forecast", () => {
+  test("forecasts from the target rate, then the last 3 weeks, then the rate since the start", async ({ page, store }) => {
+    const log = logOf(MOVING, { goal: { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6 } });
+    const { goal, progress, weeklyRate, overall, lastDate } = seen(log);
+    expect(weeklyRate.state).toBe("moving");
+    const rates = { committed: -goal.rate, current: weeklyRate.perWeek, overall };
+    const forecasts = Object.fromEntries(Object.entries(rates).map(([source, perWeek]) => [source, forecastGoal(progress, perWeek, lastDate, TODAY)]));
+    // Each rate lands on its own date, so the test can tell which one is used.
+    expect(new Set(Object.values(forecasts).map(rows => rows.at(-1).date)).size).toBe(3);
+    for (const rows of Object.values(forecasts)) expect(rows.every(row => row.days > 0 && row.date)).toBe(true);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#forecast")).toBeVisible();
+    await expect(page.locator('#rate-choice input[value="committed"]')).toBeChecked();
+
+    for (const source of ["committed", "current", "overall"]) {
+      if (source !== "committed") await page.locator(`#rate-choice input[value="${source}"]`).check();
+      await expect(page.locator(`#rate-choice input[value="${source}"]`)).toBeChecked();
+      await expectLead(page, forecasts[source], rates[source]);
+      await expectRows(page, forecasts[source], progress);
+    }
+    await expect(page.locator("#rate-overall-name")).toContainText(shortDate(goal.startDate));
+  });
+
+  test("without a clear trend, a rate since the start or a target rate, there's no date, and Add a target rate opens the goal", async ({ page, store }) => {
+    const start = dateBefore(7);
+    const log = logOf(UNCLEAR, { goal: { weight: 74, startDate: start, startWeight: 83, rate: null, milestones: 6 } });
+    const { progress, weeklyRate, overall } = seen(log);
+    expect(progress.next).not.toBe(null);
+    expect(weeklyRate.state).toBe("unclear");
+    expect(overall).toBe(null);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    const lead = page.locator("#forecast-lead");
+
+    // With no target rate, the last 3 weeks are chosen first.
+    await expect(page.locator('#rate-choice input[value="current"]')).toBeChecked();
+    await expectNoForecastDate(page);
+    await expect(lead).not.toHaveText(/\d/);
+
+    // Since the start, which is too recent: the day that rate shows from.
+    await page.locator('#rate-choice input[value="overall"]').check();
+    await expectNoForecastDate(page);
+    await expect(lead).toContainText(shortDate(dateOf(dayOf(start) + OVERALL_MIN_DAYS)));
+
+    // The target rate, which the goal hasn't got.
+    await page.locator('#rate-choice input[value="committed"]').check();
+    await expectNoForecastDate(page);
+    await expect(lead).not.toHaveText(/\d/);
+    await lead.locator("[data-goal-rate]").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await expect(page.locator("#goal-rate")).toBeFocused();
+  });
+});
+
+test.describe("the note about fast loss", () => {
+  // Down about 1.4 kg a week, past the cap for a start weight of 71 kg.
+  const FAST = i => 60 + i * 0.2 + (i % 2 ? 0.1 : -0.1);
+  const goalFrom = start => ({ weight: 55, startDate: dateBefore(start), startWeight: 71, rate: null, milestones: 10 });
+
+  test("shows after three weeks too fast, stays hidden after Hide through a reload, and shows again for a new goal", async ({ page, store, changes }) => {
+    const log = logOf(FAST, { days: 60, goal: goalFrom(34) });
+    const { entries, goal } = seen(log);
+    expect(fastLossCaution(entries, goal, TODAY, "kg")).toBe(true);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    const note = page.locator("#fast-loss");
+    await expect(note).toBeVisible();
+
+    await page.locator("#hide-fast-loss").click();
+    await expect(note).toBeHidden();
+    await page.reload();
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(note).toBeHidden();
+
+    // A new start date makes a new goal, whose note shows.
+    await page.locator("#goal-label").click();
+    await page.locator("#goal-start-date").fill(dateBefore(35));
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    const saved = setGoals(changes)[0].goal;
+    expect(saved.startDate).toBe(dateBefore(35));
+    expect(fastLossCaution(entries, saved, TODAY, "kg")).toBe(true);
+    await expect(note).toBeVisible();
+  });
+
+  test("doesn't show a day short of three weeks after the goal's first two", async ({ page, store }) => {
+    const log = logOf(FAST, { days: 60, goal: goalFrom(33) });
+    const { entries, goal } = seen(log);
+    expect(fastLossCaution(entries, goal, TODAY, "kg")).toBe(false);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(page.locator("#fast-loss")).toBeHidden();
+  });
+});
+
+test("changing the weight unit redraws the goal, its progress and its forecast, and saves no goal", async ({ page, store, sent }) => {
+  const log = logOf(MOVING, { goal: { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6 } });
+  store.seed(USER_ID, log);
+  await page.goto("/#settings");
+  await expect(page.locator("#settings-view")).toBeVisible();
+  for (const unit of ["kg", "lb", "st"]) {
+    if (unit !== "kg") {
+      await page.locator(`#settings-weight-units [data-unit="${unit}"]`).click();
+      await expect(page.locator(`#settings-weight-units [data-unit="${unit}"]`)).toHaveAttribute("aria-pressed", "true");
+    }
+    const { goal, progress, lastDate } = seen(log, unit);
+    const rows = forecastGoal(progress, -goal.rate, lastDate, TODAY);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(goal.weight, unit)));
+    await expect(page.locator("#progress-note")).toHaveText(numbersOnly(progressNumbers(progress, unit)));
+    await expect(page.locator("#forecast-rows td:nth-child(2)")).toHaveText(rows.map(row => numbersOnly(figures(row.weight, unit))));
+    await expect(page.locator("#forecast-rows td:nth-child(3)")).toHaveText(rows.map(row => new RegExp("^" + escape(shortDate(row.date)) + "(\\D|$)")));
+  }
+  await page.goto("/#overview");
+  await expect(page.locator("#forecast")).toBeVisible();
+  const { goal, progress, lastDate } = seen(log, "st");
+  await expectRows(page, forecastGoal(progress, -goal.rate, lastDate, TODAY), progress, "st");
+  expect(sent.filter(op => op === "set-units")).toHaveLength(2);
+  expect(sent).not.toContain("set-goal");
+});
