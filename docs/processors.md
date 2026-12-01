@@ -23,24 +23,24 @@ GitHub hosts the code, and none of the users' data. Nothing else receives users'
 ## Gaps
 
 1. **Vercel's DPA and the Hobby plan.** The DPA says it applies to customers on the Enterprise and Pro plans, and doesn't mention Hobby.
-   - I couldn't check the project's plan: the Vercel CLI's saved login on this machine expired on 22 November 2026, and the API refused it. The README's "Set up reminders" section describes Hobby's limits for Vercel Schedules, which suggests Hobby.
+   - I couldn't check the project's plan: the Vercel CLI's saved login on this machine expired on 22 November 2026, and the API refused it. [Set up reminders](deployment.md#set-up-reminders) describes Hobby's limits for Vercel Schedules, which suggests Hobby.
    - **To do:** check the plan in the Vercel dashboard. If it's Hobby, ask Vercel in writing whether the DPA covers a Hobby team, or move the project to Pro.
    - Log retention depends on the plan too: runtime logs are kept 1 hour on Hobby and 1 day on Pro. The policy says "up to a day", which holds for both.
 2. **Clerk and health data.** Clerk's DPA "prohibits Customer from using the Services to solicit, display, store, process, send or transmit special categories of data". So nothing from the log may go into Clerk.
    - That means no weight, measurement, note, goal or sex, in `publicMetadata`, `privateMetadata`, `unsafeMetadata` or anywhere else. Comments in `baseline/dist/auth.mjs` (above `startClerk`) and `baseline/dist/app.mjs` (above `connectClerk`) say so.
    - Today the code never writes to the Clerk user. It only reads `id`, `primaryEmailAddress`, `deleteSelfEnabled`, and calls `user.delete()`.
-   - **Residual exposure:** Clerk's scripts run in the same page as the log, so they could read what the page shows. That is the trust any embedded auth SDK needs. The Content Security Policy in `vercel.json` lets in only Clerk's hosts and Cloudflare's bot check. It's report-only until it's switched on (README, "Security headers"), and from then no other script can run on the page.
+   - **Residual exposure:** Clerk's scripts run in the same page as the log, so they could read what the page shows. That is the trust any embedded auth SDK needs. The Content Security Policy in `vercel.json` lets in only Clerk's hosts and Cloudflare's bot check. It's report-only until it's switched on (see [Security headers](deployment.md#security-headers)), and from then no other script can run on the page.
 3. **Vercel's logs.** A Postgres error such as a CHECK violation carries "Failing row contains (…)", with the user ID and the values being saved. So the server never logs an error's message, detail or parameters: `logError` in `server/log.mjs` writes only its kind, its code and a short request ID. The reminder run logs counts, and a failed reminder its status, never the device. `server/csp.mjs` logs a CSP report's directive and blocked host, never the page or the URL's path.
    - `server/tests/api.test.mjs` checks that a constraint error's detail never reaches the log.
    - Vercel's own request log still records each request's IP address and path, which the policy says.
    - Anything that adds a `console` call on the server must keep to this.
 4. **Neon facts to confirm in the console.**
    - The project's region.
-   - The history window, which the policy and README give as 6 hours, the Free plan's default and maximum.
+   - The history window, which the policy and [privacy.md](privacy.md) give as 6 hours, the Free plan's default and maximum.
    - That no manual snapshot exists, since the policy says Baseline makes no other backups.
 
    Neon's sub-processor link redirects to Databricks' list, which has no Neon-specific section.
-5. **The development Clerk instance.** `config.mjs` holds a `pk_test_` key. The README's "Move to a Clerk production instance" has the checklist for the switch. Its users' accounts then live in a different Clerk instance, under the same DPA.
+5. **The development Clerk instance.** `config.mjs` holds a `pk_test_` key. [Move to a Clerk production instance](deployment.md#move-to-a-clerk-production-instance) has the checklist for the switch. Its users' accounts then live in a different Clerk instance, under the same DPA.
 6. **Transfers.** Every service above stores data in the United States. For users in the EU or UK, the transfer rests on each vendor's mechanism: SCCs for Vercel, the DPF or SCCs for Clerk, and the Databricks agreement for Neon. A lawyer should confirm these, and whether Baseline needs an EU representative under GDPR Article 27.
 7. **Sub-processor changes.** Subscribe to each vendor's notices:
    - Vercel: by email, with a 5-day objection window.

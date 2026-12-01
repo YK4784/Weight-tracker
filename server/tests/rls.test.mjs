@@ -11,21 +11,21 @@ import { createStore } from "../store.mjs";
 
 // Proves the row-level security in schema.mjs against a real Neon database.
 // It runs only when TEST_DATABASE_URL is set to the owner's connection string
-// for a Neon branch, best a schema-only one (see README.md, "Check row-level
-// security on a branch"), or for the local Postgres in docker-compose.rls.yml,
+// for a Neon branch, best a schema-only one (see docs/deployment.md, "Check
+// row-level security on a branch"), or for the local Postgres in docker-compose.rls.yml,
 // and is skipped otherwise. Never point it at the production database: it
 // creates a role, and adds and deletes rows. With RLS_TESTS_REQUIRED=1, as in
 // CI, a missing TEST_DATABASE_URL fails the file instead of skipping it.
 //
 // It makes its own login role, baseline_rls_test, with the same grants as
-// baseline_app in README.md, and drops it afterwards. To test a role you made
+// baseline_app in docs/deployment.md, and drops it afterwards. To test a role you made
 // yourself instead, set TEST_DATABASE_URL_APP to its connection string.
 const OWNER_URL = process.env.TEST_DATABASE_URL;
 const GIVEN_APP_URL = process.env.TEST_DATABASE_URL_APP;
 if (!OWNER_URL && process.env.RLS_TESTS_REQUIRED === "1") {
-  throw new Error("RLS_TESTS_REQUIRED=1 is set but TEST_DATABASE_URL isn't, so the row-level security tests can't run. Set TEST_DATABASE_URL (see README.md, \"Check row-level security on a branch\").");
+  throw new Error("RLS_TESTS_REQUIRED=1 is set but TEST_DATABASE_URL isn't, so the row-level security tests can't run. Set TEST_DATABASE_URL (see docs/deployment.md, \"Check row-level security on a branch\").");
 }
-const skip = !OWNER_URL && "set TEST_DATABASE_URL to a Neon branch's connection string to run it (see README.md)";
+const skip = !OWNER_URL && "set TEST_DATABASE_URL to a Neon branch's connection string to run it (see docs/deployment.md)";
 
 // The host db.localtest.me means the local Postgres behind local-neon-http-proxy
 // (docker-compose.rls.yml, and the rls job in CI). The driver then sends its
