@@ -625,3 +625,5 @@ The policy and Your data make these promises. Each line says what makes it true.
 | Unused accounts aren't deleted | No code deletes them. |
 | Changes to the policy ask again | `CONSENT_VERSION` and `hasConsent`. `page.test.mjs` checks that the policy's date matches. |
 | Answers to requests within one month, and appeals | A promise to keep by hand, at the contact address. |
+
+<!-- CodeRabbit test: this PR will be closed without merging. -->
