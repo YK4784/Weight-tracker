@@ -1,11 +1,12 @@
 import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, FAST_LOSS_DAYS, FORECAST_MAX_DAYS, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, OVERALL_MIN_DAYS, QUEUEABLE_OPS, RATE_DAYS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dateOf, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastGoal, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
-import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, readOutbox, signOutWarning, storageKeyFor, takeLogLink, writeLogCache, writeOutbox } from "./account.mjs";
+import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
-import { Refused, Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
+import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
+import { Outbox, syncOutcome } from "./sync.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
@@ -31,10 +32,10 @@ let cacheUpdating = false; // Whether the server's copy is on its way to replace
 // The outbox holds every change that can wait (see QUEUEABLE_OPS) from the
 // moment it's made until the server has it, so a change survives a failed
 // request, going offline and a reload. It lives in localStorage under the
-// account (see readOutbox), and syncOutbox sends it in order, one change at a
-// time. Changes that need a connection, such as reminders, skip it (see sendNow).
-let outbox = []; // [{ id, change }], oldest first.
-let outboxInPage = false; // Whether storage failed, so the outbox lives only in this page.
+// account (see Outbox in sync.mjs), and syncOutbox sends it in order, one
+// change at a time. Changes that need a connection, such as reminders, skip it
+// (see sendNow). It holds the open log's account's changes (see beginSession).
+const outbox = new Outbox(() => localStorage);
 // Changes made in this page that are in the outbox, by id: { done, kept, offer, announced, resolve }.
 // `announced` is whether the user has been told the change is saved on this device.
 // `offer` is an action the message about it carries (see changeState).
@@ -107,33 +108,12 @@ function connectClerk() {
 // sendLog loads Clerk through this, so it's set before anything is sent.
 setClerkLoader(connectClerk);
 
-// Reads this account's outbox again, in case another tab changed it.
-function loadOutbox() {
-  if (outboxInPage) return;
-  try { outbox = readOutbox(localStorage, account.id); } catch { outboxInPage = true; }
-}
-
-// Changes the outbox in storage, or only in the page if storage fails.
-function editOutbox(edit) {
-  if (!outboxInPage) {
-    try {
-      const next = edit(readOutbox(localStorage, account.id));
-      writeOutbox(localStorage, account.id, next);
-      outbox = next;
-      return;
-    } catch {
-      outboxInPage = true;
-    }
-  }
-  outbox = edit(outbox);
-}
-
 // The log on screen: the server's copy with every change still on its way
 // replayed on top, in order. Until the account has agreed to the health data
 // policy, counting an agreement still on its way, the consent step shows in
 // the log's place (see showConsent).
 function showState() {
-  state = applyOps(saved, [...outbox, ...sending].map(item => item.change));
+  state = applyOps(saved, [...outbox.items, ...sending].map(item => item.change));
   if (!hasConsent(state)) {
     showConsent();
     return;
@@ -163,7 +143,7 @@ function showState() {
 function changeState(change, done = null, kept = null, offer = null) {
   if (!QUEUEABLE_OPS.includes(change.op)) return sendNow(change, done);
   const item = { id: newId(), change };
-  editOutbox(items => change.op === "consent" ? [item, ...items] : [...items, item]);
+  outbox.edit(items => change.op === "consent" ? [item, ...items] : [...items, item]);
   const reply = new Promise(resolve => madeHere.set(item.id, { done, kept, offer, announced: false, resolve }));
   showState();
   syncOutbox();
@@ -243,8 +223,8 @@ async function sendOutbox(current) {
   let synced = false; // Whether a change that had waited on this device reached the server.
   showLogStatus();
   for (;;) {
-    loadOutbox();
-    const item = outbox[0];
+    outbox.load();
+    const item = outbox.items[0];
     if (!item || deleting) break;
     const local = madeHere.get(item.id);
     const fresh = local && !local.announced; // Made in this page and not yet said to be on this device.
@@ -252,21 +232,22 @@ async function sendOutbox(current) {
     let failure = null;
     try { result = await enqueue(() => sendLog(item.change, userId)); } catch (error) { failure = error; }
     if (session !== current) return;
-    if (lacksConsent(failure)) {
-      loadOutbox();
+    const outcome = syncOutcome({ result, failure, fresh });
+    if (outcome.kind === "consent") {
+      outbox.load();
       // An agreement made meanwhile has gone to the front, so it goes next.
-      if (outbox[0]?.change.op === "consent" && outbox[0].id !== item.id) continue;
+      if (outbox.items[0]?.change.op === "consent" && outbox.items[0].id !== item.id) continue;
       console.error(failure);
       syncProblem = "consent";
       forgetConsent();
       showState();
       break;
     }
-    if (result || turnedDown(failure) || fresh && !(failure instanceof Unreachable)) {
-      editOutbox(items => items.filter(other => other.id !== item.id));
+    if (outcome.remove) {
+      outbox.edit(items => items.filter(other => other.id !== item.id));
       madeHere.delete(item.id);
     }
-    if (result) {
+    if (outcome.kind === "saved") {
       receive(result.log);
       showState();
       if (fresh) savedChange(item.change, local.kept, local.done, result);
@@ -275,19 +256,19 @@ async function sendOutbox(current) {
       continue;
     }
     console.error(failure);
-    if (turnedDown(failure) && !fresh) {
+    if (outcome.kind === "rejected") {
       showState();
       notify("Couldn’t sync " + changeName(item.change) + ". Baseline didn’t accept it, so it wasn’t saved.", { error: true }).target = changeTarget(item.change);
       continue;
     }
-    if (fresh && !(failure instanceof Unreachable)) {
+    if (outcome.kind === "failed") {
       // As before the outbox, a change that fails while the user waits for it is undone.
       showState();
       saveFailed(item.change, local.done, local.kept, local.offer);
       local.resolve(null);
       continue;
     }
-    syncProblem = failure instanceof Unreachable ? "offline" : failure instanceof Refused && failure.status === 401 ? "sign-in" : "server";
+    syncProblem = outcome.problem;
     break;
   }
   if (syncProblem) {
@@ -308,7 +289,7 @@ async function sendOutbox(current) {
 function announceKept() {
   let told = false;
   let offer = null; // What one of them offers, if any (see changeState).
-  for (const item of outbox) {
+  for (const item of outbox.items) {
     const local = madeHere.get(item.id);
     if (!local || local.announced) continue;
     local.announced = true;
@@ -386,7 +367,7 @@ function showLogStatus() {
       : "Couldn’t update. Showing your log as of " + cacheTime(cachedAt) + ".");
   }
   // Changes from an earlier visit, or another tab, count as told.
-  if (outbox.some(item => madeHere.get(item.id)?.announced !== false)) {
+  if (outbox.items.some(item => madeHere.get(item.id)?.announced !== false)) {
     lines.push("Saved on this device · " + (syncing || cacheUpdating ? "syncing…" : syncProblem === "offline" || syncProblem === null ? "syncing when you’re back online" : "not synced yet"));
   }
   const element = $("log-status");
@@ -1315,7 +1296,8 @@ function beginSession(id, email, confirmed) {
   cachedAt = null;
   cacheUpdating = false;
   resetQueue();
-  loadOutbox();
+  outbox.reset(id);
+  outbox.load();
   return session;
 }
 
@@ -1324,8 +1306,7 @@ function beginSession(id, email, confirmed) {
 function forgetChanges() {
   for (const local of madeHere.values()) local.resolve(null);
   madeHere.clear();
-  outbox = [];
-  outboxInPage = false;
+  outbox.reset();
   sending = [];
   syncing = null;
   syncProblem = null;
@@ -2845,7 +2826,7 @@ function signOut() {
     notify("Signing out needs a connection. Try again when you’re back online.");
     return;
   }
-  loadOutbox();
+  outbox.load();
   const warning = signOutWarning(outbox.length);
   if (!warning) {
     finishSignOut();
@@ -2881,9 +2862,7 @@ async function finishSignOut() {
     if (account?.id !== userId) return;
     // Still signed in, so the copy on this device comes back.
     try { writeLogCache(localStorage, userId, saved); } catch { /* The next reply caches it. */ }
-    if (outbox.length && !outboxInPage) {
-      try { writeOutbox(localStorage, userId, outbox); } catch { outboxInPage = true; }
-    }
+    if (outbox.length) outbox.persist();
     notify("Couldn’t sign out. Check your connection and try again.", { error: true });
     return;
   }

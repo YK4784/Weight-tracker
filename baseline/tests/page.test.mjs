@@ -76,7 +76,7 @@ test("the pages run no outside code but Clerk's, and set no cookies", async () =
   // app. The policy has only the first.
   assert.deepEqual([...page.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="./theme.js">', '<script type="module" src="./app.mjs">']);
   assert.deepEqual([...policy.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="./theme.js">']);
-  const sources = Object.fromEntries(await Promise.all(["theme.js", "app.mjs", "model.mjs", "chart.mjs", "account.mjs", "export.mjs", "words.mjs", "toast.mjs", "request.mjs", "importers.mjs", "import-worker.mjs", "auth.mjs", "config.mjs", "sw.js"].map(async name => [name, await read(name)])));
+  const sources = Object.fromEntries(await Promise.all(["theme.js", "app.mjs", "model.mjs", "chart.mjs", "account.mjs", "export.mjs", "words.mjs", "toast.mjs", "request.mjs", "sync.mjs", "importers.mjs", "import-worker.mjs", "auth.mjs", "config.mjs", "sw.js"].map(async name => [name, await read(name)])));
   for (const [name, source] of Object.entries(sources)) {
     assert.doesNotMatch(source, /document\.cookie|sendBeacon|XMLHttpRequest|new WebSocket|new EventSource|geolocation/, name);
     // The app talks only to its own API, and the worker only fetches what the page asked for.
