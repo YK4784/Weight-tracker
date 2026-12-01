@@ -2731,6 +2731,8 @@ function eraseFailed(failure, message) {
 // anything sent before the deletion. The empty log replaces it on screen.
 function startAfresh(userId, log) {
   forgetChanges();
+  // The same account's log stays open, so its outbox keeps saving to this device.
+  outbox.reset(userId);
   cancelImport();
   importResult = null;
   undoingImports.clear();
