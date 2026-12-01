@@ -29,8 +29,8 @@ function databaseOf(url) {
 // creates and updates them (see schema.mjs) and runs the hourly reminder job,
 // which reads every account's reminder. The owner isn't subject to row-level
 // security, which the job needs. `appUrl`, DATABASE_URL_APP, is a role that
-// owns nothing and may only read and write rows (see README.md, "Limit the
-// app to each user's rows"). Every request from the app runs as that role,
+// owns nothing and may only read and write rows (see docs/deployment.md,
+// "Limit the app to each user's rows"). Every request from the app runs as that role,
 // and each request's transaction first sets app.user_id to the signed-in
 // user, so the policies in schema.mjs hide every other user's rows even from
 // a query that forgets its WHERE clause. Without DATABASE_URL_APP, requests

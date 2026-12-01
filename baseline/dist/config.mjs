@@ -10,8 +10,8 @@
 // - index.html: the preconnect link.
 // - vercel.json: script-src and connect-src in the Content Security Policy.
 // And if the CLERK_PUBLISHABLE_KEY environment variable is set in Vercel, which
-// overrides this key on the server, change or remove it. README.md, "Move to a
-// Clerk production instance", has the whole checklist.
+// overrides this key on the server, change or remove it. "Move to a Clerk
+// production instance" in docs/deployment.md has the whole checklist.
 export const CLERK_PUBLISHABLE_KEY = "pk_test_ZW5hYmxpbmctZHVjay03NDY0LmNsZXJrLmFjY291bnRzLmRldiQ";
 
 // The public half of the VAPID key pair that signs weigh-in reminders (see

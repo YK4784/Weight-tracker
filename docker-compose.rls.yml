@@ -1,6 +1,6 @@
 # A disposable Postgres behind Neon's HTTP proxy, for server/tests/rls.test.mjs.
-# CI's rls job runs the same two images. See README.md, "Check row-level
-# security on a branch":
+# CI's rls job runs the same two images. See "Check row-level security on a
+# branch" in docs/deployment.md:
 #
 #   docker compose -f docker-compose.rls.yml up -d
 #   npm run test:rls

@@ -13,7 +13,8 @@ const frontendApi = "https://" + frontendApiFor(CLERK_PUBLISHABLE_KEY);
 const rules = vercel.headers ?? [];
 const everyRoute = rules.find(rule => rule.source === "/(.*)");
 const headers = Object.fromEntries((everyRoute?.headers ?? []).map(({ key, value }) => [key.toLowerCase(), value]));
-// The policy, report-only until it's switched on (see README.md).
+// The policy, report-only until it's switched on (see "Security headers" in
+// docs/deployment.md).
 const policyHeader = ["content-security-policy", "content-security-policy-report-only"].filter(name => headers[name]);
 const policy = Object.fromEntries((headers[policyHeader[0]] ?? "").split(";").map(part => part.trim().split(/\s+/)).filter(([name]) => name)
   .map(([name, ...sources]) => [name, sources]));
