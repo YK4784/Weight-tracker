@@ -1758,13 +1758,18 @@ test("a goal saved before the cap on the target rate can't be set again as it wa
   assert.equal(inverseOf({ op: "clear-goal" }, goal(1.351)).goal.rate, 1.351);
 });
 
-test("the log keeps up to 10 recent imports that have weigh-ins left, and each imported weigh-in's source", async () => {
+test("the log keeps up to 10 recent imports that have weigh-ins or waists left, and each imported weigh-in's source", async () => {
   const { IMPORTS_LISTED, normalizeImports, sourceName, sourcePhrase, validSource } = await import("../dist/model.mjs");
   const item = index => ({ id: "batch-" + index, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: index + 1, extra: "dropped" });
   assert.equal(IMPORTS_LISTED, 10);
-  assert.deepEqual(normalizeImports([item(0)]), [{ id: "batch-0", source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1 }]);
+  // A log saved before imports brought waists has no `waists`, which counts as none.
+  assert.deepEqual(normalizeImports([item(0)]), [{ id: "batch-0", source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0 }]);
   assert.equal(normalizeImports(Array.from({ length: 12 }, (_, index) => item(index))).length, 10);
-  for (const bad of [{ count: 0 }, { count: 1.5 }, { source: "Apple Health" }, { createdAt: "yesterday" }, { id: "" }, { id: "x".repeat(65) }]) {
+  // An import that added only waist measurements is listed, so it can be undone.
+  assert.deepEqual(normalizeImports([{ ...item(0), count: 0, waists: 4 }]).map(entry => [entry.count, entry.waists]), [[0, 4]]);
+  assert.deepEqual(normalizeImports([{ ...item(0), count: 2, waists: 3 }]).map(entry => [entry.count, entry.waists]), [[2, 3]]);
+  for (const bad of [{ count: 0 }, { count: 1.5 }, { count: -1, waists: 2 }, { count: 0, waists: 0 }, { waists: 1.5 }, { waists: "2" }, { count: 0, waists: null },
+    { source: "Apple Health" }, { createdAt: "yesterday" }, { id: "" }, { id: "x".repeat(65) }]) {
     assert.deepEqual(normalizeImports([{ ...item(0), ...bad }]), [], JSON.stringify(bad));
   }
   assert.deepEqual(normalizeImports("nope"), []);

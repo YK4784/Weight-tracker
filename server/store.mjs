@@ -104,26 +104,53 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
             )
             SELECT count(*)::int AS added FROM added`
         ];
-      // Removes the import's weigh-ins that haven't been saved since, and the
-      // import itself. The last query counts what was removed.
+      // Adds the waist measurements on dates the log doesn't have, and never
+      // changes one it has, as merge-import does weigh-ins, under the same
+      // batch. The body fat formula is set only where the profile has none,
+      // and only once a waist went in. The last query counts what went in.
+      case "merge-waists":
+        return [
+          sql`INSERT INTO profiles (user_id, started) VALUES (${userId}, true)
+              ON CONFLICT (user_id) DO UPDATE SET started = true, updated_at = now()`,
+          sql`INSERT INTO import_batches (id, user_id, source) VALUES (${change.batch}, ${userId}, ${change.source}) ON CONFLICT (id) DO NOTHING`,
+          sql`
+            WITH added AS (
+              INSERT INTO waist_measurements (user_id, date, waist_cm, import_batch)
+              SELECT ${userId}, t.date, t.waist, ${change.batch}
+              FROM unnest(${change.waists.map(item => item.date)}::date[], ${change.waists.map(item => item.waist)}::numeric[]) AS t(date, waist)
+              WHERE EXISTS (SELECT 1 FROM import_batches WHERE id = ${change.batch} AND user_id = ${userId})
+              ON CONFLICT (user_id, date) DO NOTHING
+              RETURNING 1
+            ), sex AS (
+              UPDATE profiles SET sex = ${change.sex}::text, updated_at = now()
+              WHERE user_id = ${userId} AND sex IS NULL AND ${change.sex}::text IS NOT NULL AND EXISTS (SELECT 1 FROM added)
+            )
+            SELECT count(*)::int AS added FROM added`
+        ];
+      // Removes the import's weigh-ins and waist measurements that haven't been
+      // saved since, and the import itself. It leaves the body fat formula, as
+      // it leaves a height or goal restored with the import. The last query
+      // counts what was removed.
       case "undo-import":
         return [
           sql`DELETE FROM import_batches WHERE user_id = ${userId} AND id = ${change.batch}`,
           sql`
-            WITH removed AS (DELETE FROM weigh_ins WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1)
-            SELECT count(*)::int AS removed FROM removed`
+            WITH removed AS (DELETE FROM weigh_ins WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1),
+                 removed_waists AS (DELETE FROM waist_measurements WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1)
+            SELECT (SELECT count(*)::int FROM removed) AS removed, (SELECT count(*)::int FROM removed_waists) AS removed_waists`
         ];
       case "delete-weight":
         return [sql`DELETE FROM weigh_ins WHERE user_id = ${userId} AND date = ${change.date}::date`];
       case "set-height":
         return [sql`INSERT INTO profiles (user_id, started, height_cm) VALUES (${userId}, true, ${change.height})
                     ON CONFLICT (user_id) DO UPDATE SET started = true, height_cm = excluded.height_cm, updated_at = now()`];
+      // Saving an imported waist again takes it out of its import, as for weigh-ins.
       case "save-waist":
         return [
           sql`INSERT INTO profiles (user_id, started, sex) VALUES (${userId}, true, ${change.sex})
               ON CONFLICT (user_id) DO UPDATE SET started = true, sex = excluded.sex, updated_at = now()`,
           sql`INSERT INTO waist_measurements (user_id, date, waist_cm) VALUES (${userId}, ${change.date}::date, ${change.waist})
-              ON CONFLICT (user_id, date) DO UPDATE SET waist_cm = excluded.waist_cm, updated_at = now()`
+              ON CONFLICT (user_id, date) DO UPDATE SET waist_cm = excluded.waist_cm, import_batch = NULL, updated_at = now()`
         ];
       case "delete-waist":
         return [sql`DELETE FROM waist_measurements WHERE user_id = ${userId} AND date = ${change.date}::date`];
@@ -252,11 +279,15 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, waist_cm::float8 AS waist
               FROM waist_measurements WHERE user_id = ${userId} ORDER BY date`,
           sql`SELECT endpoint FROM push_subscriptions WHERE user_id = ${userId} ORDER BY created_at, endpoint`,
-          // The recent imports with weigh-ins left to undo (see normalizeImports in model.mjs).
-          sql`SELECT b.id, b.source, to_char(b.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at, count(*)::int AS count
-              FROM import_batches b JOIN weigh_ins w ON w.user_id = b.user_id AND w.import_batch = b.id
-              WHERE b.user_id = ${userId}
-              GROUP BY b.id ORDER BY b.created_at DESC, b.id LIMIT ${IMPORTS_LISTED}`
+          // The recent imports with weigh-ins or waist measurements left to
+          // undo (see normalizeImports in model.mjs).
+          sql`SELECT * FROM (
+                SELECT b.id, b.source, to_char(b.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at, b.created_at AS made,
+                       (SELECT count(*)::int FROM weigh_ins w WHERE w.user_id = b.user_id AND w.import_batch = b.id) AS count,
+                       (SELECT count(*)::int FROM waist_measurements m WHERE m.user_id = b.user_id AND m.import_batch = b.id) AS waists
+                FROM import_batches b WHERE b.user_id = ${userId}
+              ) AS t WHERE count > 0 OR waists > 0
+              ORDER BY made DESC, id LIMIT ${IMPORTS_LISTED}`
         ]);
       } catch (error) {
         throw error?.code === CONSENT_ERROR_CODE ? new ConsentRequired() : error;
@@ -281,12 +312,16 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
         // A weigh-in typed in Baseline has no source, so the reply leaves it out.
         entries: entries.map(({ source, ...entry }) => source ? { ...entry, source } : entry),
         waists,
-        imports: imports.map(row => ({ id: row.id, source: row.source, createdAt: row.created_at, count: row.count }))
+        imports: imports.map(row => ({ id: row.id, source: row.source, createdAt: row.created_at, count: row.count, waists: row.waists }))
       } };
       if (change?.op === "update-weight") result.found = written.length > 0;
       if (change?.op === "import") result.imported = written[0]?.imported > 0;
       if (change?.op === "merge-import") result.added = written[0]?.added ?? 0;
-      if (change?.op === "undo-import") result.removed = written[0]?.removed ?? 0;
+      if (change?.op === "merge-waists") result.addedWaists = written[0]?.added ?? 0;
+      if (change?.op === "undo-import") {
+        result.removed = written[0]?.removed ?? 0;
+        result.removedWaists = written[0]?.removed_waists ?? 0;
+      }
       return result;
     },
 
