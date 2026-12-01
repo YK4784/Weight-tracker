@@ -2156,19 +2156,21 @@ function showYourData() {
 
 // Import: weigh-ins from a file, in Settings. The file is read on this
 // device, off the page's thread (import-worker.mjs), and only the weigh-ins
-// in it are sent. Before anything is saved, a preview compares them with the
-// log on screen (see importers.mjs). Importing adds weigh-ins only on dates
-// the log doesn't have, in parts of MERGE_PART, all under one batch, which
-// the recent imports list can undo. It needs a connection, and never waits on
-// this device (see merge-import and undo-import in server/ops.mjs).
-const MERGE_PART = 5000; // MAX_MERGE_ENTRIES in server/ops.mjs.
+// in it are sent, with the waist measurements, height, goal and body fat
+// formula of Baseline's own export. Before anything is saved, a preview
+// compares them with the log on screen (see importers.mjs). Importing adds
+// weigh-ins, then waists, only on dates the log doesn't have, in parts of
+// MERGE_PART, all under one batch, which the recent imports list can undo. It
+// needs a connection, and never waits on this device (see merge-import,
+// merge-waists and undo-import in server/ops.mjs).
+const MERGE_PART = 5000; // MAX_MERGE_ENTRIES and MAX_MERGE_WAISTS in server/ops.mjs.
 const IMPORT_EXAMPLES = 3; // Weigh-ins shown from each group in the preview.
 // The import on screen, or null: { names, stage, progress, error, file,
 // answers, resolved, key, send }. `stage` is "reading", "error", "preview",
 // "sending" or "failed"; `file` is what the worker read; `answers` holds the
 // user's { dateOrder, unit }; `resolved` is resolveImport's result for them;
-// `send` follows the parts on their way, with the preview as it was when
-// they set off, so the counts hold still while the parts land.
+// `send` follows the parts on their way, with the preview and the log as they
+// were when they set off, so the counts hold still while the parts land.
 let importing = null;
 let importWorker = null;
 let importLib = null; // importers.mjs, once it has loaded.
@@ -2308,18 +2310,19 @@ function showImport() {
   if (job.stage === "error") {
     status = job.error;
   } else if (!reading) {
-    const { resolved, preview } = job.send ? job.send.shown : resolveImporting();
+    const { resolved, preview, log } = job.send ? job.send.shown : { ...resolveImporting(), log: state };
     showImportQuestions(resolved);
     // Once parts are on their way, the answers they were read with stay.
     $("import-order").disabled = $("import-unit").disabled = Boolean(job.send);
     $("import-summary").hidden = !preview;
     if (preview) {
-      showImportPreview(resolved, preview);
+      showImportPreview(resolved, preview, log);
       const fresh = preview.fresh.length;
-      const restores = importLib.restoreChanges(resolved.restore, state);
-      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + count(fresh, "weigh-in")
-        : restores.length ? "Restore your " + restoredWords(restores) : "Nothing to import";
-      ready = (fresh > 0 || restores.length > 0) && job.stage !== "sending";
+      const restores = importLib.restoreChanges(resolved.restore, log);
+      const waists = importLib.waistRestore(resolved.restore, log).fresh.length;
+      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + importedWords(fresh, waists)
+        : restores.length || waists ? "Restore your " + restoredWords(restores, waists) : "Nothing to import";
+      ready = (fresh > 0 || restores.length > 0 || waists > 0) && job.stage !== "sending";
       if (!resolved.rows.length && !resolved.rejected.length) status = "There are no weigh-ins in this file.";
       else if (!fresh && resolved.rows.length) status = "Every date in this file is already in your log.";
     } else {
@@ -2376,7 +2379,7 @@ function showImportQuestions(resolved) {
   }
 }
 
-function showImportPreview(resolved, preview) {
+function showImportPreview(resolved, preview, log) {
   const range = preview.from ? (preview.from === preview.to ? prettyDate(preview.from, "full") : prettyDate(preview.from, "full") + " – " + prettyDate(preview.to, "full")) : "";
   $("import-range").textContent = [range, resolved.unit && "weights in " + unitWords[resolved.unit]].filter(Boolean).join(" · ");
   $("import-range").hidden = !$("import-range").textContent;
@@ -2395,33 +2398,50 @@ function showImportPreview(resolved, preview) {
       reason + (total > 1 ? " (" + total.toLocaleString("en-US") + ")" : "") + ": " + row.place + [row.date, row.weight].filter(Boolean).map(text => " · " + text).join("")));
   }
   $("import-groups").replaceChildren(...groups);
-  listOf("import-restores", restoreLines(resolved.restore));
+  listOf("import-restores", restoreLines(resolved.restore, log));
   listOf("import-warnings", resolved.warnings);
 }
 
-// "height", "goal" or "height and goal", for what `changes` (from
-// restoreChanges) restore.
-const restoredWords = changes => changes.map(change => change.op === "set-height" ? "height" : "goal").join(" and ");
+// "a, b and c".
+const listed = items => items.join(", ").replace(/, ([^,]*)$/, " and $1");
+
+// "height", "goal", "height and goal", or with "waist measurements" when
+// `waists` is more than 0, for what `changes` (from restoreChanges) restore.
+const restoredWords = (changes, waists = 0) =>
+  listed([...changes.map(change => change.op === "set-height" ? "height" : "goal"), ...waists ? [waists === 1 ? "waist measurement" : "waist measurements"] : []]);
+
+// "340 weigh-ins and 12 waist measurements", leaving out a count of 0.
+const importedWords = (weighIns, waists = 0) =>
+  [weighIns && count(weighIns, "weigh-in"), waists && count(waists, "waist measurement")].filter(Boolean).join(" and ");
 
 // A line for each part of the log that Baseline's export can restore: what it
-// restores, in the account's units, where the log has none, or that the log
+// restores, in the account's units, where `log` has none, or that the log
 // keeps its own.
-function restoreLines(restore) {
+function restoreLines(restore, log) {
   if (!restore) return [];
   const lines = [];
   if (restore.heightCm !== null) {
-    lines.push(state.height === null ? "Restores your height, " + heightParts(restore.heightCm, state.units.height).map(part => part.join(" ")).join(" ") + "."
+    lines.push(log.height === null ? "Restores your height, " + heightParts(restore.heightCm, state.units.height).map(part => part.join(" ")).join(" ") + "."
       : "Keeps your height. The file’s isn’t imported.");
   }
   if (restore.goal) {
     let text = "Keeps your goal. The file’s isn’t imported.";
-    if (!state.goal) {
+    if (!log.goal) {
       text = "Restores your goal: " + weight(restore.goal.weight) + ", started " + shortDate(restore.goal.startDate);
       // A goal saved before the cap on the target rate comes back without it.
       text += restore.goalRateLeftOut === null ? "." : ". Its target rate of " + rateFormat.format(perUnit(restore.goalRateLeftOut)) + " " + rateUnit() +
         " a week is faster than Baseline now saves, so the goal is restored without one.";
     }
     lines.push(text);
+  }
+  const waists = importLib.waistRestore(restore, log);
+  if (waists.fresh.length) {
+    const latest = waists.fresh.at(-1);
+    lines.push("Restores " + count(waists.fresh.length, "waist measurement") + (waists.fresh.length > 1 ? ", the latest " : ", ") + waist(latest.waist) + " on " + shortDate(latest.date) +
+      (waists.sex ? ", and the " + waists.sex + " body fat formula." : "."));
+  }
+  if (waists.kept.length) {
+    lines.push("Keeps your waist " + (waists.kept.length === 1 ? "measurement on 1 date. The file’s isn’t imported." : "measurements on " + count(waists.kept.length, "date") + ". The file’s aren’t imported."));
   }
   return lines;
 }
@@ -2438,7 +2458,7 @@ function showRecentImports(offline) {
     name.className = "import-source";
     name.textContent = sourceName(item.source);
     const detail = document.createElement("p");
-    detail.textContent = count(item.count, "weigh-in") + " · imported " + shortDate(localToday(new Date(item.createdAt)));
+    detail.textContent = importedWords(item.count, item.waists) + " · imported " + shortDate(localToday(new Date(item.createdAt)));
     text.append(name, detail);
     const actions = document.createElement("div");
     actions.className = "setting-actions";
@@ -2463,42 +2483,60 @@ async function sendImport() {
   if (!job || !state || job.stage !== "preview" && job.stage !== "failed" || navigator.onLine === false) return;
   if (job.stage === "preview") {
     const { resolved, preview } = resolveImporting();
-    if (!preview || !preview.fresh.length && !importLib.restoreChanges(resolved.restore, state).length) return;
-    job.send = { batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length, restore: resolved.restore, shown: { resolved, preview } };
+    const waists = importLib.waistRestore(resolved.restore, state);
+    if (!preview || !preview.fresh.length && !importLib.restoreChanges(resolved.restore, state).length && !waists.fresh.length) return;
+    job.send = {
+      batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length,
+      waistParts: importLib.waistImportParts(waists.fresh, waists.sex, MERGE_PART), waistNext: 0, waistTotal: waists.fresh.length,
+      restore: resolved.restore, shown: { resolved, preview, log: state }
+    };
   }
   const send = job.send;
   const current = session;
   const userId = account.id;
   Object.assign(job, { stage: "sending", error: null });
   showImport();
-  while (send.next < send.parts.length) {
-    const part = send.parts[send.next];
+  // Sends one part, and takes the log it brings back. False, with the panel
+  // showing why, if it didn't land.
+  const sendPart = async change => {
     let result = null;
     let failure = null;
-    try { result = await enqueue(() => sendLog({ op: "merge-import", batch: send.batch, source: send.source, entries: part }, userId)); } catch (error) { failure = error; }
-    if (session !== current || importing !== job) return;
+    try { result = await enqueue(() => sendLog(change, userId)); } catch (error) { failure = error; }
+    if (session !== current || importing !== job) return false;
     if (failure) {
       console.error(failure);
       if (lacksConsent(failure)) {
         importing = null;
         forgetConsent();
         showState();
-        return;
+        return false;
       }
       const sofar = send.sent ? " " + send.sent.toLocaleString("en-US") + " of " + count(send.total, "weigh-in") + " are in your log, and Recent imports can undo them." : "";
       Object.assign(job, { stage: "failed", error: (turnedDown(failure) ? "Baseline didn’t accept part of this file." : failure instanceof Unreachable ? "Couldn’t reach Baseline. Check your connection and try again." : "Couldn’t import. Try again.") + sofar });
       showImport();
-      return;
+      return false;
     }
+    receive(result.log);
+    return true;
+  };
+  while (send.next < send.parts.length) {
+    const part = send.parts[send.next];
+    if (!await sendPart({ op: "merge-import", batch: send.batch, source: send.source, entries: part })) return;
     send.next++;
     send.sent += part.length;
-    receive(result.log);
     showState();
   }
-  // Without weigh-ins to send, no reply has brought the log as the server has
+  // The waist measurements go after the weigh-ins, under the same batch, and
+  // only on dates the log has none: one saved since the preview stays.
+  while (send.waistNext < send.waistParts.length) {
+    if (!await sendPart({ op: "merge-waists", batch: send.batch, source: send.source, ...send.waistParts[send.waistNext] })) return;
+    send.waistNext++;
+    showState();
+  }
+  // Without anything to send, no reply has brought the log as the server has
   // it now, so it's read first, and a height or goal saved on another device
   // since this page last read the log stays.
-  if (!send.parts.length) {
+  if (!send.parts.length && !send.waistParts.length) {
     let result = null;
     let failure = null;
     try { result = await enqueue(() => sendLog(null, userId)); } catch (error) { failure = error; }
@@ -2513,7 +2551,8 @@ async function sendImport() {
     showState();
   }
   importing = null;
-  const added = send.total ? saved.imports.find(item => item.id === send.batch)?.count ?? 0 : 0;
+  const batch = saved.imports.find(item => item.id === send.batch);
+  const added = importedWords(batch?.count ?? 0, batch?.waists ?? 0);
   // The height and goal go only where the log still has none, as it is now:
   // one set since the preview stays. Each is an ordinary change, which waits
   // on this device and is sent again like any other. Only those saved, on the
@@ -2531,10 +2570,10 @@ async function sendImport() {
   const restored = restores.length ? "your " + restoredWords(restores) : "";
   const unsaved = wanted.filter(change => !restores.includes(change));
   const failed = unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "";
-  if (added) importResult = "Imported " + count(added, "weigh-in") + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + "." + failed;
+  if (added) importResult = "Imported " + added + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + "." + failed;
   else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + "." + failed;
   else if (failed) importResult = "Nothing was imported." + failed;
-  else if (send.total) importResult = "Nothing was imported. Every date was already in your log.";
+  else if (send.total || send.waistTotal) importResult = "Nothing was imported. Every date was already in your log.";
   else importResult = "Nothing was imported. Your log already has " + importLib.restoreChanges(send.restore, {}).map(change => change.op === "set-height" ? "a height" : "a goal").join(" and ") + ".";
   showImport();
   $("import-choose").focus({ preventScroll: true });
@@ -2579,7 +2618,8 @@ async function undoImport(batch) {
   importResult = null;
   receive(result.log);
   showState();
-  notify("Import undone. " + (result.removed ? count(result.removed, "weigh-in") + " removed." : "Nothing was left to remove.") + restoresStay(batch));
+  const removed = importedWords(result.removed ?? 0, result.removedWaists ?? 0);
+  notify("Import undone. " + (removed ? removed + " removed." : "Nothing was left to remove.") + restoresStay(batch));
 }
 
 let undoImportTarget = null;
@@ -2587,7 +2627,8 @@ function openUndoImport(batch) {
   const item = state?.imports.find(entry => entry.id === batch);
   if (!item) return;
   undoImportTarget = batch;
-  $("undo-import-text").textContent = "Remove the " + count(item.count, "weigh-in") + " this import added? Weigh-ins you’ve edited since will stay." + restoresStay(batch);
+  const edited = item.count && item.waists ? "Weigh-ins and waist measurements" : item.waists ? "Waist measurements" : "Weigh-ins";
+  $("undo-import-text").textContent = "Remove the " + importedWords(item.count, item.waists) + " this import added? " + edited + " you’ve edited since will stay." + restoresStay(batch);
   $("undo-import-dialog").showModal();
   $("undo-import-cancel").focus();
 }

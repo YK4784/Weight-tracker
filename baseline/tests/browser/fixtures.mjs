@@ -18,26 +18,29 @@ const TOKEN = "smoke-token";
 // applyOp, turns down one that saves data before the account has agreed to
 // the health data policy, and returns { log }.
 //
-// applyOp doesn't know merge-import, undo-import, delete-data or
-// delete-account, which only the SQL in server/store.mjs (writes and run)
+// applyOp doesn't know merge-import, merge-waists, undo-import, delete-data
+// or delete-account, which only the SQL in server/store.mjs (writes and run)
 // applies, so they're done here as it does them. normalizeState keeps no batch
-// ids, so the store keeps, per user, the import each imported weigh-in still
-// belongs to (weigh_ins.import_batch) and the imports (import_batches).
+// ids, so the store keeps, per user, the import each imported weigh-in and
+// waist measurement still belongs to (weigh_ins.import_batch and
+// waist_measurements.import_batch) and the imports (import_batches).
 //
 // A plain read, like the SQL's SELECTs, adds no rows, so `holds` tells an
 // account with no rows at all from one with an empty profile.
 export function memoryStore() {
   const logs = new Map();
   const batchOf = new Map(); // userId → Map(date → batch id)
+  const waistBatchOf = new Map(); // userId → Map(date → batch id), for waists
   const batches = new Map(); // userId → [{ id, source, createdAt }]
   return {
     seed(userId, log) { logs.set(userId, normalizeState(log)); },
     // Whether the store has any row for the user.
-    holds(userId) { return logs.has(userId) || Boolean(batchOf.get(userId)?.size) || Boolean(batches.get(userId)?.length); },
+    holds(userId) { return logs.has(userId) || Boolean(batchOf.get(userId)?.size) || Boolean(waistBatchOf.get(userId)?.size) || Boolean(batches.get(userId)?.length); },
     async run(userId, change = null) {
       let state = logs.get(userId) ?? normalizeState({});
       if (needsConsent(change) && !hasConsent(state)) throw new ConsentRequired();
       const imported = batchOf.get(userId) ?? new Map();
+      const importedWaists = waistBatchOf.get(userId) ?? new Map();
       let imports = batches.get(userId) ?? [];
       const result = {};
       if (change?.op === "update-weight") result.found = state.entries.some(entry => entry.date === change.date);
@@ -53,46 +56,72 @@ export function memoryStore() {
         state = normalizeState({ ...state, started: true, entries: [...state.entries, ...added] });
         for (const entry of added) imported.set(entry.date, change.batch);
         result.added = added.length;
+      } else if (change?.op === "merge-waists") {
+        // Adds waists only on dates the log has none, under the batch, which
+        // this request makes if the weigh-ins didn't. The formula goes in only
+        // where there's none, and only once a waist did.
+        if (!imports.some(item => item.id === change.batch)) imports = [...imports, { id: change.batch, source: change.source, createdAt: NOW_SECOND }];
+        const have = new Set(state.waists.map(item => item.date));
+        const added = change.waists.filter(item => !have.has(item.date));
+        const sex = state.sex ?? (added.length ? change.sex : null);
+        state = normalizeState({ ...state, started: true, sex, waists: [...state.waists, ...added] });
+        for (const item of added) importedWaists.set(item.date, change.batch);
+        result.addedWaists = added.length;
       } else if (change?.op === "undo-import") {
-        // Removes the import, and its weigh-ins that are still in it.
+        // Removes the import, and its weigh-ins and waists that are still in
+        // it. The formula stays.
         imports = imports.filter(item => item.id !== change.batch);
-        const gone = new Set([...imported].filter(([, batch]) => batch === change.batch).map(([date]) => date));
-        state = normalizeState({ ...state, entries: state.entries.filter(entry => !gone.has(entry.date)) });
+        const inBatch = map => new Set([...map].filter(([, batch]) => batch === change.batch).map(([date]) => date));
+        const gone = inBatch(imported);
+        const goneWaists = inBatch(importedWaists);
+        state = normalizeState({ ...state, entries: state.entries.filter(entry => !gone.has(entry.date)), waists: state.waists.filter(item => !goneWaists.has(item.date)) });
         for (const date of gone) imported.delete(date);
+        for (const date of goneWaists) importedWaists.delete(date);
         result.removed = gone.size;
+        result.removedWaists = goneWaists.size;
       } else if (change?.op === "delete-data") {
         // Every row goes, and a bare profile that stays started takes its place.
         state = normalizeState({ started: true });
         imported.clear();
+        importedWaists.clear();
         imports = [];
       } else if (change?.op === "delete-account") {
         // Every row goes (deleteRows), and unlike delete-data, no profile is
         // put back: the reads that follow find nothing.
         state = normalizeState({});
         imported.clear();
+        importedWaists.clear();
         imports = [];
       } else if (change) {
         state = applyOp(state, change);
         // Saving a weigh-in again takes it out of its import, and deleting it
         // removes it, so undoing the import leaves either alone.
         if (["save-weight", "update-weight", "delete-weight"].includes(change.op)) imported.delete(change.date);
+        if (["save-waist", "delete-waist"].includes(change.op)) importedWaists.delete(change.date);
       }
       if (change?.op === "delete-account") {
         logs.delete(userId);
         batchOf.delete(userId);
+        waistBatchOf.delete(userId);
         batches.delete(userId);
       } else if (change) {
         logs.set(userId, state);
         batchOf.set(userId, imported);
+        waistBatchOf.set(userId, importedWaists);
         batches.set(userId, imports);
       }
       const { version, ...log } = state;
-      // The imports with weigh-ins left to undo, newest first, as run's last read.
-      const counts = new Map();
-      for (const batch of imported.values()) counts.set(batch, (counts.get(batch) ?? 0) + 1);
-      log.imports = imports.filter(item => counts.has(item.id))
+      // The imports with weigh-ins or waists left to undo, newest first, as run's last read.
+      const tally = map => {
+        const counts = new Map();
+        for (const batch of map.values()) counts.set(batch, (counts.get(batch) ?? 0) + 1);
+        return counts;
+      };
+      const counts = tally(imported);
+      const waistCounts = tally(importedWaists);
+      log.imports = imports.filter(item => counts.has(item.id) || waistCounts.has(item.id))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
-        .slice(0, IMPORTS_LISTED).map(item => ({ ...item, count: counts.get(item.id) }));
+        .slice(0, IMPORTS_LISTED).map(item => ({ ...item, count: counts.get(item.id) ?? 0, waists: waistCounts.get(item.id) ?? 0 }));
       return { log, ...result };
     }
   };

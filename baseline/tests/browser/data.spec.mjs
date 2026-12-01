@@ -575,7 +575,7 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     await page.locator("#import-file").setInputFiles([exportFile, second]);
     await expect(page.locator("#import-summary")).toBeVisible();
     await expect(restoreLines(page)).toHaveCount(0);
-    await expect(page.locator("#import-warnings li")).toHaveText(["A height and a goal are restored only from one export at a time. To restore them, import one file on its own."]);
+    await expect(page.locator("#import-warnings li")).toHaveText(["A height, a goal and waist measurements are restored only from one export at a time. To restore them, import one file on its own."]);
     await page.locator("#import-submit").click();
     await expect(page.locator("#import-panel")).toBeHidden();
     await expect(page.locator("#import-result")).toHaveText("Imported 4 weigh-ins from a Baseline export.");
@@ -584,6 +584,172 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     const log = await stored(store);
     expect(log.height).toBeNull();
     expect(log.goal).toBeNull();
+    await expectClean(page, problems);
+  });
+});
+
+test.describe("restoring waist measurements and the body fat formula from Baseline's own export", () => {
+  const consent = { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" };
+  const units = { weight: "kg", height: "cm" };
+  // A log with weigh-ins on each of the last 20 days, four waists among them
+  // and the formula, so the body fat card has figures and a history.
+  const entries = Array.from({ length: 20 }, (_, index) => ({ date: day(index - 20), weight: Math.round((84 - index * .1) * 100) / 100 }));
+  const waists = [{ date: day(-18), waist: 92.4 }, { date: day(-12), waist: 91.8 }, { date: day(-6), waist: 91.13 }, { date: day(-1), waist: 90.5 }];
+  const backup = normalizeState({ started: true, consent, units, height: 178.5, sex: "male", goal: { weight: 75, startDate: day(-20), startWeight: 84, rate: .5, milestones: 10 }, entries, waists });
+  const exportFile = (log = backup) => ({ name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: Buffer.from(exportJson(log, new Date(TODAY + "T12:00:00Z"))) });
+  const waistRows = page => page.locator("#waist-rows tr");
+  const restoreLines = page => page.locator("#import-restores li");
+  const choose = async (page, file = exportFile()) => {
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles(file);
+    await expect(page.locator("#import-summary")).toBeVisible();
+  };
+  // What the body fat card shows: the overview's figure, the section's
+  // figures, and the dates and waists in its table.
+  const bodyFatCard = async page => {
+    await page.goto("/#overview");
+    await expect(page.locator("#body-fat")).toBeVisible();
+    await expect(page.locator("#fat-figures")).toBeVisible();
+    return {
+      value: await page.locator("#fat-value").textContent(),
+      figures: await page.locator("#fat-figures").innerText(),
+      rows: await waistRows(page).evaluateAll(rows => rows.map(row => row.dataset.waistEdit + " " + row.innerText.replace(/\s+/g, " ").trim()))
+    };
+  };
+
+  test("export, delete the data, import the file: every weigh-in, the height, the goal, every waist and the formula come back, and undo takes the waists", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, backup);
+    const before = await bodyFatCard(page);
+    expect(before.rows).toHaveLength(4);
+    expect(before.value).toMatch(/%$/);
+
+    // Download everything (JSON), as the user would.
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    const downloading = page.waitForEvent("download");
+    await page.locator("#download-json").click();
+    const file = await readFile(await (await downloading).path());
+
+    // Delete my data.
+    await page.locator("#delete-data").click();
+    await page.locator("#erase-word").fill(DELETE_WORD);
+    await page.locator("#erase-submit").click();
+    await expect(page.locator("#erase-dialog")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).entries).toEqual([]);
+    // Deleting withdraws the agreement, so agree again first.
+    await expect(page.locator("#consent")).toBeVisible();
+    await page.locator("#consent-agree").check();
+    await page.locator("#consent-continue").click();
+    await expect.poll(async () => (await stored(store)).consent).not.toBeNull();
+    const emptied = await stored(store);
+    expect([emptied.waists, emptied.sex, emptied.height, emptied.goal]).toEqual([[], null, null, null]);
+
+    // Import the file.
+    await choose(page, { name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: file });
+    await expect(restoreLines(page)).toHaveText([
+      "Restores your height, 178.5 cm.",
+      "Restores your goal: 75.0 kg, started " + prettyDate(backup.goal.startDate) + ".",
+      "Restores 4 waist measurements, the latest 90.5 cm on " + prettyDate(day(-1)) + ", and the male body fat formula."
+    ]);
+    await expect(page.locator("#import-warnings li")).toHaveCount(0);
+    await expect(page.locator("#import-submit")).toHaveText("Import 20 weigh-ins and 4 waist measurements");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 20 weigh-ins and 4 waist measurements from a Baseline export, and restored your height and goal.");
+    // The weigh-ins go first, then the waists under the same batch.
+    const [merge] = ops(changes, "merge-import");
+    expect(ops(changes, "merge-waists")).toEqual([{ op: "merge-waists", batch: merge.batch, source: "baseline", waists, sex: "male" }]);
+    expect(changes.map(change => change.op).filter(op => op.startsWith("merge-"))).toEqual(["merge-import", "merge-waists"]);
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    const restored = await stored(store);
+    expect(restored.entries).toEqual(backup.entries);
+    expect(restored.waists).toEqual(backup.waists);
+    expect(restored.sex).toBe("male");
+    expect(restored.height).toBe(178.5);
+
+    // The body fat card shows the same figures and history as before.
+    expect(await bodyFatCard(page)).toEqual(before);
+
+    // Recent imports counts both, and undo removes both, keeping the formula, height and goal.
+    await page.goto("/#settings");
+    const undo = page.locator('#import-list [data-undo-import="' + merge.batch + '"]');
+    await expect(page.locator("#import-list li")).toContainText("20 weigh-ins and 4 waist measurements");
+    await undo.click();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 20 weigh-ins and 4 waist measurements this import added? Weigh-ins and waist measurements you’ve edited since will stay. Your height and goal stay.");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#undo-import-dialog")).toBeHidden();
+    await expect(page.locator("#toast")).toContainText("Import undone. 20 weigh-ins and 4 waist measurements removed.");
+    const undone = await stored(store);
+    expect([undone.entries, undone.waists]).toEqual([[], []]);
+    expect([undone.sex, undone.height, undone.goal]).toEqual(["male", 178.5, backup.goal]);
+    await expect(page.locator("#import-recent")).toBeHidden();
+    await expectClean(page, problems);
+  });
+
+  test("a waist or formula the log has is never changed, a waist saved since stays after undo, and the preview says what it keeps", async ({ page, store, changes, problems }) => {
+    // The log has the weigh-ins, one of the waists with its own value, and its own formula.
+    store.seed(USER_ID, { started: true, consent, units, sex: "female", entries, waists: [{ date: day(-12), waist: 80 }] });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText([
+      "Restores your height, 178.5 cm.",
+      "Restores your goal: 75.0 kg, started " + prettyDate(backup.goal.startDate) + ".",
+      "Restores 3 waist measurements, the latest 90.5 cm on " + prettyDate(day(-1)) + ".",
+      "Keeps your waist measurement on 1 date. The file’s isn’t imported."
+    ]);
+    await expect(page.locator("#import-status")).toHaveText("Every date in this file is already in your log.");
+    // Every weigh-in is in the log, and the waists still come back.
+    await expect(page.locator("#import-submit")).toHaveText("Restore your height, goal and waist measurements");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 waist measurements from a Baseline export, and restored your height and goal.");
+    expect(ops(changes, "merge-import")).toEqual([]);
+    const [merge] = ops(changes, "merge-waists");
+    expect(merge.waists.map(item => item.date)).toEqual([day(-18), day(-6), day(-1)]);
+    expect(merge.sex).toBeUndefined();
+    let log = await stored(store);
+    expect(log.sex).toBe("female");
+    expect(log.waists.find(item => item.date === day(-12)).waist).toBe(80);
+    expect(log.waists).toHaveLength(4);
+
+    // Edit one imported waist: saving it again takes it out of the import.
+    await page.goto("/#overview");
+    await expect(page.locator("#body-fat")).toBeVisible();
+    await page.locator('#waist-rows button[data-waist-edit="' + day(-6) + '"]').click();
+    await expect(page.locator("#waist-dialog")).toBeVisible();
+    await page.locator("#waist-size").fill("91");
+    await page.locator("#save-waist").click();
+    await expect(page.locator("#waist-dialog")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).waists.find(item => item.date === day(-6)).waist).toBe(91);
+
+    // The import is listed with what's left, and undo removes only that.
+    await page.goto("/#settings");
+    await expect(page.locator("#import-list li")).toContainText("2 waist measurements");
+    await page.locator('#import-list [data-undo-import="' + merge.batch + '"]').click();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 2 waist measurements this import added? Waist measurements you’ve edited since will stay. Your height and goal stay.");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#toast")).toContainText("Import undone. 2 waist measurements removed.");
+    log = await stored(store);
+    expect(log.waists).toEqual([{ date: day(-12), waist: 80 }, { date: day(-6), waist: 91 }]);
+    expect(log.sex).toBe("female");
+    expect(log.entries).toEqual(backup.entries);
+    await expectClean(page, problems);
+  });
+
+  test("waists dated after today, or that Baseline can't save, are left out with a warning", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units, entries });
+    const raw = JSON.parse(exportJson(backup, new Date(TODAY + "T12:00:00Z")));
+    raw.waists = [...raw.waists, { date: day(2), waistCm: 90 }, { date: day(-3), waistCm: 5 }];
+    await choose(page, { name: "edited.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(raw)) });
+    await expect(page.locator("#import-warnings li")).toHaveText([
+      "1 waist measurement in the file isn’t one Baseline can save, so it isn’t restored.",
+      "1 waist measurement is dated after today, so it isn’t restored."
+    ]);
+    await expect(restoreLines(page).nth(2)).toHaveText("Restores 4 waist measurements, the latest 90.5 cm on " + prettyDate(day(-1)) + ", and the male body fat formula.");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    expect(ops(changes, "merge-waists").flatMap(change => change.waists)).toEqual(waists);
+    await expect.poll(async () => (await stored(store)).waists).toEqual(waists);
     await expectClean(page, problems);
   });
 });
