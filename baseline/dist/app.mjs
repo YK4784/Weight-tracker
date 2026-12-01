@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, FAST_LOSS_DAYS, FORECAST_MAX_DAYS, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, OVERALL_MIN_DAYS, QUEUEABLE_OPS, RATE_DAYS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dateOf, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastGoal, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dateOf, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -7,6 +7,7 @@ import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildR
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
+import { fastLossText, forecastView, progressView } from "./goal.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
@@ -537,55 +538,31 @@ function writeLine(element, lead, rest = "") {
 // starts with that weigh-in's date when it isn't today. After a break, the bar
 // stays where the last average left it, in grey. `progress` stays today's,
 // which then has none, so the forecast stays hidden and the next weigh-in
-// isn't counted as reaching milestones (see celebrate).
+// isn't counted as reaching milestones (see celebrate). The words come from
+// progressView in goal.mjs.
 function showProgress() {
   const stale = status.kind === "lapsed";
-  const shown = stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress;
-  $("goal-progress").hidden = !shown;
+  const view = progressView(stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress, { unit: unit(), since: asOf(), today });
+  $("goal-progress").hidden = !view.shown;
   $("goal-progress").classList.toggle("is-stale", stale);
-  if (!shown) return;
+  if (!view.shown) return;
   const note = $("progress-note");
-  const since = asOf();
-  const line = (lead, rest) => {
-    writeLine(note, lead, rest);
-    if (since) note.prepend("As of " + shortDate(since) + " · ");
-  };
-  const { current, direction } = shown;
-  $("progress-track").hidden = current === null || direction === "maintain";
-  note.classList.toggle("is-pending", current === null);
-  if (current === null) {
-    note.textContent = "Log a weigh-in to see your progress toward " + weight(shown.goal) + ".";
-    return;
+  $("progress-track").hidden = !view.track;
+  note.classList.toggle("is-pending", view.pending);
+  if (view.track) {
+    $("progress-fill").style.width = view.track.fill * 100 + "%";
+    $("progress-track").replaceChildren($("progress-fill"), ...view.track.ticks.map(at => {
+      const tick = document.createElement("span");
+      tick.className = "progress-tick";
+      tick.style.left = at * 100 + "%";
+      return tick;
+    }));
   }
-  if (direction === "maintain") {
-    const off = shown.difference;
-    if (off === 0) line("At your goal", " of " + weight(shown.goal));
-    else line(amount(off) + (off > 0 ? " above" : " below"), " your goal of " + weight(shown.goal));
-    return;
-  }
-  const count = shown.milestones.length;
-  $("progress-fill").style.width = shown.overall * 100 + "%";
-  $("progress-track").replaceChildren($("progress-fill"), ...shown.milestones.slice(0, -1).map(milestone => {
-    const tick = document.createElement("span");
-    tick.className = "progress-tick";
-    tick.style.left = milestone.index / count * 100 + "%";
-    return tick;
-  }));
-  const losing = direction === "lose";
-  if (shown.reached) {
-    const past = Math.abs(shown.difference);
-    line("Goal reached", past ? " · " + amount(past) + (losing ? " below " : " above ") + weight(shown.goal) : "");
-    return;
-  }
-  const details = [];
-  if (shown.behindStart) details.push(amount(shown.behindStart) + (losing ? " above" : " below") + " where you started");
+  if (view.note.text !== undefined) note.textContent = view.note.text;
   else {
-    // The next milestone by its weight too, which is what the scale will read,
-    // kept on one line: "9 st 9.0 lb" shouldn't wrap before its "lb".
-    if (shown.next.index < count) details.push(amount(shown.next.toGo) + " to milestone " + shown.next.index + " of " + count + ", at " + weight(shown.next.weight).replaceAll(" ", "\u00a0"));
-    details.push(Math.floor(shown.overall * 100) + "% of the way");
+    writeLine(note, view.note.lead, view.note.rest);
+    if (view.note.prefix) note.prepend(view.note.prefix);
   }
-  line(amount(shown.toGo) + " to go", details.map(text => " · " + text).join(""));
 }
 
 // Hiding the note about fast loss lasts for that goal, known by its start date,
@@ -606,84 +583,47 @@ function showCaution() {
   const show = Boolean(goal) && !cautionHidden(goal) && fastLossCaution(state.entries, goal, today, unit());
   $("fast-loss").hidden = !show;
   if (!show) return;
-  $("fast-loss-text").textContent = "Your weight has come down faster than " + amount(maxGoalRate(goal.startWeight)) + " a week for " + FAST_LOSS_DAYS / 7 +
-    " weeks. Loss this fast raises the risk of gallstones, so it’s worth mentioning to your doctor if you haven’t already.";
+  $("fast-loss-text").textContent = fastLossText(goal, unit());
 }
 
-function signedRate(perWeek) {
-  return (perWeek < 0 ? "−" : perWeek > 0 ? "+" : "") + rateFormat.format(Math.abs(perUnit(perWeek))) + " " + rateUnit() + "/wk";
-}
-
-function setRate(id, text, empty = false) {
+function setRate(id, { text, empty }) {
   $(id).textContent = text;
   $(id).classList.toggle("is-empty", empty);
 }
 
-// When a row of the forecast is due. `soon` adds how long until then, as for
-// the next milestone: "Nov 26 · in 2 days".
-function expected(row, soon = false) {
-  if (!row.date) return "Over " + FORECAST_MAX_DAYS / 365 + " years";
-  if (!row.days) return "Any day now";
-  return shortDate(row.date) + (soon ? " · " + (row.days === 1 ? "tomorrow" : "in " + duration(row.days)) : "");
-}
-
-// The forecast shows only while there is distance left to cover.
+// The forecast of when the goal is reached, as forecastView in goal.mjs says.
+// Like the average, the rates and dates run from the last weigh-in.
 function showForecast() {
-  const open = Boolean(progress?.next) && progress.direction !== "maintain";
-  $("forecast").hidden = !open;
-  if (!open) return;
-  const goal = state.goal;
-  const sign = progress.direction === "lose" ? -1 : 1;
-  // Like the average, the rates and dates run from the last weigh-in.
-  const overall = overallRate(goal, trend.current.average, status.lastDate, unit());
-  const source = rateSource ?? (goal.rate ? "committed" : "current");
-  for (const input of $("rate-choice").querySelectorAll("input")) input.checked = input.value === source;
-
-  setRate("rate-committed", goal.rate ? signedRate(sign * goal.rate) : "Not set", !goal.rate);
-  // The weekly trend forecasts only while it's moving, in either direction.
-  const moving = weeklyRate?.state === "moving";
-  setRate("rate-current", !weeklyRate ? "Not yet" : moving ? signedRate(weeklyRate.perWeek) : weeklyRate.state === "steady" ? "Steady" : "Not clear yet", !moving);
-  $("rate-overall-name").textContent = "Since " + shortDate(goal.startDate);
-  setRate("rate-overall", overall === null ? "Not yet" : overall ? signedRate(overall) : "No change", !overall);
+  const view = forecastView({
+    goal: state.goal, progress, source: rateSource, weeklyRate,
+    overall: overallRate(state.goal, trend.current?.average, status.lastDate, unit()),
+    lastDate: status.lastDate, today, unit: unit(), pending: trendPending()
+  });
+  $("forecast").hidden = !view.open;
+  if (!view.open) return;
+  for (const input of $("rate-choice").querySelectorAll("input")) input.checked = input.value === view.checked;
+  setRate("rate-committed", view.rates.committed);
+  setRate("rate-current", view.rates.current);
+  $("rate-overall-name").textContent = view.overallName;
+  setRate("rate-overall", view.rates.overall);
 
   const lead = $("forecast-lead");
-  const away = "away from your goal, so there’s no date to forecast.";
-  const perWeek = { committed: goal.rate && sign * goal.rate, current: moving ? weeklyRate.perWeek : null, overall }[source];
-  const rows = forecastGoal(progress, perWeek, status.lastDate, today);
-  $("forecast-table").hidden = !rows || rows.length < 2;
-  if (!rows) {
-    if (source === "committed") {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "text-button";
-      button.dataset.goalRate = "";
-      button.textContent = "Add a target rate";
-      lead.replaceChildren(button, " to forecast from the pace you’re aiming for.");
-    } else if (source === "current") {
-      lead.textContent = !weeklyRate ? trendPending()
-        : weeklyRate.state === "unclear" ? "Your weekly trend isn’t clear yet, so there’s no date to forecast."
-        : weeklyRate.state === "steady" ? "Your weight is steady, so there’s no date to forecast."
-        : "Your weight is going " + (weeklyRate.perWeek > 0 ? "up" : "down") + " over the last " + RATE_DAYS / 7 + " weeks, " + away;
-    } else {
-      lead.textContent = overall === null ? "Your rate since you started shows from " + shortDate(dateOf(dayOf(goal.startDate) + OVERALL_MIN_DAYS)) + "."
-        : !overall ? "Your 10-day average hasn’t changed since " + shortDate(goal.startDate) + ", so there’s no date to forecast."
-        : "Your 10-day average is " + (overall > 0 ? "higher" : "lower") + " than when you started, " + away;
-    }
-    return;
-  }
-  const last = rows.at(-1);
-  const pace = "At " + rateFormat.format(Math.abs(perUnit(perWeek))) + " " + rateUnit() + " a week, ";
-  if (!last.date) lead.textContent = pace + weight(progress.goal) + " is more than " + FORECAST_MAX_DAYS / 365 + " years away.";
-  else if (!last.days) lead.textContent = pace + "you’d reach " + weight(progress.goal) + " any day now.";
-  else {
+  $("forecast-table").hidden = !view.table;
+  if (view.lead.button) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "text-button";
+    button.dataset.goalRate = "";
+    button.textContent = view.lead.button;
+    lead.replaceChildren(button, view.lead.after);
+  } else if (view.lead.strong) {
     const strong = document.createElement("strong");
-    strong.textContent = shortDate(last.date);
-    lead.replaceChildren(pace + "you’d reach " + weight(progress.goal) + " around ", strong, ", in " + duration(last.days) + ".");
-  }
-  const count = progress.milestones.length;
-  // The first row is the next milestone. The goal's time to go is in the lead.
-  $("forecast-rows").innerHTML = rows.map((row, i) => "<tr><td>" + (row.index === count ? "Goal" : row.index + " of " + count) + "</td>" +
-    '<td class="num">' + weightCell(row.weight) + '</td><td class="num">' + expected(row, i === 0) + "</td></tr>").join("");
+    strong.textContent = view.lead.strong;
+    lead.replaceChildren(view.lead.before, strong, view.lead.after);
+  } else lead.textContent = view.lead.text;
+  if (!view.rows) return;
+  $("forecast-rows").innerHTML = view.rows.map(row => "<tr><td>" + row.label + "</td>" +
+    '<td class="num">' + weightCell(row.weightKg) + '</td><td class="num">' + row.due + "</td></tr>").join("");
 }
 
 // The change in the average that sits beside the weekly trend under it.
@@ -2731,6 +2671,8 @@ function eraseFailed(failure, message) {
 // anything sent before the deletion. The empty log replaces it on screen.
 function startAfresh(userId, log) {
   forgetChanges();
+  // The same account's log stays open, so its outbox keeps saving to this device.
+  outbox.reset(userId);
   cancelImport();
   importResult = null;
   undoingImports.clear();
