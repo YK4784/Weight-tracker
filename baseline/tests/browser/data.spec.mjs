@@ -482,6 +482,44 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     await expectClean(page, problems);
   });
 
+  test("a restore with no weigh-ins to send reads the log first, so a height saved on another device stays", async ({ page, store, changes, problems }) => {
+    const log = { started: true, consent, units, entries: backup.entries };
+    store.seed(USER_ID, log);
+    await choose(page);
+    await expect(page.locator("#import-submit")).toHaveText("Restore your height and goal");
+    // Another device saves a height after this page read the log.
+    store.seed(USER_ID, { ...log, height: 160 });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Restored your goal from a Baseline export.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    expect(ops(changes, "set-height")).toEqual([]);
+    expect((await stored(store)).height).toBe(160);
+    await expect(page.locator("#height-value")).toHaveText("160 cm");
+    await expectClean(page, problems);
+  });
+
+  test("a part the server turns down isn't reported as restored", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.route("**/api/log", route => {
+      if (route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "set-goal") return route.fulfill({ status: 500, body: "{}" });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export, and restored your height. Your goal couldn’t be restored.");
+    // The goal's own message offers to try again, and the log has no goal.
+    await expect(page.locator("#toast")).toContainText("Couldn’t save that change.");
+    await expect(page.locator("#toast button", { hasText: "Try again" })).toBeVisible();
+    expect((await stored(store)).height).toBe(178.5);
+    expect((await stored(store)).goal).toBeNull();
+    await page.goto("/#overview");
+    await expect(page.locator("#goal-progress")).toBeHidden();
+    expect(await violations(page)).toEqual([]);
+    expect(problems.errors).toEqual([]);
+  });
+
   test("a height set while the import is on its way is not overwritten", async ({ page, store, changes, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);

@@ -2495,17 +2495,45 @@ async function sendImport() {
     receive(result.log);
     showState();
   }
+  // Without weigh-ins to send, no reply has brought the log as the server has
+  // it now, so it's read first, and a height or goal saved on another device
+  // since this page last read the log stays.
+  if (!send.parts.length) {
+    let result = null;
+    let failure = null;
+    try { result = await enqueue(() => sendLog(null, userId)); } catch (error) { failure = error; }
+    if (session !== current || importing !== job) return;
+    if (failure) {
+      console.error(failure);
+      Object.assign(job, { stage: "failed", error: failure instanceof Unreachable ? "Couldn’t reach Baseline. Check your connection and try again." : "Couldn’t import. Try again." });
+      showImport();
+      return;
+    }
+    receive(result.log);
+    showState();
+  }
   importing = null;
   const added = send.total ? saved.imports.find(item => item.id === send.batch)?.count ?? 0 : 0;
   // The height and goal go only where the log still has none, as it is now:
   // one set since the preview stays. Each is an ordinary change, which waits
-  // on this device and is sent again like any other.
-  const restores = importLib.restoreChanges(send.restore, state);
-  for (const change of restores) changeState(change);
+  // on this device and is sent again like any other. Only those saved, on the
+  // server or on this device, count as restored: one the server turns down is
+  // undone, and its own message offers Try again.
+  const wanted = importLib.restoreChanges(send.restore, state);
+  const restores = [];
+  await Promise.all(wanted.map(change => {
+    let kept = false;
+    return changeState(change, null, () => { kept = true; }).then(() => { if (kept) restores.push(change); });
+  }));
+  if (session !== current) return;
+  restores.sort((a, b) => wanted.indexOf(a) - wanted.indexOf(b));
   if (added && restores.length) importRestores.set(send.batch, restores);
   const restored = restores.length ? "your " + restoredWords(restores) : "";
-  if (added) importResult = "Imported " + count(added, "weigh-in") + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + ".";
-  else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + ".";
+  const unsaved = wanted.filter(change => !restores.includes(change));
+  const failed = unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "";
+  if (added) importResult = "Imported " + count(added, "weigh-in") + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + "." + failed;
+  else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + "." + failed;
+  else if (failed) importResult = "Nothing was imported." + failed;
   else if (send.total) importResult = "Nothing was imported. Every date was already in your log.";
   else importResult = "Nothing was imported. Your log already has " + importLib.restoreChanges(send.restore, {}).map(change => change.op === "set-height" ? "a height" : "a goal").join(" and ") + ".";
   showImport();
