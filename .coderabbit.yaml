@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit reviews every PR into the default branch. The agent pipeline opens its PRs into
+# agent/improvements, so that branch is added here or those PRs would be skipped.
+language: en-US
+reviews:
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - agent/improvements
