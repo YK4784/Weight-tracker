@@ -365,6 +365,32 @@ test.describe("deleting my data", () => {
     expect(await cached()).toBe(0);
     await expectClean(page, problems);
   });
+
+  test("afterwards, a change made offline is kept on this device again, through a reload", async ({ page, store, network }) => {
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    await page.locator("#delete-data").click();
+    await page.locator("#erase-word").fill(DELETE_WORD);
+    await page.locator("#erase-submit").click();
+    await expect(page.locator("#consent")).toBeVisible();
+
+    // Offline, agreeing again waits in this device's outbox.
+    await network.offline();
+    await page.locator("#consent-agree").check();
+    await page.locator("#consent-continue").click();
+    await expect(page.locator("#consent")).toBeHidden();
+    const waiting = [expect.objectContaining({ change: { op: "consent", version: CONSENT_VERSION } })];
+    await expect.poll(() => outbox(page)).toEqual(waiting);
+
+    // A reload still has it, and back online it's sent.
+    await page.reload();
+    await expect(page.locator("#consent")).toBeHidden();
+    expect(await outbox(page)).toEqual(waiting);
+    expect((await stored(store)).consent).toBeNull();
+    await network.online();
+    await expect.poll(() => outbox(page)).toEqual([]);
+    await expect.poll(async () => (await stored(store)).consent?.version).toBe(CONSENT_VERSION);
+  });
 });
 
 test.describe("restoring the height and goal from Baseline's own export", () => {
