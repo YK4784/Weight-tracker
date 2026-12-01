@@ -5,9 +5,9 @@ import test from "node:test";
 import { exportJson, weighInsCsv } from "../dist/export.mjs";
 import {
   ImportError, appleHealthScanner, csvDelimiter, dateOrderOf, findColumns, guessUnit, importParts, parseCsv, previewImport,
-  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, resolveImport
+  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, resolveImport, restoreChanges
 } from "../dist/importers.mjs";
-import { KG_PER_LB, normalizeState, roundWeight, saveWeight } from "../dist/model.mjs";
+import { KG_PER_LB, applyOps, normalizeState, roundWeight, saveWeight } from "../dist/model.mjs";
 import { MAX_MERGE_ENTRIES, parseOp } from "../../server/ops.mjs";
 
 // Every fixture is synthetic: the headers and shape of a real export, with made-up values.
@@ -209,8 +209,128 @@ test("Baseline's JSON export imports into an empty log as the same weigh-ins, no
   assert.equal(file.source, "baseline");
   const result = resolve(file);
   assert.deepEqual(result.ask, { dateOrder: null, unit: null });
-  assert.deepEqual(result.warnings, ["The file also has waist measurements, a goal and a height. Only weigh-ins and their notes are imported."]);
+  assert.deepEqual(result.warnings, ["The file also has waist measurements, which aren’t imported."]);
   assert.deepEqual(roundTrip(result.rows, normalizeState({})).entries, log.entries);
+});
+
+// Exports `log` as Baseline does, and reads it back as the page does.
+const exported = async (log, name = "baseline-export-2026-11-24.json") => readImportFiles([new File([exportJson(normalizeState(log), NOW)], name)]);
+// Sends the changes as the app does, checked as the server checks them, and
+// applies them as the store does.
+const restoreInto = (log, changes) => applyOps(log, changes.map(change => {
+  const checked = parseOp(change, NOW);
+  assert.ok(checked, "the server takes " + change.op);
+  return checked;
+}));
+
+test("Baseline's JSON export restores its height and goal into a log that has neither, exactly as exported", async () => {
+  const log = normalizeState({
+    started: true, units: { weight: "lb", height: "ft" }, height: 178.5, sex: "female",
+    goal: { weight: 75.25, startDate: "2026-11-01", startWeight: 84.91, rate: .456, milestones: 7 },
+    reminder: { hour: 8, timeZone: "Europe/London", devices: ["https://push.example/device"] },
+    entries: [{ date: "2026-11-01", weight: 84.91, note: null }],
+    waists: [{ date: "2026-11-02", waist: 86.61 }]
+  });
+  const file = await exported(log);
+  assert.deepEqual(file.restore, { heightCm: 178.5, goal: log.goal, goalRateLeftOut: null });
+  const result = resolve(file);
+  assert.deepEqual(result.restore, file.restore);
+  // The warning names only what isn't restored.
+  assert.deepEqual(result.warnings, ["The file also has waist measurements and a reminder, which aren’t imported."]);
+
+  const empty = normalizeState({ started: true });
+  const changes = restoreChanges(result.restore, empty);
+  assert.deepEqual(changes, [{ op: "set-height", height: 178.5 }, { op: "set-goal", goal: log.goal }]);
+  const restored = restoreInto(empty, changes);
+  assert.equal(restored.height, log.height);
+  assert.deepEqual(restored.goal, log.goal);
+
+  // A goal without a target rate comes back without one.
+  const noRate = await exported({ ...log, goal: { ...log.goal, rate: null } });
+  assert.equal(noRate.restore.goal.rate, null);
+  assert.deepEqual(restoreInto(empty, restoreChanges(resolve(noRate).restore, empty)).goal, { ...log.goal, rate: null });
+
+  // A reminder on its own is named alone.
+  const reminderOnly = await exported({ ...log, waists: [] });
+  assert.deepEqual(reminderOnly.warnings, ["The file also has a reminder, which isn’t imported."]);
+  // A file with nothing more has no warning and nothing to restore.
+  const bare = await exported({ entries: log.entries });
+  assert.equal(bare.restore, null);
+  assert.deepEqual(resolve(bare).warnings, []);
+  assert.equal(resolve(bare).restore, null);
+});
+
+test("a height or goal the log already has is kept, and only what it lacks is restored", async () => {
+  const goal = { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: .5, milestones: 10 };
+  const restore = resolve(await exported({ height: 178, goal, entries: [] })).restore;
+  const own = { weight: 70, startDate: "2026-10-01", startWeight: 80, rate: null, milestones: 5 };
+  assert.deepEqual(restoreChanges(restore, normalizeState({ height: 165, goal: own })), []);
+  assert.deepEqual(restoreChanges(restore, normalizeState({ height: 165 })), [{ op: "set-goal", goal }]);
+  assert.deepEqual(restoreChanges(restore, normalizeState({ goal: own })), [{ op: "set-height", height: 178 }]);
+  assert.deepEqual(restoreChanges(null, normalizeState({})), []);
+});
+
+test("a goal whose target rate is over today's cap is restored without it, which the server takes", async () => {
+  // 1.5 kg a week was allowed before the cap, which for a start of 85 kg is 1.275.
+  const goal = { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 };
+  assert.equal(parseOp({ op: "set-goal", goal }, NOW), null, "the server turns the goal down as it is");
+  const file = await exported({ goal, entries: [] });
+  assert.deepEqual(file.restore, { heightCm: null, goal: { ...goal, rate: null }, goalRateLeftOut: 1.5 });
+  const result = resolve(file);
+  assert.equal(result.restore.goalRateLeftOut, 1.5);
+  const empty = normalizeState({ started: true });
+  assert.deepEqual(restoreInto(empty, restoreChanges(result.restore, empty)).goal, { ...goal, rate: null });
+});
+
+test("a height or goal the server would turn down is left out with a warning, and the weigh-ins still import", async () => {
+  const goal = { weightKg: 75, startDate: "2026-11-01", startWeightKg: 85, rateKgPerWeek: .5, milestones: 10 };
+  const exportOf = (fields, name = "x.json") => new File([JSON.stringify({ format: "baseline-export", version: 1, entries: [{ date: "2026-11-02", weightKg: 84.5, note: null, source: null }], ...fields })], name);
+  const read = async fields => readImportFiles([exportOf(fields)]);
+  const badHeight = "The file’s height isn’t one Baseline can save, so it isn’t restored.";
+  const badGoal = "The file’s goal isn’t one Baseline can save, so it isn’t restored.";
+  for (const heightCm of [0, 400.1, -5, "178", Number.MAX_VALUE]) {
+    const file = await read({ heightCm, goal });
+    assert.equal(file.restore.heightCm, null, String(heightCm));
+    assert.ok(file.restore.goal, String(heightCm));
+    assert.deepEqual(file.warnings, [badHeight], String(heightCm));
+  }
+  for (const wrong of [
+    { weightKg: 0 }, { weightKg: 2000.5 }, { startWeightKg: "85" }, { startWeightKg: null }, { startDate: "2026-02-30" }, { startDate: "Nov 1" },
+    { milestones: 0 }, { milestones: 21 }, { milestones: 2.5 }, { rateKgPerWeek: 0 }, { rateKgPerWeek: 5.5 }, { rateKgPerWeek: "fast" }
+  ]) {
+    const file = await read({ heightCm: 178, goal: { ...goal, ...wrong } });
+    assert.deepEqual(file.restore, { heightCm: 178, goal: null, goalRateLeftOut: null }, JSON.stringify(wrong));
+    assert.deepEqual(file.warnings, [badGoal], JSON.stringify(wrong));
+  }
+  const neither = await read({ heightCm: 0, goal: { ...goal, milestones: 0 } });
+  assert.equal(neither.restore, null);
+  assert.deepEqual(neither.warnings, [badHeight, badGoal]);
+  assert.equal(resolve(neither).rows.length, 1);
+  // A goal that starts after today can't be saved yet.
+  const later = resolve(await read({ heightCm: 178, goal: { ...goal, startDate: "2026-11-25" } }));
+  assert.deepEqual(later.restore, { heightCm: 178, goal: null, goalRateLeftOut: null });
+  assert.deepEqual(later.warnings, ["The file’s goal starts after today, so it isn’t restored."]);
+  const onlyLater = resolve(await read({ goal: { ...goal, startDate: "2026-11-25" } }));
+  assert.equal(onlyLater.restore, null);
+  // Today's goal is fine.
+  assert.equal(resolve(await read({ goal: { ...goal, startDate: TODAY } })).restore.goal.startDate, TODAY);
+});
+
+test("two Baseline exports chosen together restore no height or goal, and say to import one", async () => {
+  const goal = { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: null, milestones: 10 };
+  const first = new File([exportJson(normalizeState({ height: 178, goal, entries: [{ date: "2026-11-01", weight: 85 }] }), NOW)], "a.json");
+  const second = new File([exportJson(normalizeState({ height: 180, entries: [{ date: "2026-11-02", weight: 84.5 }] }), NOW)], "b.json");
+  const file = await readImportFiles([first, second]);
+  assert.equal(file.restore, null);
+  assert.deepEqual(file.warnings, ["A height and a goal are restored only from one export at a time. To restore them, import one file on its own."]);
+  const result = resolve(file);
+  assert.equal(result.restore, null);
+  assert.deepEqual(result.rows.map(row => row.date), ["2026-11-01", "2026-11-02"]);
+  // Two exports with neither have no such warning.
+  const plain = await readImportFiles([new File([exportJson(normalizeState({ entries: [] }), NOW)], "c.json"), new File([exportJson(normalizeState({ entries: [] }), NOW)], "d.json")]);
+  assert.deepEqual(plain.warnings, []);
+  // Other files have nothing to restore.
+  assert.equal(resolve(await readImportFiles([new File(["date,weight\n2026-11-01,84.5\n"], "w.csv")])).restore, null);
 });
 
 test("Baseline's CSV export imports into an empty log as the same weigh-ins and notes", async () => {
