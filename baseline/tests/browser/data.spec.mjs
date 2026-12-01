@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { DELETE_WORD } from "../../../server/ops.mjs";
 import { LEGACY_STORAGE_KEY, LOG_LINK_KEY, logCacheKeyFor, outboxKeyFor, storageKeyFor } from "../../dist/account.mjs";
+import { exportJson } from "../../dist/export.mjs";
 import { importParts, previewImport, readImportFiles, resolveImport } from "../../dist/importers.mjs";
 import { CONSENT_VERSION, calculateTrend, normalizeState, prettyDate } from "../../dist/model.mjs";
 import { TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations } from "./fixtures.mjs";
@@ -362,6 +363,227 @@ test.describe("deleting my data", () => {
     await expect(page.locator("#consent")).toBeVisible();
     await expect(page.locator("#hero")).toBeHidden();
     expect(await cached()).toBe(0);
+    await expectClean(page, problems);
+  });
+});
+
+test.describe("restoring the height and goal from Baseline's own export", () => {
+  const consent = { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" };
+  const units = { weight: "kg", height: "cm" };
+  // The backup: three weigh-ins, a height and a goal, as Download everything (JSON) saves them.
+  const backup = normalizeState({
+    started: true, consent, units, height: 178.5,
+    goal: { weight: 75, startDate: day(-40), startWeight: 85, rate: .5, milestones: 10 },
+    entries: [{ date: day(-3), weight: 82.4 }, { date: day(-2), weight: 82.1, note: "after a run" }, { date: day(-1), weight: 81.9 }]
+  });
+  const exportFile = { name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: Buffer.from(exportJson(backup, new Date(TODAY + "T12:00:00Z"))) };
+  // The log's own height and goal, which an import never replaces.
+  const own = { height: 165, goal: { weight: 70, startDate: day(-20), startWeight: 80, rate: null, milestones: 5 } };
+
+  const choose = async page => {
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles(exportFile);
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-summary")).toBeVisible();
+  };
+  const restoreLines = page => page.locator("#import-restores li");
+
+  test("into an empty log, restores the height and the goal, which the overview then shows", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveCount(2);
+    await expect(restoreLines(page).nth(0)).toHaveText("Restores your height, 178.5 cm.");
+    await expect(restoreLines(page).nth(1)).toHaveText("Restores your goal: 75.0 kg, started " + prettyDate(backup.goal.startDate) + ".");
+    // Only waists and the reminder would go unmentioned, and this file has neither.
+    await expect(page.locator("#import-warnings li")).toHaveCount(0);
+    expect(await numberIn(page.locator("#import-submit"))).toBe(3);
+    expect(ops(changes, "set-height")).toEqual([]);
+
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export, and restored your height and goal.");
+    await expect.poll(() => ops(changes, "set-goal").length).toBe(1);
+    // The weigh-ins go first, then the height and the goal, each as it was exported.
+    expect(changes.map(change => change.op).filter(op => ["merge-import", "set-height", "set-goal"].includes(op))).toEqual(["merge-import", "set-height", "set-goal"]);
+    expect(ops(changes, "set-height")).toEqual([{ op: "set-height", height: 178.5 }]);
+    expect(ops(changes, "set-goal")).toEqual([{ op: "set-goal", goal: backup.goal }]);
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    const log = await stored(store);
+    expect(log.height).toBe(178.5);
+    // Typed in Baseline, they come back without a source, as they were.
+    expect(log.entries).toEqual(backup.entries);
+    await expect.poll(() => outbox(page)).toEqual([]);
+
+    // The overview shows the goal's progress, and Settings the height.
+    await expect(page.locator("#height-value")).toHaveText("178.5 cm");
+    await page.goto("/#overview");
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    expect(await numberIn(page.locator("#goal-value"))).toBe(75);
+    await expectClean(page, problems);
+  });
+
+  test("into a log with its own height and goal, keeps them and says so", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units, ...own });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText(["Keeps your height. The file’s isn’t imported.", "Keeps your goal. The file’s isn’t imported."]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export.");
+    expect(ops(changes, "merge-import")).toHaveLength(1);
+    expect(ops(changes, "set-height")).toEqual([]);
+    expect(ops(changes, "set-goal")).toEqual([]);
+    const log = await stored(store);
+    expect(log.height).toBe(own.height);
+    expect(log.goal).toEqual(own.goal);
+    await expectClean(page, problems);
+  });
+
+  test("undo removes the import's weigh-ins and leaves the height and goal it restored", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    const [merge] = ops(changes, "merge-import");
+
+    await page.locator('#import-list [data-undo-import="' + merge.batch + '"]').click();
+    await expect(page.locator("#undo-import-dialog")).toBeVisible();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 3 weigh-ins this import added? Weigh-ins you’ve edited since will stay. Your height and goal stay.");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#undo-import-dialog")).toBeHidden();
+    await expect.poll(() => ops(changes, "undo-import")).toEqual([{ op: "undo-import", batch: merge.batch }]);
+    await expect.poll(async () => (await stored(store)).entries).toEqual([]);
+    const log = await stored(store);
+    expect(log.height).toBe(178.5);
+    expect(log.goal).toEqual(backup.goal);
+    // The page agrees.
+    await expect(page.locator("#height-value")).toHaveText("178.5 cm");
+    await expect(page.locator("#import-recent")).toBeHidden();
+    await expectClean(page, problems);
+  });
+
+  test("a file whose weigh-ins are all in the log still restores what the log lacks, and only that", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units, height: own.height, entries: backup.entries });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText(["Keeps your height. The file’s isn’t imported.", "Restores your goal: 75.0 kg, started " + prettyDate(backup.goal.startDate) + "."]);
+    await expect(page.locator("#import-status")).toHaveText("Every date in this file is already in your log.");
+    await expect(page.locator("#import-submit")).toHaveText("Restore your goal");
+    await expect(page.locator("#import-submit")).toBeEnabled();
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Restored your goal from a Baseline export.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    expect(ops(changes, "merge-import")).toEqual([]);
+    expect(ops(changes, "set-height")).toEqual([]);
+    expect(ops(changes, "set-goal")).toEqual([{ op: "set-goal", goal: backup.goal }]);
+    expect((await stored(store)).height).toBe(own.height);
+    await expect(page.locator("#import-recent")).toBeHidden();
+    await expectClean(page, problems);
+  });
+
+  test("a restore with no weigh-ins to send reads the log first, so a height saved on another device stays", async ({ page, store, changes, problems }) => {
+    const log = { started: true, consent, units, entries: backup.entries };
+    store.seed(USER_ID, log);
+    await choose(page);
+    await expect(page.locator("#import-submit")).toHaveText("Restore your height and goal");
+    // Another device saves a height after this page read the log.
+    store.seed(USER_ID, { ...log, height: 160 });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Restored your goal from a Baseline export.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    expect(ops(changes, "set-height")).toEqual([]);
+    expect((await stored(store)).height).toBe(160);
+    await expect(page.locator("#height-value")).toHaveText("160 cm");
+    await expectClean(page, problems);
+  });
+
+  test("a part the server turns down isn't reported as restored", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.route("**/api/log", route => {
+      if (route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "set-goal") return route.fulfill({ status: 500, body: "{}" });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export, and restored your height. Your goal couldn’t be restored.");
+    // The goal's own message offers to try again, and the log has no goal.
+    await expect(page.locator("#toast")).toContainText("Couldn’t save that change.");
+    await expect(page.locator("#toast button", { hasText: "Try again" })).toBeVisible();
+    expect((await stored(store)).height).toBe(178.5);
+    expect((await stored(store)).goal).toBeNull();
+    await page.goto("/#overview");
+    await expect(page.locator("#goal-progress")).toBeHidden();
+    expect(await violations(page)).toEqual([]);
+    expect(problems.errors).toEqual([]);
+  });
+
+  test("a height set while the import is on its way is not overwritten", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await expect(restoreLines(page).first()).toHaveText("Restores your height, 178.5 cm.");
+    // The weigh-ins are held back until the height has been typed.
+    let release;
+    const released = new Promise(resolve => { release = resolve; });
+    await page.route("**/api/log", async route => {
+      if (route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "merge-import") await released;
+      await route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-submit")).toHaveText("Importing…");
+    await page.locator("#height-label").click();
+    await expect(page.locator("#profile-dialog")).toBeVisible();
+    await page.locator("#profile-height").fill("170");
+    await page.locator("#profile-form [type=submit]").click();
+    await expect(page.locator("#profile-dialog")).toBeHidden();
+    release();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export, and restored your goal.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    await expect.poll(async () => (await stored(store)).height).toBe(170);
+    expect(ops(changes, "set-height")).toEqual([{ op: "set-height", height: 170 }]);
+    await expect(page.locator("#height-value")).toHaveText("170 cm");
+    await expectClean(page, problems);
+  });
+
+  test("a goal whose target rate is over today's cap is restored without it, and the preview says so", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units: { weight: "lb", height: "ft" } });
+    // 1.5 kg a week, saved before the cap, which for a start of 85 kg is 1.275.
+    const fast = { ...backup.goal, rate: 1.5 };
+    const file = { ...exportFile, buffer: Buffer.from(exportJson(normalizeState({ ...backup, goal: fast }), new Date(TODAY + "T12:00:00Z"))) };
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles(file);
+    await expect(page.locator("#import-summary")).toBeVisible();
+    // In the account's units: feet and inches, and pounds.
+    await expect(restoreLines(page)).toHaveText(["Restores your height, 5 ft 10.3 in.",
+      "Restores your goal: 165.3 lb, started " + prettyDate(fast.startDate) + ". Its target rate of 3.31 lb a week is faster than Baseline now saves, so the goal is restored without one."]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).goal).toEqual({ ...fast, rate: null });
+    expect(ops(changes, "set-goal")).toEqual([{ op: "set-goal", goal: { ...fast, rate: null } }]);
+    await expectClean(page, problems);
+  });
+
+  test("two exports chosen together restore neither, and say to import one on its own", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    const second = { ...exportFile, name: "older.json", buffer: Buffer.from(exportJson(normalizeState({ ...backup, entries: [{ date: day(-5), weight: 83 }] }), new Date(TODAY + "T12:00:00Z"))) };
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles([exportFile, second]);
+    await expect(page.locator("#import-summary")).toBeVisible();
+    await expect(restoreLines(page)).toHaveCount(0);
+    await expect(page.locator("#import-warnings li")).toHaveText(["A height and a goal are restored only from one export at a time. To restore them, import one file on its own."]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 4 weigh-ins from a Baseline export.");
+    expect(ops(changes, "set-height")).toEqual([]);
+    expect(ops(changes, "set-goal")).toEqual([]);
+    const log = await stored(store);
+    expect(log.height).toBeNull();
+    expect(log.goal).toBeNull();
     await expectClean(page, problems);
   });
 });

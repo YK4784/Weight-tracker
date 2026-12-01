@@ -10,7 +10,7 @@
 // the app's own help pages, or open-source code that writes it. Files from
 // other apps, such as Withings and MacroFactor, go through the generic CSV
 // reader, whose header names cover the usual ones.
-import { KG_PER_LB, NOTE_MAX_LENGTH, cleanNote, noteLength, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
+import { GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE, KG_PER_LB, NOTE_MAX_LENGTH, cleanNote, goalRateAllowed, noteLength, roundHeight, roundRate, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
 
 // A file Baseline can't read, with a message for the user.
 export class ImportError extends Error {
@@ -27,7 +27,9 @@ export class ImportError extends Error {
 // the unit the file states for it, or null, and `source` is a weigh-in's own
 // source in Baseline's export. `decimalComma` says whether "84,5" is a weight.
 // `warnings` are things to tell the user about the file as a whole.
-const read = (source, readings, { decimalComma = false, warnings = [], skipped = 0 } = {}) => ({ source, readings, decimalComma, warnings, skipped });
+// `restore` is what Baseline's JSON export holds beside its weigh-ins that an
+// import can restore (see readBaselineJson), or null.
+const read = (source, readings, { decimalComma = false, warnings = [], skipped = 0, restore = null } = {}) => ({ source, readings, decimalComma, warnings, skipped, restore });
 
 const plural = (count, one, many = one + "s") => count.toLocaleString("en-US") + " " + (count === 1 ? one : many);
 
@@ -250,8 +252,34 @@ export function readCsv(text) {
 // ---------------------------------------------------------------------------
 // JSON
 
+const inRange = (value, min, max) => typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
+const listed = items => items.join(", ").replace(/, ([^,]*)$/, " and $1");
+
+// The goal in Baseline's export as set-goal sends it, checked as the server
+// checks one (see set-goal in server/ops.mjs), apart from the start date's
+// latest day, which resolveImport checks against today. A goal saved before
+// the cap on its target rate (see goalRateAllowed in model.mjs) comes back
+// without its rate, with `rateLeftOut` set to that rate, so the server takes
+// it. Null if the goal can't be saved.
+function exportedGoal(goal) {
+  if (!inRange(goal?.weightKg, .1, 2000) || !inRange(goal.startWeightKg, .1, 2000) || !validDate(goal.startDate)) return null;
+  if (!Number.isInteger(goal.milestones) || goal.milestones < 1 || goal.milestones > GOAL_MAX_MILESTONES) return null;
+  const rate = goal.rateKgPerWeek ?? null;
+  if (rate !== null && !inRange(rate, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE)) return null;
+  const startWeight = roundWeight(goal.startWeightKg);
+  const allowed = rate === null || goalRateAllowed(rate, startWeight);
+  return {
+    goal: { weight: roundWeight(goal.weightKg), startDate: goal.startDate, startWeight, rate: allowed && rate !== null ? roundRate(rate) : null, milestones: goal.milestones },
+    rateLeftOut: allowed ? null : roundRate(rate)
+  };
+}
+
 // Baseline's own JSON export (exportJson in export.mjs), version 1: its
-// weigh-ins, with their notes and sources. The rest of the log isn't imported.
+// weigh-ins, with their notes and sources, and in `restore` its height (in
+// cm) and goal (as set-goal sends it), each null if the file has none.
+// `restore.goalRateLeftOut` is the target rate a goal comes back without, or
+// null. A height or goal the server would turn down is left out with a
+// warning. Waist measurements and the reminder aren't imported.
 function readBaselineJson(data) {
   if (data.version !== 1) {
     throw new ImportError(Number(data.version) > 1 ? "This export comes from a newer version of Baseline. Reload Baseline, then try again."
@@ -266,14 +294,24 @@ function readBaselineJson(data) {
     note: typeof entry?.note === "string" ? entry.note : null,
     source: validSource(entry?.source) ? entry.source : null
   }));
+  const warnings = [];
+  let heightCm = null;
+  if (data.heightCm != null) {
+    if (inRange(data.heightCm, .1, 400)) heightCm = roundHeight(data.heightCm);
+    else warnings.push("The file’s height isn’t one Baseline can save, so it isn’t restored.");
+  }
+  let goal = null;
+  if (data.goal != null) {
+    goal = exportedGoal(data.goal);
+    if (!goal) warnings.push("The file’s goal isn’t one Baseline can save, so it isn’t restored.");
+  }
   const rest = [
     Array.isArray(data.waists) && data.waists.length && "waist measurements",
-    data.goal && "a goal",
-    data.heightCm && "a height",
     data.reminder && "a reminder"
   ].filter(Boolean);
-  const warnings = rest.length ? ["The file also has " + rest.join(", ").replace(/, ([^,]*)$/, " and $1") + ". Only weigh-ins and their notes are imported."] : [];
-  return read("baseline", readings, { warnings });
+  if (rest.length) warnings.push("The file also has " + listed(rest) + ", which " + (rest.length === 1 && rest[0] === "a reminder" ? "isn’t" : "aren’t") + " imported.");
+  const restore = heightCm !== null || goal ? { heightCm, goal: goal?.goal ?? null, goalRateLeftOut: goal?.rateLeftOut ?? null } : null;
+  return read("baseline", readings, { warnings, restore });
 }
 
 // Fitbit's weight files from Google Takeout (Takeout/Fitbit/Global Export
@@ -595,12 +633,19 @@ export async function readImportFiles(files, options) {
     results.push(result);
   }
   if (new Set(results.map(result => result.source)).size > 1) throw new ImportError("These files come from different apps. Choose files from one app at a time.");
+  // A height and a goal are restored only from a single export, since
+  // several could each have their own.
+  const warnings = results.flatMap(result => result.warnings);
+  if (list.length > 1 && results.some(result => result.restore)) {
+    warnings.push("A height and a goal are restored only from one export at a time. To restore them, import one file on its own.");
+  }
   return {
     ...results[0],
     names: list.map(file => file.name),
     readings: results.flatMap(result => result.readings),
-    warnings: [...new Set(results.flatMap(result => result.warnings))],
-    decimalComma: results.some(result => result.decimalComma)
+    warnings: [...new Set(warnings)],
+    decimalComma: results.some(result => result.decimalComma),
+    restore: list.length > 1 ? null : results[0].restore ?? null
   };
 }
 
@@ -788,6 +833,8 @@ export const REJECT_REASONS = {
 //   imported, `collapsed` the readings left out for another on the same day,
 //   `unit` the unit the weights were read in ("kg", "lb", "st" or "mixed"),
 //   and `warnings`, sentences about the file.
+// - `restore`: the height and goal Baseline's export can restore (see
+//   readBaselineJson), or null. A goal that starts after `today` is left out.
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
   const dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
@@ -803,7 +850,13 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
     dateOrder: order.needed && !order.order ? { ...dateOrderQuestion(order.example), answer: dateOrder } : null,
     unit: unstated.length ? { guess, answer: unit } : null
   };
-  const result = { source: file.source, names: file.names ?? [], ask, ready, rows: [], rejected: [], collapsed: 0, collapsedDates: 0, notesCut: 0, unit: null, warnings: [...file.warnings] };
+  const result = { source: file.source, names: file.names ?? [], ask, ready, rows: [], rejected: [], collapsed: 0, collapsedDates: 0, notesCut: 0, unit: null, warnings: [...file.warnings], restore: null };
+  let restore = file.restore ?? null;
+  if (restore?.goal && restore.goal.startDate > today) {
+    result.warnings.push("The file’s goal starts after today, so it isn’t restored.");
+    restore = { ...restore, goal: null, goalRateLeftOut: null };
+  }
+  if (restore && (restore.heightCm !== null || restore.goal)) result.restore = restore;
   if (!result.ready) return result;
 
   const plainUnit = unit === "kg" || unit === "lb" ? unit : guess;
@@ -879,6 +932,16 @@ export function previewImport(rows, entries) {
     else preview.different.push({ ...row, logKg });
   }
   return preview;
+}
+
+// The changes that restore what an import holds beside its weigh-ins
+// (`restore`, from resolveImport): set-height and set-goal, each only where
+// `log` has none, so a height or goal the log has is never replaced.
+export function restoreChanges(restore, log) {
+  const changes = [];
+  if (restore?.heightCm != null && log.height == null) changes.push({ op: "set-height", height: restore.heightCm });
+  if (restore?.goal && !log.goal) changes.push({ op: "set-goal", goal: { ...restore.goal } });
+  return changes;
 }
 
 // The weigh-ins as merge-import sends them (see server/ops.mjs), in parts of

@@ -563,6 +563,9 @@ a.small-button { display: inline-block; text-decoration: none; }
 .import-examples { margin: 4px 0 0; padding: 0; list-style: none; color: var(--ink-2); font-size: .9375rem; font-variant-numeric: tabular-nums; }
 .import-examples li { overflow-wrap: anywhere; }
 .import-examples li + li { margin-top: 2px; }
+.import-restores { margin: 12px 0 0; padding-left: 1.25em; }
+.import-restores:empty { display: none; }
+.import-restores li + li { margin-top: 4px; }
 .import-warnings { margin: 12px 0 0; padding-left: 1.25em; color: var(--ink-2); }
 .import-warnings:empty { display: none; }
 .import-warnings li + li { margin-top: 4px; }

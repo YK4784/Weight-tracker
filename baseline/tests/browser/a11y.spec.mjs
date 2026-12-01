@@ -1,7 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { fileURLToPath } from "node:url";
 import { outboxKeyFor } from "../../dist/account.mjs";
-import { CONSENT_VERSION } from "../../dist/model.mjs";
+import { exportJson } from "../../dist/export.mjs";
+import { CONSENT_VERSION, normalizeState } from "../../dist/model.mjs";
 import { USER_ID, expect, seededLog, test } from "./fixtures.mjs";
 
 // An automated accessibility scan with axe, of every screen and dialog in the
@@ -20,6 +21,18 @@ const DIALOG_WIDTHS = [360, 1280];
 const HEIGHT = { 360: 780, 390: 844, 1280: 800 };
 const THEME_KEY = "baseline.theme.v1"; // As theme.js keeps the choice.
 const IMPORT_FILE = fileURLToPath(new URL("../fixtures/libra-weights.csv", import.meta.url));
+// Baseline's own export with a height, a goal and a waist measurement, whose
+// preview has a line for each part it restores, and a warning.
+const BASELINE_EXPORT = {
+  name: "baseline-export.json",
+  mimeType: "application/json",
+  buffer: Buffer.from(exportJson(normalizeState({
+    height: 178, sex: "female",
+    goal: { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 },
+    entries: [{ date: "2026-12-01", weight: 82 }],
+    waists: [{ date: "2026-12-01", waist: 86 }]
+  })))
+};
 
 const VIEWS = [
   ["Overview", "#overview", "#overview-view"],
@@ -105,6 +118,18 @@ for (const theme of THEMES) {
           store.seed(USER_ID, agreedOnly);
           await open(page, { theme, width });
           await expect(page.locator("#first-run")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        test("the import preview of Baseline's own export", async ({ page, store }) => {
+          store.seed(USER_ID, { ...seededLog(30), height: null, goal: null });
+          await open(page, { theme, width, hash: "#settings" });
+          await expect(page.locator("#settings-view")).toBeVisible();
+          await page.locator("#import-file").setInputFiles(BASELINE_EXPORT);
+          await expect(page.locator("#import-restores li")).toHaveCount(2);
+          await expect(page.locator("#import-warnings li")).toHaveCount(1);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);
