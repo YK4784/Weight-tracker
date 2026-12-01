@@ -10,7 +10,7 @@
 // the app's own help pages, or open-source code that writes it. Files from
 // other apps, such as Withings and MacroFactor, go through the generic CSV
 // reader, whose header names cover the usual ones.
-import { GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE, KG_PER_LB, NOTE_MAX_LENGTH, cleanNote, goalRateAllowed, noteLength, roundHeight, roundRate, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
+import { GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE, KG_PER_LB, NOTE_MAX_LENGTH, SEXES, WAIST_MAX, WAIST_MIN, cleanNote, goalRateAllowed, noteLength, roundHeight, roundRate, roundWaist, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
 
 // A file Baseline can't read, with a message for the user.
 export class ImportError extends Error {
@@ -253,7 +253,6 @@ export function readCsv(text) {
 // JSON
 
 const inRange = (value, min, max) => typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
-const listed = items => items.join(", ").replace(/, ([^,]*)$/, " and $1");
 
 // The goal in Baseline's export as set-goal sends it, checked as the server
 // checks one (see set-goal in server/ops.mjs), apart from the start date's
@@ -274,12 +273,28 @@ function exportedGoal(goal) {
   };
 }
 
+// The waist measurements in Baseline's export, each { date, waist } in cm to
+// 0.01, oldest first, checked as save-waist checks one (see server/ops.mjs),
+// apart from the latest day, which resolveImport checks against today. A date
+// that comes twice keeps its first. Also how many were left out.
+function exportedWaists(items) {
+  const byDate = new Map();
+  let left = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!validDate(item?.date) || !inRange(item.waistCm, WAIST_MIN, WAIST_MAX) || byDate.has(item.date)) left++;
+    else byDate.set(item.date, { date: item.date, waist: roundWaist(item.waistCm) });
+  }
+  return { waists: [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)), left };
+}
+
 // Baseline's own JSON export (exportJson in export.mjs), version 1: its
 // weigh-ins, with their notes and sources, and in `restore` its height (in
-// cm) and goal (as set-goal sends it), each null if the file has none.
-// `restore.goalRateLeftOut` is the target rate a goal comes back without, or
-// null. A height or goal the server would turn down is left out with a
-// warning. Waist measurements and the reminder aren't imported.
+// cm) and goal (as set-goal sends it), each null if the file has none, its
+// waist measurements (`waists`, see exportedWaists) and the body fat
+// formula (`sex`, or null). `restore.goalRateLeftOut` is the target rate a
+// goal comes back without, or null. A height, goal, waist or formula the
+// server would turn down is left out with a warning. The reminder isn't
+// imported.
 function readBaselineJson(data) {
   if (data.version !== 1) {
     throw new ImportError(Number(data.version) > 1 ? "This export comes from a newer version of Baseline. Reload Baseline, then try again."
@@ -305,12 +320,18 @@ function readBaselineJson(data) {
     goal = exportedGoal(data.goal);
     if (!goal) warnings.push("The file’s goal isn’t one Baseline can save, so it isn’t restored.");
   }
-  const rest = [
-    Array.isArray(data.waists) && data.waists.length && "waist measurements",
-    data.reminder && "a reminder"
-  ].filter(Boolean);
-  if (rest.length) warnings.push("The file also has " + listed(rest) + ", which " + (rest.length === 1 && rest[0] === "a reminder" ? "isn’t" : "aren’t") + " imported.");
-  const restore = heightCm !== null || goal ? { heightCm, goal: goal?.goal ?? null, goalRateLeftOut: goal?.rateLeftOut ?? null } : null;
+  const { waists, left } = exportedWaists(data.waists);
+  if (left) {
+    warnings.push(plural(left, "waist measurement") + " in the file " + (left === 1 ? "isn’t one" : "aren’t ones") + " Baseline can save, so " +
+      (left === 1 ? "it isn’t" : "they aren’t") + " restored.");
+  }
+  let sex = null;
+  if (data.sex != null) {
+    if (SEXES.includes(data.sex)) sex = data.sex;
+    else warnings.push("The file’s body fat formula isn’t one Baseline knows, so it isn’t restored.");
+  }
+  if (data.reminder) warnings.push("The file also has a reminder, which isn’t imported.");
+  const restore = heightCm !== null || goal || waists.length ? { heightCm, goal: goal?.goal ?? null, goalRateLeftOut: goal?.rateLeftOut ?? null, waists, sex } : null;
   return read("baseline", readings, { warnings, restore });
 }
 
@@ -633,11 +654,11 @@ export async function readImportFiles(files, options) {
     results.push(result);
   }
   if (new Set(results.map(result => result.source)).size > 1) throw new ImportError("These files come from different apps. Choose files from one app at a time.");
-  // A height and a goal are restored only from a single export, since
-  // several could each have their own.
+  // A height, a goal and waist measurements are restored only from a single
+  // export, since several could each have their own.
   const warnings = results.flatMap(result => result.warnings);
   if (list.length > 1 && results.some(result => result.restore)) {
-    warnings.push("A height and a goal are restored only from one export at a time. To restore them, import one file on its own.");
+    warnings.push("A height, a goal and waist measurements are restored only from one export at a time. To restore them, import one file on its own.");
   }
   return {
     ...results[0],
@@ -833,8 +854,9 @@ export const REJECT_REASONS = {
 //   imported, `collapsed` the readings left out for another on the same day,
 //   `unit` the unit the weights were read in ("kg", "lb", "st" or "mixed"),
 //   and `warnings`, sentences about the file.
-// - `restore`: the height and goal Baseline's export can restore (see
-//   readBaselineJson), or null. A goal that starts after `today` is left out.
+// - `restore`: the height, goal, waist measurements and body fat formula
+//   Baseline's export can restore (see readBaselineJson), or null. A goal
+//   that starts after `today` is left out, and so are waists after `today`.
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
   const dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
@@ -856,7 +878,13 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
     result.warnings.push("The file’s goal starts after today, so it isn’t restored.");
     restore = { ...restore, goal: null, goalRateLeftOut: null };
   }
-  if (restore && (restore.heightCm !== null || restore.goal)) result.restore = restore;
+  const waists = restore?.waists ?? [];
+  const later = waists.filter(item => item.date > today).length;
+  if (later) {
+    result.warnings.push(plural(later, "waist measurement is", "waist measurements are") + " dated after today, so " + (later === 1 ? "it isn’t" : "they aren’t") + " restored.");
+    restore = { ...restore, waists: waists.filter(item => item.date <= today) };
+  }
+  if (restore && (restore.heightCm !== null || restore.goal || restore.waists?.length)) result.restore = restore;
   if (!result.ready) return result;
 
   const plainUnit = unit === "kg" || unit === "lb" ? unit : guess;
@@ -942,6 +970,31 @@ export function restoreChanges(restore, log) {
   if (restore?.heightCm != null && log.height == null) changes.push({ op: "set-height", height: restore.heightCm });
   if (restore?.goal && !log.goal) changes.push({ op: "set-goal", goal: { ...restore.goal } });
   return changes;
+}
+
+// The waist measurements an import restores (`restore`, from resolveImport),
+// sorted against `log`, a normalized log, as previewImport sorts weigh-ins:
+// `fresh` on dates the log has no waist, which are the ones sent; `kept`
+// where it has one, which stays as it is. `sex` is the body fat formula that
+// comes with them, only where the log has none and a fresh waist goes in.
+export function waistRestore(restore, log) {
+  const dates = new Set((log?.waists ?? []).map(item => item.date));
+  const fresh = [];
+  const kept = [];
+  for (const item of restore?.waists ?? []) (dates.has(item.date) ? kept : fresh).push(item);
+  const sex = fresh.length && log?.sex == null && SEXES.includes(restore?.sex) ? restore.sex : null;
+  return { fresh, kept, sex };
+}
+
+// The waist measurements as merge-waists sends them (see server/ops.mjs), in
+// parts of at most `size`. The body fat formula goes with each part: the
+// server saves it only where the account has none, once a waist goes in.
+export function waistImportParts(waists, sex, size) {
+  const parts = [];
+  for (let start = 0; start < waists.length; start += size) {
+    parts.push({ waists: waists.slice(start, start + size).map(item => ({ date: item.date, waist: item.waist })), ...sex && { sex } });
+  }
+  return parts;
 }
 
 // The weigh-ins as merge-import sends them (see server/ops.mjs), in parts of

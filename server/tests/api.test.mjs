@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHandler } from "../api.mjs";
 import { readFile } from "node:fs/promises";
-import { CONSENT_ERROR_CODE, ConsentRequired, DELETE_WORD, MAX_IMPORT_ENTRIES, MAX_MERGE_ENTRIES, OPS_WITHOUT_CONSENT, latestDate, needsConsent, parseOp } from "../ops.mjs";
+import { CONSENT_ERROR_CODE, ConsentRequired, DELETE_WORD, MAX_IMPORT_ENTRIES, MAX_MERGE_ENTRIES, MAX_MERGE_WAISTS, OPS_WITHOUT_CONSENT, latestDate, needsConsent, parseOp } from "../ops.mjs";
 import { schema } from "../schema.mjs";
 import { createStore } from "../store.mjs";
 import { SetupError, describeError, logError, requestId } from "../log.mjs";
@@ -309,6 +309,7 @@ const VALID_OPS = {
   "delete-account": { confirm: "delete" },
   "import": { log: { entries: [] } },
   "merge-import": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", source: "csv", entries: [{ date: "2026-11-22", weight: 80 }] },
+  "merge-waists": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", source: "baseline", waists: [{ date: "2026-11-22", waist: 86 }], sex: "female" },
   "undo-import": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f" }
 };
 
@@ -317,7 +318,7 @@ test("every change that saves data needs the agreement, and only removing data o
   for (const op of ops) assert.ok(parseOp({ op, ...VALID_OPS[op] }, NOW), op + " is valid");
   assert.deepEqual(ops.filter(op => !needsConsent({ op })).sort(), [...OPS_WITHOUT_CONSENT].sort());
   assert.deepEqual(ops.filter(op => needsConsent({ op })).sort(),
-    ["import", "merge-import", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
+    ["import", "merge-import", "merge-waists", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
   // Reading the log, and any op added later, follow the safe default.
   assert.equal(needsConsent(null), false);
   assert.equal(needsConsent({ op: "something-new" }), true);
@@ -618,15 +619,101 @@ test("an import adds weigh-ins only on dates the log doesn't have, to a batch of
   assert.deepEqual(insert.params, ["user_1", BATCH, ["2026-11-01", "2026-11-02"], [80, 81], ["first", null], ["apple-health", "apple-health"], BATCH, "user_1"]);
 });
 
-test("undoing an import removes its weigh-ins and its batch, and only this account's", async () => {
-  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 412 }], ...READS]);
+test("undoing an import removes its weigh-ins, its waist measurements and its batch, and only this account's", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 412, removed_waists: 12 }], ...READS]);
   const result = await store.run("user_1", parseOp({ op: "undo-import", batch: BATCH }, NOW));
   assert.equal(result.removed, 412);
+  assert.equal(result.removedWaists, 12);
   const [, , batch, rows] = transactions[0];
   assert.match(batch.text, /^DELETE FROM import_batches WHERE user_id = \$ AND id = \$$/);
   assert.deepEqual(batch.params, ["user_1", BATCH]);
   assert.match(rows.text, /DELETE FROM weigh_ins WHERE user_id = \$ AND import_batch = \$ RETURNING 1/);
-  assert.deepEqual(rows.params, ["user_1", BATCH]);
+  assert.match(rows.text, /DELETE FROM waist_measurements WHERE user_id = \$ AND import_batch = \$ RETURNING 1/);
+  assert.deepEqual(rows.params, ["user_1", BATCH, "user_1", BATCH]);
+  // It leaves the body fat formula, the height and the goal.
+  assert.doesNotMatch(rows.text + batch.text, /profiles/);
+  // An older reply without the waists' count reads as none.
+  const older = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 3 }], ...READS]).store;
+  assert.equal((await older.run("user_1", parseOp({ op: "undo-import", batch: BATCH }, NOW))).removedWaists, 0);
+});
+
+const mergeWaists = (waists, extra = {}) => parseOp({ op: "merge-waists", batch: BATCH, source: "baseline", waists, ...extra }, NOW);
+
+test("an import's waist measurements are checked as a saved waist is, with an optional body fat formula", () => {
+  assert.deepEqual(mergeWaists([{ date: "2026-11-01", waist: 86.614 }, { date: "2026-11-02", waist: 86 }], { sex: "male" }), {
+    op: "merge-waists", batch: BATCH, source: "baseline", waists: [{ date: "2026-11-01", waist: 86.61 }, { date: "2026-11-02", waist: 86 }], sex: "male"
+  });
+  assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }]).sex, null);
+  assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }], { sex: null }).sex, null);
+  // The latest date is tomorrow in UTC, as for save-waist, and the range is the same.
+  assert.ok(mergeWaists([{ date: "2026-11-23", waist: 10 }, { date: "2026-11-22", waist: 400 }]));
+  for (const item of [
+    { date: "2026-11-24", waist: 86 }, { date: "2026-02-30", waist: 86 }, { date: "2026-11-01", waist: 9.99 }, { date: "2026-11-01", waist: 400.01 },
+    { date: "2026-11-01", waist: "86" }, { date: "2026-11-01" }, { waist: 86 }, { date: "2026-11-01", waist: NaN }, null
+  ]) assert.equal(mergeWaists([{ date: "2026-10-01", waist: 86 }, item]), null, JSON.stringify(item));
+  for (const sex of ["Male", "other", "", 1, false]) assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }], { sex }), null, String(sex));
+});
+
+test("an import's waists name its batch and source, have no date twice, and number at most 5,000", () => {
+  const day = index => new Date(Date.UTC(2010, 0, 1 + index)).toISOString().slice(0, 10);
+  const many = count => Array.from({ length: count }, (_, index) => ({ date: day(index), waist: 86 }));
+  assert.equal(MAX_MERGE_WAISTS, 5000);
+  assert.equal(mergeWaists(many(5000)).waists.length, 5000);
+  assert.equal(mergeWaists(many(5001)), null);
+  assert.equal(mergeWaists([]), null);
+  assert.equal(mergeWaists(undefined), null);
+  assert.equal(mergeWaists({ length: 1, 0: { date: "2026-11-01", waist: 86 } }), null);
+  assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }, { date: "2026-11-01", waist: 87 }]), null, "a date twice");
+  for (const batch of [undefined, "", "not-a-uuid", BATCH.toUpperCase(), BATCH + "0", 5]) assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }], { batch }), null, String(batch));
+  for (const source of [undefined, null, "", "Baseline export", "-csv", 1]) assert.equal(mergeWaists([{ date: "2026-11-01", waist: 86 }], { source }), null, String(source));
+});
+
+test("the API turns down a malformed waist import with a 400, and one without consent with the consent error", async () => {
+  const { calls, send } = setup();
+  const good = { op: "merge-waists", batch: BATCH, source: "baseline", waists: [{ date: "2026-11-01", waist: 86.5 }], sex: "female", userId: "user_2" };
+  assert.equal((await send("POST", good)).status, 200);
+  assert.deepEqual(calls, [["user_1", { op: "merge-waists", batch: BATCH, source: "baseline", waists: [{ date: "2026-11-01", waist: 86.5 }], sex: "female" }]]);
+  for (const bad of [
+    { waists: [{ date: "2026-13-01", waist: 86 }] }, { waists: [{ date: "2026-11-01", waist: 401 }] },
+    { waists: [{ date: "2026-11-01", waist: 86 }, { date: "2026-11-01", waist: 86 }] }, { batch: "nope" }, { sex: "x" },
+    { waists: Array.from({ length: 5001 }, (_, index) => ({ date: new Date(Date.UTC(2010, 0, 1 + index)).toISOString().slice(0, 10), waist: 86 })) }
+  ]) assert.equal((await send("POST", { ...good, ...bad })).status, 400, JSON.stringify(bad).slice(0, 80));
+  assert.equal(calls.length, 1);
+  const refused = setup({ store: { run: async () => { throw new ConsentRequired(); } } });
+  const response = await refused.send("POST", good);
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: "Agree to the health data policy first." });
+});
+
+test("an import adds waist measurements only on dates the log doesn't have, to a batch of this account's, and the formula only where there's none", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ added: 2 }], ...READS]);
+  const result = await store.run("user_1", mergeWaists([{ date: "2026-11-01", waist: 86 }, { date: "2026-11-02", waist: 85.5 }], { sex: "female" }));
+  assert.equal(result.addedWaists, 2);
+  const [setting, guard, profile, batch, insert] = transactions[0];
+  assert.equal(transactions[0].length, 5 + 5);
+  assert.match(setting.text, SETTING);
+  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(profile.text, /INSERT INTO profiles \(user_id, started\) VALUES \(\$, true\)\s+ON CONFLICT \(user_id\) DO UPDATE SET started = true/);
+  assert.match(batch.text, /^INSERT INTO import_batches \(id, user_id, source\) VALUES \(\$, \$, \$\) ON CONFLICT \(id\) DO NOTHING$/);
+  assert.deepEqual(batch.params, [BATCH, "user_1", "baseline"]);
+  // Never an update: a date already in the log keeps its waist.
+  assert.match(insert.text, /INSERT INTO waist_measurements \(user_id, date, waist_cm, import_batch\)/);
+  assert.match(insert.text, /ON CONFLICT \(user_id, date\) DO NOTHING/);
+  assert.doesNotMatch(insert.text, /DO UPDATE/);
+  assert.match(insert.text, /WHERE EXISTS \(SELECT 1 FROM import_batches WHERE id = \$ AND user_id = \$\)/);
+  // The formula goes in only where the profile has none, and only once a waist did.
+  assert.match(insert.text, /UPDATE profiles SET sex = \$::text, updated_at = now\(\)\s+WHERE user_id = \$ AND sex IS NULL AND \$::text IS NOT NULL AND EXISTS \(SELECT 1 FROM added\)/);
+  assert.deepEqual(insert.params, ["user_1", BATCH, ["2026-11-01", "2026-11-02"], [86, 85.5], BATCH, "user_1", "female", "user_1", "female"]);
+  const none = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ added: 0 }], ...READS]);
+  assert.equal((await none.store.run("user_1", mergeWaists([{ date: "2026-11-01", waist: 86 }]))).addedWaists, 0);
+  assert.deepEqual(none.transactions[0][4].params.slice(-3), [null, "user_1", null]);
+});
+
+test("saving a waist again takes it out of its import", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -5).map(() => []), ...READS]);
+  await store.run("user_1", parseOp({ op: "save-waist", date: "2026-11-22", waist: 86, sex: "male" }, NOW));
+  const save = transactions[0].find(query => /INSERT INTO waist_measurements/.test(query.text)).text;
+  assert.match(save, /ON CONFLICT \(user_id, date\) DO UPDATE SET waist_cm = excluded\.waist_cm, import_batch = NULL/);
 });
 
 test("saving a weigh-in again takes it out of its import, and a new weight drops its source", async () => {
@@ -642,14 +729,17 @@ test("saving a weigh-in again takes it out of its import, and a new weight drops
 test("the log carries each imported weigh-in's source and the recent imports with weigh-ins left", async () => {
   const reads = structuredClone(READS);
   reads[1] = [{ date: "2026-11-01", weight: 80, note: null, source: "apple-health" }, { date: "2026-11-02", weight: 81, note: "typed", source: null }];
-  reads[4] = [{ id: BATCH, source: "apple-health", created_at: "2026-11-24T09:41:00Z", count: 1 }];
+  reads[4] = [{ id: BATCH, source: "apple-health", created_at: "2026-11-24T09:41:00Z", count: 1, waists: 0 }];
   const { store, transactions } = fakeStore(() => reads);
   const { log } = await store.run("user_1");
   assert.deepEqual(log.entries, [{ date: "2026-11-01", weight: 80, note: null, source: "apple-health" }, { date: "2026-11-02", weight: 81, note: "typed" }]);
-  assert.deepEqual(log.imports, [{ id: BATCH, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1 }]);
+  assert.deepEqual(log.imports, [{ id: BATCH, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0 }]);
   const imports = transactions[0].at(-1);
-  assert.match(imports.text, /FROM import_batches b JOIN weigh_ins w ON w\.user_id = b\.user_id AND w\.import_batch = b\.id/);
-  assert.match(imports.text, /ORDER BY b\.created_at DESC, b\.id LIMIT \$$/);
+  // Each import counts its weigh-ins and its waists, and one with either left is listed.
+  assert.match(imports.text, /SELECT count\(\*\)::int FROM weigh_ins w WHERE w\.user_id = b\.user_id AND w\.import_batch = b\.id\) AS count/);
+  assert.match(imports.text, /SELECT count\(\*\)::int FROM waist_measurements m WHERE m\.user_id = b\.user_id AND m\.import_batch = b\.id\) AS waists/);
+  assert.match(imports.text, /WHERE count > 0 OR waists > 0/);
+  assert.match(imports.text, /ORDER BY made DESC, id LIMIT \$$/);
   assert.deepEqual(imports.params, ["user_1", 10]);
 });
 
@@ -661,6 +751,9 @@ test("the import columns and table are added to existing databases, safely run a
   assert.ok(schema.includes("CREATE INDEX IF NOT EXISTS import_batches_user_id ON import_batches (user_id)"));
   const columns = schema.find(text => /ADD COLUMN IF NOT EXISTS import_batch/.test(text));
   assert.match(columns, /ALTER TABLE weigh_ins\s+ADD COLUMN IF NOT EXISTS import_batch text[^,]*,\s+ADD COLUMN IF NOT EXISTS source text/);
+  const waists = schema.find(text => /ALTER TABLE waist_measurements\s+ADD COLUMN IF NOT EXISTS import_batch/.test(text));
+  assert.match(waists, /ADD COLUMN IF NOT EXISTS import_batch text CHECK \(char_length\(import_batch\) BETWEEN 1 AND 64\)/);
+  assert.ok(schema.indexOf(waists) > schema.findIndex(text => /CREATE TABLE IF NOT EXISTS waist_measurements/.test(text)));
   // The table exists before row-level security is turned on for it.
   assert.ok(schema.indexOf(table) < schema.findIndex(text => /ENABLE ROW LEVEL SECURITY/.test(text)));
 });

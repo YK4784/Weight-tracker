@@ -21,16 +21,18 @@ const DIALOG_WIDTHS = [360, 1280];
 const HEIGHT = { 360: 780, 390: 844, 1280: 800 };
 const THEME_KEY = "baseline.theme.v1"; // As theme.js keeps the choice.
 const IMPORT_FILE = fileURLToPath(new URL("../fixtures/libra-weights.csv", import.meta.url));
-// Baseline's own export with a height, a goal and a waist measurement, whose
-// preview has a line for each part it restores, and a warning.
+// Baseline's own export with a height, a goal, two waist measurements, the
+// body fat formula and a reminder, whose preview has a line for each part it
+// restores or keeps, and a warning.
 const BASELINE_EXPORT = {
   name: "baseline-export.json",
   mimeType: "application/json",
   buffer: Buffer.from(exportJson(normalizeState({
     height: 178, sex: "female",
     goal: { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 },
+    reminder: { hour: 8, timeZone: "UTC", devices: ["https://push.example/device"] },
     entries: [{ date: "2026-12-01", weight: 82 }],
-    waists: [{ date: "2026-12-01", waist: 86 }]
+    waists: [{ date: "2026-12-01", waist: 86 }, { date: "2026-12-05", waist: 87 }]
   })))
 };
 
@@ -124,11 +126,13 @@ for (const theme of THEMES) {
         });
 
         test("the import preview of Baseline's own export", async ({ page, store }) => {
-          store.seed(USER_ID, { ...seededLog(30), height: null, goal: null });
+          // The log has a waist on one of the file's dates, and no formula.
+          store.seed(USER_ID, { ...seededLog(30), height: null, goal: null, waists: [{ date: "2026-12-05", waist: 90 }] });
           await open(page, { theme, width, hash: "#settings" });
           await expect(page.locator("#settings-view")).toBeVisible();
           await page.locator("#import-file").setInputFiles(BASELINE_EXPORT);
-          await expect(page.locator("#import-restores li")).toHaveCount(2);
+          // The height, the goal, the waists it restores and the one it keeps.
+          await expect(page.locator("#import-restores li")).toHaveCount(4);
           await expect(page.locator("#import-warnings li")).toHaveCount(1);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);

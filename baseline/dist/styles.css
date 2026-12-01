@@ -573,6 +573,8 @@ a.small-button { display: inline-block; text-decoration: none; }
 .import-note { margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: var(--sunken); color: var(--ink-2); text-wrap: pretty; }
 .import-note:empty { display: none; }
 .import-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+/* "Restore your height, goal and waist measurements" is wider than a phone, so these labels wrap. */
+.import-actions .button { white-space: normal; text-align: center; }
 .import-recent { margin-top: 24px; }
 .import-recent-title { margin: 0 0 8px; font-size: 1rem; font-weight: 600; }
 .import-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
