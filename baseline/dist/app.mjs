@@ -1436,6 +1436,7 @@ function closeLog({ keepOutbox = false } = {}) {
   cancelImport();
   importResult = null;
   undoingImports.clear();
+  importRestores.clear();
   account = null;
   session = null;
   state = saved = null;
@@ -2174,6 +2175,11 @@ let importLib = null; // importers.mjs, once it has loaded.
 let importLoading = null;
 let importResult = null; // The line under Import after the last import, or null.
 const undoingImports = new Set(); // Batches whose undo is on its way.
+// What each import made in this page restored beside its weigh-ins, by batch,
+// as restoreChanges gave it, for the undo dialog to say it stays. Only this
+// page knows: after a reload, or for an import made on another device, the
+// dialog says nothing about it.
+const importRestores = new Map();
 // The first file chosen loads importers.mjs, which most visits never need.
 const loadImporters = () => importLoading ??= import("./importers.mjs").then(lib => importLib = lib, error => {
   importLoading = null;
@@ -2310,8 +2316,10 @@ function showImport() {
     if (preview) {
       showImportPreview(resolved, preview);
       const fresh = preview.fresh.length;
-      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + count(fresh, "weigh-in") : "Nothing to import";
-      ready = fresh > 0 && job.stage !== "sending";
+      const restores = importLib.restoreChanges(resolved.restore, state);
+      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + count(fresh, "weigh-in")
+        : restores.length ? "Restore your " + restoredWords(restores) : "Nothing to import";
+      ready = (fresh > 0 || restores.length > 0) && job.stage !== "sending";
       if (!resolved.rows.length && !resolved.rejected.length) status = "There are no weigh-ins in this file.";
       else if (!fresh && resolved.rows.length) status = "Every date in this file is already in your log.";
     } else {
@@ -2387,7 +2395,35 @@ function showImportPreview(resolved, preview) {
       reason + (total > 1 ? " (" + total.toLocaleString("en-US") + ")" : "") + ": " + row.place + [row.date, row.weight].filter(Boolean).map(text => " · " + text).join("")));
   }
   $("import-groups").replaceChildren(...groups);
+  listOf("import-restores", restoreLines(resolved.restore));
   listOf("import-warnings", resolved.warnings);
+}
+
+// "height", "goal" or "height and goal", for what `changes` (from
+// restoreChanges) restore.
+const restoredWords = changes => changes.map(change => change.op === "set-height" ? "height" : "goal").join(" and ");
+
+// A line for each part of the log that Baseline's export can restore: what it
+// restores, in the account's units, where the log has none, or that the log
+// keeps its own.
+function restoreLines(restore) {
+  if (!restore) return [];
+  const lines = [];
+  if (restore.heightCm !== null) {
+    lines.push(state.height === null ? "Restores your height, " + heightParts(restore.heightCm, state.units.height).map(part => part.join(" ")).join(" ") + "."
+      : "Keeps your height. The file’s isn’t imported.");
+  }
+  if (restore.goal) {
+    let text = "Keeps your goal. The file’s isn’t imported.";
+    if (!state.goal) {
+      text = "Restores your goal: " + weight(restore.goal.weight) + ", started " + shortDate(restore.goal.startDate);
+      // A goal saved before the cap on the target rate comes back without it.
+      text += restore.goalRateLeftOut === null ? "." : ". Its target rate of " + rateFormat.format(perUnit(restore.goalRateLeftOut)) + " " + rateUnit() +
+        " a week is faster than Baseline now saves, so the goal is restored without one.";
+    }
+    lines.push(text);
+  }
+  return lines;
 }
 
 function showRecentImports(offline) {
@@ -2427,8 +2463,8 @@ async function sendImport() {
   if (!job || !state || job.stage !== "preview" && job.stage !== "failed" || navigator.onLine === false) return;
   if (job.stage === "preview") {
     const { resolved, preview } = resolveImporting();
-    if (!preview?.fresh.length) return;
-    job.send = { batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length, shown: { resolved, preview } };
+    if (!preview || !preview.fresh.length && !importLib.restoreChanges(resolved.restore, state).length) return;
+    job.send = { batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length, restore: resolved.restore, shown: { resolved, preview } };
   }
   const send = job.send;
   const current = session;
@@ -2460,11 +2496,28 @@ async function sendImport() {
     showState();
   }
   importing = null;
-  const added = saved.imports.find(item => item.id === send.batch)?.count ?? 0;
-  importResult = added ? "Imported " + count(added, "weigh-in") + " from " + sourcePhrase(send.source) + "." : "Nothing was imported. Every date was already in your log.";
+  const added = send.total ? saved.imports.find(item => item.id === send.batch)?.count ?? 0 : 0;
+  // The height and goal go only where the log still has none, as it is now:
+  // one set since the preview stays. Each is an ordinary change, which waits
+  // on this device and is sent again like any other.
+  const restores = importLib.restoreChanges(send.restore, state);
+  for (const change of restores) changeState(change);
+  if (added && restores.length) importRestores.set(send.batch, restores);
+  const restored = restores.length ? "your " + restoredWords(restores) : "";
+  if (added) importResult = "Imported " + count(added, "weigh-in") + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + ".";
+  else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + ".";
+  else if (send.total) importResult = "Nothing was imported. Every date was already in your log.";
+  else importResult = "Nothing was imported. Your log already has " + importLib.restoreChanges(send.restore, {}).map(change => change.op === "set-height" ? "a height" : "a goal").join(" and ") + ".";
   showImport();
   $("import-choose").focus({ preventScroll: true });
   if (added) notify(importResult, offered({ label: "Undo", duration: UNDO_DURATION, run: () => undoImport(send.batch) }));
+  else if (restored) notify(importResult);
+}
+
+// "Your height and goal stay.", for an undo of an import that restored them in this page.
+function restoresStay(batch) {
+  const restores = importRestores.get(batch);
+  return restores ? " Your " + restoredWords(restores) + (restores.length > 1 ? " stay." : " stays.") : "";
 }
 
 // Removes what an import added and hasn't been saved since. It needs a
@@ -2498,7 +2551,7 @@ async function undoImport(batch) {
   importResult = null;
   receive(result.log);
   showState();
-  notify("Import undone. " + (result.removed ? count(result.removed, "weigh-in") + " removed." : "Nothing was left to remove."));
+  notify("Import undone. " + (result.removed ? count(result.removed, "weigh-in") + " removed." : "Nothing was left to remove.") + restoresStay(batch));
 }
 
 let undoImportTarget = null;
@@ -2506,7 +2559,7 @@ function openUndoImport(batch) {
   const item = state?.imports.find(entry => entry.id === batch);
   if (!item) return;
   undoImportTarget = batch;
-  $("undo-import-text").textContent = "Remove the " + count(item.count, "weigh-in") + " this import added? Weigh-ins you’ve edited since will stay.";
+  $("undo-import-text").textContent = "Remove the " + count(item.count, "weigh-in") + " this import added? Weigh-ins you’ve edited since will stay." + restoresStay(batch);
   $("undo-import-dialog").showModal();
   $("undo-import-cancel").focus();
 }
@@ -2631,6 +2684,7 @@ function startAfresh(userId, log) {
   cancelImport();
   importResult = null;
   undoingImports.clear();
+  importRestores.clear();
   session = {};
   cachedAt = null;
   cacheUpdating = false;
