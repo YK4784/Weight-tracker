@@ -1,4 +1,5 @@
 import { calculateRate, calculateTrend, dateOf, dayOf, formatAmount, goalProgress, groupByMonth, monthlyReports, normalizeState, prettyDate, weightParts } from "../../dist/model.mjs";
+import { sparklineView } from "../../dist/chart.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The Log page's two views: the weight log table (#weight-log), with its pages,
@@ -179,12 +180,13 @@ async function expectTable(page, expected) {
 function monthItems(log, unit = log.units.weight) {
   const { entries, goal } = normalizeState(log);
   const reports = monthlyReports(entries, TODAY, unit, goal);
+  const { days } = calculateTrend(entries, TODAY);
   const progress = goalProgress(goal, calculateTrend(entries, TODAY).current?.average, unit);
   const items = [];
   for (let index = 0; index < reports.length;) {
     const report = reports[index];
     if (report.count || report.milestones.length) {
-      items.push({ month: monthShown(report, unit, progress) });
+      items.push({ month: { ...monthShown(report, unit, progress), spark: sparkShown(report.count ? sparklineView(days, { first: report.first, through: report.through, goal }) : null) } });
       index++;
       continue;
     }
@@ -218,6 +220,22 @@ function monthShown(report, unit, progress) {
   return shown;
 }
 
+// A month's small chart as the page draws it from `view` (see sparklineView
+// in chart.mjs), or null for none.
+function sparkShown(view) {
+  if (!view) return null;
+  return {
+    hidden: "true",
+    focusable: "false",
+    viewBox: view.viewBox,
+    pieces: view.pieces.map(piece => [piece.thin, piece.d]),
+    points: view.points.map(point => [point.thin, point.cx, point.cy]),
+    end: [view.end.cx, view.end.cy],
+    goal: view.goal && [view.goal.x1, view.goal.x2, view.goal.y, view.goal.y],
+    range: view.range && [view.range.x, view.range.y, view.range.width, view.range.height]
+  };
+}
+
 // The numbers in a month's note on the milestones its average first reached:
 // the first and last of them and how many there are, then the goal's weight
 // if it was reached that month (see milestoneNote).
@@ -235,6 +253,17 @@ function milestoneNumbers(indices, progress, unit) {
 function readMonths(page) {
   return page.locator("#month-list").evaluate((list, source) => {
     const numbersIn = text => text.match(new RegExp(source, "g")) ?? [];
+    const numbers = (node, names) => names.map(name => Number(node.getAttribute(name)));
+    const spark = chart => chart && {
+      hidden: chart.getAttribute("aria-hidden"),
+      focusable: chart.getAttribute("focusable"),
+      viewBox: chart.getAttribute("viewBox"),
+      pieces: [...chart.querySelectorAll("path.spark-avg")].map(path => [path.classList.contains("is-thin"), path.getAttribute("d")]),
+      points: [...chart.querySelectorAll("circle.spark-single")].map(dot => [dot.classList.contains("is-thin"), ...numbers(dot, ["cx", "cy"])]),
+      end: numbers(chart.querySelector("circle.spark-end"), ["cx", "cy"]),
+      goal: chart.querySelector("line.spark-goal") && numbers(chart.querySelector("line.spark-goal"), ["x1", "x2", "y1", "y2"]),
+      range: chart.querySelector("rect.spark-goal-range") && numbers(chart.querySelector("rect.spark-goal-range"), ["x", "y", "width", "height"])
+    };
     return [...list.children].map(item => {
       if (item.classList.contains("month-gap")) return { gapText: item.textContent };
       const detail = item.querySelector(".month-detail").textContent;
@@ -257,7 +286,10 @@ function readMonths(page) {
           };
         }),
         note: note && numbersIn(note.textContent),
-        notes: item.querySelectorAll(".month-note").length
+        notes: item.querySelectorAll(".month-note").length,
+        // The small chart sits in the head, under the dates, and is the card's only one.
+        charts: item.querySelectorAll("svg").length,
+        spark: spark(item.querySelector(".month-head > svg.month-spark"))
       };
     });
   }, NUMBERS.source);
@@ -286,6 +318,8 @@ async function expectMonths(page, expected) {
     expect(item.figures, month.heading).toEqual(month.figures);
     expect(item.note, month.heading).toEqual(month.note);
     expect(item.notes, month.heading).toBe(month.note ? 1 : 0);
+    expect(item.spark, month.heading).toEqual(month.spark);
+    expect(item.charts, month.heading).toBe(month.spark ? 1 : 0);
   }
 }
 
@@ -470,6 +504,58 @@ test.describe("the monthly summary", () => {
     await expect(page.locator("#month-list li.month")).toHaveCount(6);
   });
 
+  test("each month with two days to draw has a small chart of its average, and the goal's line from its start when it's near", async ({ page, store }) => {
+    const months = monthItems(MONTHS_LOG).map(item => item.month);
+    // Every month has a line, ending in a dot. The goal (80 kg from August
+    // 10) is near enough to draw only in the last months, as the average nears it.
+    expect(months.map(month => Boolean(month.spark))).toEqual([true, true, true, true, true]);
+    expect(months.map(month => Boolean(month.spark.goal))).toEqual([true, true, true, false, false]);
+    // August's line is dashed until its average rests on 4 weigh-ins.
+    expect(months[4].spark.pieces.map(([thin]) => thin)).toEqual([true, false]);
+    // October's ends on its last weigh-in, the 25th, short of its last day,
+    // so the days after it aren't drawn. September's runs to its last day.
+    expect(months[2].spark.end[0]).toBeLessThan(months[3].spark.end[0]);
+    expect(months[2].spark.pieces.some(([thin]) => thin)).toBe(false);
+    store.seed(USER_ID, MONTHS_LOG);
+    await page.goto("/#monthly-summary");
+    await expect(page.locator("#months")).toBeVisible();
+    await expectMonths(page, monthItems(MONTHS_LOG));
+    await expect(page.locator("#month-list svg.month-spark")).toHaveCount(5);
+    await expect(page.locator('#month-list svg.month-spark:not([aria-hidden="true"])')).toHaveCount(0);
+    await expect(page.locator("#months-note")).toContainText("small chart");
+  });
+
+  test("a goal set partway through a month draws from that day, with its band, and not in the months before", async ({ page, store }) => {
+    const log = { ...MONTHS_LOG, goal: { weight: 80.5, startDate: "2026-11-18", startWeight: 82, rate: null, milestones: 4, stay: "around", stayRange: 0.5 } };
+    const months = monthItems(log).map(item => item.month);
+    // December and November have the line and band, and November's starts on the 18th.
+    expect(months.map(month => [Boolean(month.spark.goal), Boolean(month.spark.range)])).toEqual([[true, true], [true, true], [false, false], [false, false], [false, false]]);
+    expect(months[1].spark.goal[0]).toBeGreaterThan(months[0].spark.goal[0]);
+    store.seed(USER_ID, log);
+    await page.goto("/#monthly-summary");
+    await expect(page.locator("#months")).toBeVisible();
+    await expectMonths(page, monthItems(log));
+    await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(2);
+    // A goal to stay at it has its line and no band.
+    const at = { ...log, goal: { ...log.goal, stay: "at" } };
+    store.seed(USER_ID, at);
+    await page.reload();
+    await expect(page.locator("#months")).toBeVisible();
+    await expectMonths(page, monthItems(at));
+    await expect(page.locator("#month-list .spark-goal")).toHaveCount(2);
+    await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(0);
+  });
+
+  test("the weekly and yearly summaries have no small charts", async ({ page, store }) => {
+    store.seed(USER_ID, MONTHS_LOG);
+    await page.goto("/#weekly-summary");
+    await expect(page.locator("#week-list li.month").first()).toBeVisible();
+    await expect(page.locator("#week-list svg")).toHaveCount(0);
+    await page.goto("/#yearly-summary");
+    await expect(page.locator("#year-list li.month").first()).toBeVisible();
+    await expect(page.locator("#year-list svg")).toHaveCount(0);
+  });
+
   test("an empty log shows its empty line, and no months or note", async ({ page, store }) => {
     store.seed(USER_ID, logOf([]));
     await page.goto("/#monthly-summary");
@@ -496,5 +582,7 @@ test("changing the weight unit redraws the table and the monthly summary in it",
     await page.goto("/#monthly-summary");
     await expect(page.locator("#months")).toBeVisible();
     await expectMonths(page, monthItems(MONTHS_LOG, unit));
+    // The small charts keep their shape in every unit.
+    expect(monthItems(MONTHS_LOG, unit).map(item => item.month.spark)).toEqual(monthItems(MONTHS_LOG, "kg").map(item => item.month.spark));
   }
 });
