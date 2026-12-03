@@ -154,6 +154,21 @@ for (const theme of THEMES) {
           });
         }
 
+        // The overview with a goal to stay around, whose band and its key show,
+        // and the forecast on, whose band shows over it.
+        test("the overview with a goal's range and the forecast", async ({ page, store }) => {
+          store.seed(USER_ID, { ...seededLog(30), goal: { weight: 78, startDate: "2026-11-01", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          await open(page, { theme, width, hash: "#overview" });
+          await expect(page.locator("#overview-view")).toBeVisible();
+          await page.locator("#forecast-toggle").click();
+          await expect(page.locator("#trend-chart .band")).toHaveCount(1);
+          await expect(page.locator("#trend-chart .goal-range")).toHaveCount(1);
+          await expect(page.locator("#legend-goal-range")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         for (const [name, hash, view] of VIEWS) {
           test(name, async ({ page, store }) => {
             store.seed(USER_ID, seededLog(30));

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calendarTicks, forecastWording, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
-import { THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatRange, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
+import { calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
+import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
 
@@ -14,6 +14,46 @@ test("the y-axis range takes in the goal so its line stays on screen", () => {
   assert.ok(above.bottom < 69.2 && above.top > 75);
   assert.deepEqual(yDomain(points, 70), plain, "a goal inside the data's range changes nothing");
   assert.deepEqual(yDomain(points, null), plain);
+});
+
+test("a goal to stay around has a band from its range below it to as far above, and no other goal has one", () => {
+  const around = { weight: 70, startDate: "2026-11-01", startWeight: 80, rate: null, milestones: 4, stay: "around", stayRange: 1 };
+  assert.deepEqual(goalRange(around), { low: 69, high: 71 });
+  assert.deepEqual(goalRange({ ...around, weight: 72.4, stayRange: 0.45 }), { low: 72.4 - 0.45, high: 72.4 + 0.45 });
+  // A goal as normalizeGoal keeps it, for each choice.
+  assert.deepEqual(goalRange(normalizeGoal(around, "kg")), { low: 69, high: 71 });
+  for (const stay of ["at", "beyond", null]) {
+    assert.equal(goalRange(normalizeGoal({ ...around, stay }, "kg")), null, String(stay));
+    assert.equal(goalRange({ ...around, stay }), null, String(stay) + ", even with a range left over");
+  }
+  assert.equal(goalRange(null), null);
+  assert.equal(goalRange(undefined), null);
+  assert.equal(goalRange({ ...around, stayRange: null }), null);
+  assert.equal(goalRange({ ...around, stayRange: 0 }), null);
+  assert.equal(goalRange({ ...around, weight: NaN }), null);
+});
+
+test("a chart's name says a goal's range in the unit shown, as the overview says it", () => {
+  // 1 kg is 2.2 lb, and stones give their ranges in pounds, as formatAmount does.
+  const goal = { weight: 70, stay: "around", stayRange: 1 };
+  assert.equal(goalRangeWords(goal, "kg"), ", staying within 1.0 kg of it");
+  assert.equal(goalRangeWords(goal, "lb"), ", staying within 2.2 lb of it");
+  assert.equal(goalRangeWords(goal, "st"), ", staying within 2.2 lb of it");
+  // A range entered as 2 lb reads back as 2 lb.
+  const pounds = { ...goal, stayRange: 2 * KG_PER_LB };
+  for (const unit of ["lb", "st"]) assert.equal(goalRangeWords(pounds, unit), ", staying within " + formatAmount(2 * KG_PER_LB, unit) + " of it");
+  assert.equal(goalRangeWords(pounds, "lb"), ", staying within 2.0 lb of it");
+  assert.equal(goalRangeWords({ ...goal, stay: "at" }, "kg"), "");
+  assert.equal(goalRangeWords(null, "kg"), "");
+});
+
+test("the y-axis range takes in a goal's band, as the chart passes it", () => {
+  // The band as one more point, low and high, as TrendChart and printChartView pass it.
+  const withBand = (goal, band) => yDomain([...points, { average: band.low, weight: band.high }], goal);
+  const far = withBand(65, goalRange({ weight: 65, stay: "around", stayRange: 2 }));
+  assert.ok(far.bottom < 63 && far.top > 70.5);
+  const wide = withBand(70, goalRange({ weight: 70, stay: "around", stayRange: 3 }));
+  assert.ok(wide.bottom < 67 && wide.top > 73, "a band wider than the data widens the axis both ways");
 });
 
 test("the goal label keeps clear of the average's label", () => {

@@ -923,6 +923,8 @@ function printBlock(title, ...children) {
 function printChart(view) {
   const text = ({ x, y, text }, attributes = {}) => svg("text", { x, y, ...attributes }, text);
   const chart = svg("svg", { class: "print-chart", viewBox: view.viewBox, role: "img", "aria-label": view.label });
+  // A goal to stay around has a light band under everything else, its gridlines included.
+  if (view.range) chart.append(svg("rect", { class: "print-goal-range", ...view.range }));
   for (const line of view.grid) chart.append(svg("line", { class: "print-grid", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }), text(line.label, { "text-anchor": "end" }));
   for (const date of view.dates) {
     if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
@@ -1120,7 +1122,7 @@ function drawChart(announce = false) {
   const span = dayOf(today) - rangeStart(trend, range, today) + 1;
   const forecast = trendForecast ? forecastTrend(state.entries, today, forecastReach(span), unit()) : null;
   showTrendForecast(forecast, announce);
-  chart.update(trend, range, today, state.goal?.weight ?? null, unit(), forecast);
+  chart.update(trend, range, today, state.goal, unit(), forecast);
 }
 
 // The first weeks of a loss often include water, which makes the pace look
