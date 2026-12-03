@@ -37,7 +37,7 @@ Everything below is calculated in the browser by `baseline/dist/model.mjs` from 
 
 **The forecast.** On request, a dotted line carries the average forward at the weekly trend for up to 12 weeks. If the trend holds, the average should land inside the band around it 8 times in 10. In simulated logs, the band held the real average 79–83% of the time.
 
-**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date.
+**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date. A goal also stores what happens once it's reached: stay at it, stay within a range of it, or stay below it (above, for a gain goal). For now the choice is only stored. What the overview says for it comes in a later change.
 
 **Body fat.** This uses the formula in Army Directive 2023-11 (equations in ALARACT 046/2023): a waist measured at the navel, and the 10-day average on the day it was measured.
 
