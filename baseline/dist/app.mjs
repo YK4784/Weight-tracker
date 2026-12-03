@@ -890,16 +890,22 @@ function printBlock(title, ...children) {
   return block;
 }
 
+// Empties #print-summary, so the page prints as it is. Closing the log does
+// this too, so no copy of it stays on the page after signing out.
+function clearPrintSummary() {
+  delete document.documentElement.dataset.print;
+  $("print-summary").replaceChildren();
+}
+
 // Fills #print-summary from the log on screen, and says whether there's a summary to print.
 function fillPrintSummary() {
   if (state && !$("main").hidden) syncDay();
   const view = state && !$("main").hidden ? printView(state, today) : null;
-  const section = $("print-summary");
   if (!view) {
-    delete document.documentElement.dataset.print;
-    section.replaceChildren();
+    clearPrintSummary();
     return false;
   }
+  const section = $("print-summary");
   const head = printElement("header", "print-head");
   const heading = printElement("h1", "", view.heading);
   heading.id = "print-heading";
@@ -1392,6 +1398,7 @@ function closeLog({ keepOutbox = false } = {}) {
   cacheUpdating = false;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
+  clearPrintSummary();
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 

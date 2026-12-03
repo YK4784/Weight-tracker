@@ -206,6 +206,8 @@ test("deleting the last weigh-in turns the buttons off, and the next Print print
   const log = seededLog(1);
   store.seed(USER_ID, log);
   await page.goto("/#weight-log");
+  // The log has loaded once its weigh-in's row shows.
+  await expect(page.locator('#entry-table button[data-edit="' + log.entries[0].date + '"]')).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
   await expect(page.locator("#print-summary h1")).toHaveText("Baseline summary");
   expect(await page.evaluate(() => document.documentElement.dataset.print)).toBe("summary");
@@ -216,6 +218,20 @@ test("deleting the last weigh-in turns the buttons off, and the next Print print
   await page.goto("/#your-data");
   await expect(page.locator("#print-data")).toBeDisabled();
   await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+  await expect(page.locator("#print-summary")).toBeEmpty();
+  expect(await page.evaluate(() => document.documentElement.dataset.print)).toBeUndefined();
+  await expectClean(page, problems);
+});
+
+test("signing out empties the summary, so no copy of the log stays on the page", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  store.seed(USER_ID, LOG);
+  await page.goto("/#settings");
+  await expect(page.locator("#settings-view")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+  await expect(page.locator("#print-summary h1")).toHaveText("Baseline summary");
+  await page.locator("#sign-out").click();
+  await expect(page.locator("#sign-in")).toBeVisible();
   await expect(page.locator("#print-summary")).toBeEmpty();
   expect(await page.evaluate(() => document.documentElement.dataset.print)).toBeUndefined();
   await expectClean(page, problems);
