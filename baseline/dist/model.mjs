@@ -1322,11 +1322,12 @@ function milestoneDays(trend, goal, unit) {
 }
 
 // A summary of each period from the first weigh-in's through today's, newest
-// first, for monthlyReports and weeklyReports. Periods are whole calendar
-// days: `startOf(date)` is the first day of the period `date` falls in,
-// `after(first)` the first day of the next one, and `key(first)` the period's
-// name, set as the report's `name` property. See monthlyReports for the rest.
-function periodReports(entries, today, unit, goal, { name, key, startOf, after }) {
+// first, for monthlyReports, weeklyReports and yearlyReports. Periods are
+// whole calendar days: `startOf(date)` is the first day of the period `date`
+// falls in, `after(first)` the first day of the next one, and `key(first)` the
+// period's name, set as the report's `name` property. Without `withRate`,
+// `rate` stays null. See monthlyReports for the rest.
+function periodReports(entries, today, unit, goal, { name, key, startOf, after, withRate = true }) {
   const logged = entries.filter(entry => entry.date <= today);
   if (!logged.length) return [];
   const trend = calculateTrend(logged, today);
@@ -1354,7 +1355,7 @@ function periodReports(entries, today, unit, goal, { name, key, startOf, after }
     report.start = shown(start);
     report.end = shown(last);
     if (start.asOf !== last.asOf) report.change = fromTenths(toTenths(last.average, unit) - toTenths(start.average, unit), unit);
-    report.rate = calculateRate(logged, last.asOf, unit);
+    if (withRate) report.rate = calculateRate(logged, last.asOf, unit);
     let low = weighIns[0];
     for (const entry of weighIns) if (entry.weight <= low.weight) low = entry;
     report.low = { date: low.date, weight: low.weight };
@@ -1405,6 +1406,22 @@ export function weeklyReports(entries, today, unit = "kg", goal = null) {
     key: first => first,
     startOf: weekOf,
     after: first => dateOf(dayOf(first) + 7)
+  });
+}
+
+// A summary of each calendar year from the first weigh-in's through today's,
+// newest first, by the same rules as monthlyReports, with `year` ("2026") in
+// place of `month`. A year starts with the 10-day average on 31 December
+// before it, and the year in progress is `partial` and runs through today.
+// `rate` is always null: a trend fitted over the 21 days up to a year's last
+// weigh-in says nothing about the year.
+export function yearlyReports(entries, today, unit = "kg", goal = null) {
+  return periodReports(entries, today, unit, goal, {
+    name: "year",
+    key: first => first.slice(0, 4),
+    startOf: date => date.slice(0, 4) + "-01-01",
+    after: first => String(Number(first.slice(0, 4)) + 1).padStart(4, "0") + "-01-01",
+    withRate: false
   });
 }
 
