@@ -40,6 +40,7 @@ const VIEWS = [
   ["Overview", "#overview", "#overview-view"],
   ["Log", "#weight-log", "#entries"],
   ["Monthly summary", "#monthly-summary", "#months"],
+  ["Weekly summary", "#weekly-summary", "#weeks"],
   ["Settings", "#settings", "#settings-view"],
   ["Your data", "#your-data", "#data-view"]
 ];

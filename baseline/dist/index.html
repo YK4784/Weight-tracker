@@ -161,6 +161,7 @@
     <nav class="nav log-tabs" id="log-tabs" aria-label="Weight log" hidden>
       <a id="entries-link" href="#weight-log">Entries</a>
       <a id="months-link" href="#monthly-summary">Monthly summary</a>
+      <a id="weeks-link" href="#weekly-summary">Weekly summary</a>
     </nav>
 
     <!-- A new account's overview, until its first weigh-in or "Skip for now"
@@ -317,6 +318,14 @@
         <button class="small-button" type="button" id="print-months" aria-describedby="print-months-reason">Print summary</button>
         <p class="print-reason" id="print-months-reason" hidden>Your summary prints once you’ve logged a weigh-in.</p>
       </div>
+    </section>
+
+    <section class="months weeks" id="weeks" aria-labelledby="weeks-title" hidden>
+      <h2 class="sr-only" id="weeks-title">Weekly summary</h2>
+      <ol class="month-list" id="week-list"></ol>
+      <button class="small-button waist-more" type="button" id="weeks-more" aria-controls="week-list" aria-expanded="false" hidden>Show all</button>
+      <p class="table-empty" id="weeks-empty" hidden>Your weekly summary will appear here after your first weigh-in.</p>
+      <p class="note" id="weeks-note">Each week runs Monday to Sunday. Its change is how far your 10-day average moved during the week, from the average as the week began to the average on its last weigh-in, so each week picks up where the one before ended. The weekly trend is different: it’s fitted over the 21 days up to the week’s last weigh-in, so it covers the last 3 weeks, not the week alone. When an average comes from a weigh-in on another day, a date shows which day. Milestones show in the week your average first reached them. ~ marks a weekly trend that isn’t clear yet: the weigh-ins so far can’t tell it apart from day-to-day swings.</p>
     </section>
 
     <section class="body-fat" id="body-fat" aria-labelledby="fat-title">
