@@ -10,12 +10,13 @@ It's an installable web app that works offline and keeps one log in sync across 
 
 - **A daily log** in kilograms, pounds, or stones and pounds, with a note per day. If a weight looks mistyped, Baseline asks before saving it and names the likely cause: a unit mix-up or a slipped decimal point.
 - **Finding notes** in the weight log: search them, ignoring case and accents, or list only the weigh-ins with a note.
-- **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
+- **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days, a year or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
 - **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace.
 - **A chart forecast** that carries the average forward at the current trend, with an 80% band.
 - **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones.
 - **A weekly summary** of each Monday-to-Sunday week, with the same figures.
+- **A yearly summary** of each calendar year: its start, end, change, lowest weigh-in and milestones.
 - **Body fat** from a waist measurement, by the U.S. Army's one-site tape formula, plus BMI from your height.
 - **Reminders** by push notification at an hour you choose, only on days you haven't weighed in.
 - **Offline use.** Changes made without a connection wait on the device and sync in order later.
@@ -128,6 +129,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | `overview` | The top of the overview and its body fat section: the 10-day average with its count, highest and lowest (as of an earlier weigh-in, and after a break), the weekly trend line and 30-day change, the change figures and the 10-day high and low, the latest weigh-in and BMI, the body fat fact, figures and waist table, logging a waist, and all of it in every unit |
 | `goal` | Setting a goal, its progress, the cap on its target rate, the goal forecast and the note about fast loss, in every weight unit |
 | `weekly` | The weekly summary: Monday-to-Sunday weeks with their figures and milestones, weeks across a new year, runs of weeks without weigh-ins, Show all, the Log's tabs from the keyboard, and every weight unit |
+| `yearly` | The yearly summary: calendar years with their figures and milestones, a year without weigh-ins on one line, the Log's tabs from the keyboard, every weight unit, sign-out clearing it, and the chart's 1Y range with its dates and forecast |
 | `print` | Print summary and the browser's own Print filling the printed summary and its chart, print media showing it alone in both themes, and it fitting one A4 or US Letter page |
 | `shell` | The service worker: the app opening with no connection, and old caches being cleared (the `offline-shell` project) |
 

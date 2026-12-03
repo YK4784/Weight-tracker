@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -8,7 +8,7 @@ import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, send
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
-import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
+import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell, yearEntries, yearView } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -799,8 +799,8 @@ function showWaistRows() {
   more.setAttribute("aria-expanded", String(allWaists));
 }
 
-// A month or week of the monthly or weekly summary, from its view (see
-// monthView and weekView in log-views.mjs).
+// A month, week or year of the monthly, weekly or yearly summary, from its
+// view (see monthView, weekView and yearView in log-views.mjs).
 function periodItem(view) {
   const item = document.createElement("li");
   item.className = "month";
@@ -851,7 +851,7 @@ function showMonths() {
   $("months-note").hidden = !reports.length;
 }
 
-// A line for a run of months or weeks without weigh-ins.
+// A line for a run of months, weeks or years without weigh-ins.
 function gapItem(text) {
   const gap = document.createElement("li");
   gap.className = "month-gap";
@@ -875,6 +875,18 @@ function showWeeks() {
   more.hidden = entries.length <= WEEK_ROWS;
   more.textContent = allWeeks ? "Show fewer" : "Show all " + entries.length;
   more.setAttribute("aria-expanded", String(allWeeks));
+}
+
+// Newest year first, as the monthly summary lists months (see yearEntries in
+// log-views.mjs). Years are few, so all of them show.
+function showYears() {
+  const reports = yearlyReports(state.entries, today, unit(), state.goal);
+  $("year-list").replaceChildren(...yearEntries(reports).map(entry => entry.kind === "year"
+    ? periodItem(yearView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
+    : gapItem(entry.text)));
+  $("year-list").hidden = !reports.length;
+  $("years-empty").hidden = reports.length > 0;
+  $("years-note").hidden = !reports.length;
 }
 
 // The printed summary (see print.mjs). Print summary and the browser's own
@@ -1017,11 +1029,11 @@ function printSummary() {
   if (fillPrintSummary()) window.print();
 }
 
-const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#weekly-summary": "weeks", "#settings": "settings", "#your-data": "data" };
-// "overview", one of the log's views ("entries", "months" or "weeks"), "settings" or
+const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#weekly-summary": "weeks", "#yearly-summary": "years", "#settings": "settings", "#your-data": "data" };
+// "overview", one of the log's views ("entries", "months", "weeks" or "years"), "settings" or
 // "data" (Your data, linked from Settings and the footer).
 function currentView() { return VIEWS[location.hash] ?? "overview"; }
-const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", weeks: "Weekly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
+const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", weeks: "Weekly summary · Baseline", years: "Yearly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
 const PAGE_TITLES = { log: "Weight log", settings: "Settings", data: "Your data" };
 
 function markCurrent(links, current) {
@@ -1035,7 +1047,8 @@ function showPage() {
   const view = currentView();
   // The page: "overview", "log", "settings" or "data". The nav marks the first
   // three; Your data has no link of its own there.
-  const section = view === "entries" || view === "months" || view === "weeks" ? "log" : view;
+  const summary = view === "months" || view === "weeks" || view === "years";
+  const section = view === "entries" || summary ? "log" : view;
   const isLog = section === "log";
   // A new account's overview is the first-run screen (see showFirstRun).
   const firstRun = section === "overview" && wantsFirstRun();
@@ -1051,13 +1064,14 @@ function showPage() {
   $("entries").hidden = !(overview && status.kind !== "empty" || view === "entries");
   $("months").hidden = view !== "months";
   $("weeks").hidden = view !== "weeks";
+  $("years").hidden = view !== "years";
   $("settings-view").hidden = section !== "settings";
   $("data-view").hidden = section !== "data";
   // Settings and Your data show the account in full, so the line about it would repeat it.
   $("storage-status").hidden = section === "settings" || section === "data";
   $("footer-data-link").hidden = section === "data";
   markCurrent(["overview-link", "log-link", "settings-link"], section + "-link");
-  markCurrent(["entries-link", "months-link", "weeks-link"], view === "months" || view === "weeks" ? view + "-link" : "entries-link");
+  markCurrent(["entries-link", "months-link", "weeks-link", "years-link"], summary ? view + "-link" : "entries-link");
   const first = trend.readings[0];
   const last = trend.readings.at(-1);
   const total = trend.readings.length;
@@ -1066,6 +1080,7 @@ function showPage() {
       " · " + total + (total === 1 ? " entry" : " entries");
   if (view === "months") showMonths();
   else if (view === "weeks") showWeeks();
+  else if (view === "years") showYears();
   else if (overview || isLog) showTable(isLog);
   // Body fat sits under the recent entries, on the overview only, unless it's hidden in Settings.
   const bodyFatShown = overview && state.preferences.showBodyFat;
@@ -1464,8 +1479,9 @@ function closeLog({ keepOutbox = false } = {}) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
   clearPrintSummary();
-  // The summaries' figures leave the page with the log.
-  for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
+  // The summaries' figures leave the page with the log. A list missing from an
+  // older cached page is skipped, so the device's copy below is still cleared.
+  for (const id of ["month-list", "week-list", "year-list"]) $(id)?.replaceChildren();
   // So does the search in its notes, with its status line, which quotes it.
   setNoteFilter({ notesOnly: false, query: "" });
   $("note-filter-status").textContent = "";
