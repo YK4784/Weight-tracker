@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -1786,8 +1786,18 @@ function writeStayRange(kg) {
 }
 
 function setStayRangeInput(weightUnit) {
-  setInput("goal-stay-range", weightUnit === "kg" ? { min: 0.2, max: 5, placeholder: "1.0" } : { min: 0.5, max: 11, placeholder: "2.0" });
+  setInput("goal-stay-range", { max: weightUnit === "kg" ? 5 : 11, placeholder: weightUnit === "kg" ? "1.0" : "2.0" });
   $("goal-stay-range-unit").textContent = weightUnit === "kg" ? "kg" : "lb";
+}
+
+// The smallest range that can be typed: 0.2 kg, or 0.5 lb, the first 0.1 lb
+// over 0.2 kg. A saved range can show below that in pounds (0.2 kg is 0.4 lb),
+// and still saves as it was (see readStayRange), so the limit goes down to it,
+// as the target rate's does for a saved rate.
+function checkStayRange() {
+  const saved = goalStayRange(state.goal?.stayRange);
+  const floor = fieldUnits.weight === "kg" ? 0.2 : 0.5;
+  $("goal-stay-range").min = String(saved === null ? floor : Math.min(floor, typedRange(saved)));
 }
 
 function setInput(id, attributes) {
@@ -1958,6 +1968,7 @@ function syncStay() {
   $("goal-stay-range-field").hidden = !around;
   $("goal-stay-range").disabled = !around;
   $("goal-stay-range").required = around;
+  checkStayRange();
 }
 
 // Everything in the goal dialog that follows what's typed.

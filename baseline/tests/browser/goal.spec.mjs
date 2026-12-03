@@ -466,6 +466,22 @@ test.describe("what happens once the goal is reached", () => {
     await expect.poll(() => sent.filter(op => op === "set-goal").length).toBe(1);
   });
 
+  test("a range of 0.2 kg, saved in kg, shows as 0.4 lb in pounds and saves unchanged", async ({ page, store, changes }) => {
+    const goal = { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6, stay: "around", stayRange: 0.2 };
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb", goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "around", "0.4");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(true);
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ stay: "around", stayRange: 0.2 });
+    // A range typed below 0.5 lb that isn't the saved one is still turned down.
+    await openGoal(page);
+    await range(page).fill("0.3");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(false);
+  });
+
   test("a goal saved before the choice shows as before, and opens on staying around it", async ({ page, store, changes }) => {
     const log = logOf(MOVING, { goal: { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6 } });
     store.seed(USER_ID, log);
