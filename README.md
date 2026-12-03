@@ -121,6 +121,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | `a11y` | axe's WCAG 2.0–2.2 A and AA rules on every screen and dialog, in both themes, at phone and desktop widths, with no rule turned off |
 | `keyboard` | Every dialog and chart from the keyboard alone, and where focus goes after a save, a delete or an Undo |
 | `forecast` | The chart's forecast agreeing with the words under it, in kg, lb and stones |
+| `overview` | The top of the overview and its body fat section: the 10-day average with its count, highest and lowest (as of an earlier weigh-in, and after a break), the weekly trend line and 30-day change, the change figures and the 10-day high and low, the latest weigh-in and BMI, the body fat fact, figures and waist table, logging a waist, and all of it in every unit |
 | `goal` | Setting a goal, its progress, the cap on its target rate, the goal forecast and the note about fast loss, in every weight unit |
 | `shell` | The service worker: the app opening with no connection, and old caches being cleared (the `offline-shell` project) |
 
