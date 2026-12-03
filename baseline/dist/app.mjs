@@ -1479,8 +1479,9 @@ function closeLog({ keepOutbox = false } = {}) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
   clearPrintSummary();
-  // The summaries' figures leave the page with the log.
-  for (const id of ["month-list", "week-list", "year-list"]) $(id).replaceChildren();
+  // The summaries' figures leave the page with the log. A list missing from an
+  // older cached page is skipped, so the device's copy below is still cleared.
+  for (const id of ["month-list", "week-list", "year-list"]) $(id)?.replaceChildren();
   // So does the search in its notes, with its status line, which quotes it.
   setNoteFilter({ notesOnly: false, query: "" });
   $("note-filter-status").textContent = "";

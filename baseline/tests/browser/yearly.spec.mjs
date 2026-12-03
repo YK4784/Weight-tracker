@@ -1,6 +1,7 @@
 import { FORECAST_CHART_MAX_DAYS, calculateTrend, dateOf, dayOf, forecastReach, forecastTrend, formatAmount, goalProgress, normalizeState, prettyDate, weightParts, yearlyReports } from "../../dist/model.mjs";
 import { yearEntries } from "../../dist/log-views.mjs";
 import { rangeStart } from "../../dist/chart.mjs";
+import { logCacheKeyFor } from "../../dist/account.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The Log's yearly summary (#yearly-summary): calendar years, newest first,
@@ -215,6 +216,21 @@ test("signing out empties the yearly summary, so no figures stay on the page", a
   await page.locator("#sign-out").click();
   await expect(page.locator("#sign-in")).toBeVisible();
   await expect(page.locator("#year-list > li")).toHaveCount(0);
+});
+
+test("signing out still clears this device's copy of the log when the page is an older one without the yearly list", async ({ page, store }) => {
+  store.seed(USER_ID, YEARS_LOG);
+  await page.goto("/#weight-log");
+  await expect(page.locator("#entries")).toBeVisible();
+  const cached = () => page.evaluate(key => localStorage.getItem(key), logCacheKeyFor(USER_ID));
+  await expect.poll(cached).not.toBe(null);
+  // As when the service worker serves an index.html cached before this list existed.
+  await page.evaluate(() => document.getElementById("year-list").remove());
+  await page.goto("/#settings");
+  await expect(page.locator("#settings-view")).toBeVisible();
+  await page.locator("#sign-out").click();
+  await expect(page.locator("#sign-in")).toBeVisible();
+  expect(await cached()).toBe(null);
 });
 
 test("the chart's 1Y range shows the last 365 days through today, with dates that don't overlap and the forecast capped", async ({ page, store }) => {
