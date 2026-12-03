@@ -1452,6 +1452,8 @@ function closeLog({ keepOutbox = false } = {}) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
   clearPrintSummary();
+  // The summaries' figures leave the page with the log.
+  for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 

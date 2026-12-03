@@ -234,3 +234,17 @@ test("changing the weight unit redraws the weekly summary in it", async ({ page,
     await expectWeeks(page, weekItems(WEEKS_LOG, unit).slice(0, WEEK_ROWS));
   }
 });
+
+test("signing out empties the weekly and monthly summaries, so no figures stay on the page", async ({ page, store }) => {
+  store.seed(USER_ID, WEEKS_LOG);
+  await page.goto("/#monthly-summary");
+  await expect(page.locator("#month-list > li").first()).toBeVisible();
+  await page.goto("/#weekly-summary");
+  await expect(page.locator("#week-list > li")).toHaveCount(WEEK_ROWS);
+  await page.goto("/#settings");
+  await expect(page.locator("#settings-view")).toBeVisible();
+  await page.locator("#sign-out").click();
+  await expect(page.locator("#sign-in")).toBeVisible();
+  await expect(page.locator("#week-list > li")).toHaveCount(0);
+  await expect(page.locator("#month-list > li")).toHaveCount(0);
+});
