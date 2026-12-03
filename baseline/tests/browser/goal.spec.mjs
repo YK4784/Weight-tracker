@@ -1,4 +1,4 @@
-import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, toTenths, weightParts } from "../../dist/model.mjs";
+import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, toTenths, weightParts } from "../../dist/model.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The goal: setting it in the goal dialog, its progress under the average, the
@@ -241,6 +241,66 @@ test.describe("progress toward the goal", () => {
     // After the date, the same numbers as on a day with a weigh-in.
     const text = await note.textContent();
     expect(text.slice(text.indexOf(shortDate(lastDate)) + shortDate(lastDate).length)).toMatch(numbersOnly(progressNumbers(progress)));
+  });
+});
+
+test.describe("once the goal is reached", () => {
+  // 41 days down from 76 kg to 70 kg, below the goal of 72 kg from 24 days
+  // ago, then back up at `drift` kg for the last 12 days, so today's 10-day
+  // average is `drift`.
+  const heldLog = (drift, goal, unit = "kg") => logOf(i => i >= 25 ? 76 - (40 - i) * 0.3 : i >= 12 ? 70 : drift, {
+    days: 40, unit, goal: { weight: 72, startDate: dateBefore(40), startWeight: 76, rate: 0.5, milestones: 4, stayRange: null, ...goal }
+  });
+
+  async function expectHeld(page, store, log, text) {
+    const { entries, goal, average, progress } = seen(log);
+    expect(goalReachedOn(goal, calculateTrend(entries, TODAY).readings, log.units.weight)).not.toBe(null);
+    expect(progress.reached).toBe(false);
+    expect(average).toBeGreaterThan(goal.weight);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(page.locator("#progress-note")).toHaveText(text(progress));
+    await expect(page.locator("#progress-note strong")).toHaveCount(1);
+    await expect(page.locator("#progress-track")).toBeHidden();
+    await expect(page.locator("#forecast")).toBeHidden();
+  }
+
+  test("staying at it: holding within 0.5 kg, and how far off past that, without the bar or the forecast", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(72.3, { stay: "at" }), ({ goal }) => "Holding at your goal of " + formatWeight(goal));
+  });
+
+  test("staying at it, further off than 0.5 kg: how far above the goal", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "at" }), ({ goal, difference }) => formatAmount(difference) + " above your goal of " + formatWeight(goal));
+  });
+
+  test("staying around it: within the range, and how far past its edge outside it", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "around", stayRange: 1.5 }), ({ goal }) => "Within " + formatAmount(1.5) + " of your goal of " + formatWeight(goal));
+    const outside = heldLog(73.1, { stay: "around", stayRange: 0.8 });
+    const { progress } = seen(outside);
+    const edge = fromTenths(toTenths(progress.difference) - toTenths(0.8));
+    await expectHeld(page, store, outside, ({ goal }) => formatAmount(edge) + " above your range around " + formatWeight(goal));
+  });
+
+  test("staying below it: how far back above the goal", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "beyond" }), ({ goal, difference }) => formatAmount(difference) + " above your goal of " + formatWeight(goal));
+  });
+
+  test("in pounds, the hold and its tolerance of 1 lb are in pounds", async ({ page, store }) => {
+    // 72.3 kg is 0.7 lb over the goal's 158.7 lb: within 1 lb.
+    await expectHeld(page, store, heldLog(72.3, { stay: "at" }, "lb"), ({ goal }) => "Holding at your goal of " + formatWeight(goal, "lb"));
+  });
+
+  test("a goal without a choice still says how far there is to go, with the forecast", async ({ page, store }) => {
+    const log = heldLog(73.1, { stay: null });
+    const { entries, goal, progress } = seen(log);
+    expect(goalReachedOn(goal, calculateTrend(entries, TODAY).readings, "kg")).not.toBe(null);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#progress-note")).toHaveText(new RegExp("^" + escape(formatAmount(progress.toGo)) + " to go"));
+    await expect(page.locator("#progress-note")).toHaveText(numbersOnly(progressNumbers(progress)));
+    await expect(page.locator("#progress-track")).toBeVisible();
+    await expect(page.locator("#forecast")).toBeVisible();
   });
 });
 

@@ -4,7 +4,7 @@
 // decision and string comes from here. Nothing here reads the page, storage or
 // the app's state: each function is handed the unit, today's date and the
 // figures, so each branch is tested in Node.
-import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, maxGoalRate, prettyDate } from "./model.mjs";
+import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalReachedOn, maxGoalRate, prettyDate, toTenths } from "./model.mjs";
 import { duration } from "./words.mjs";
 
 // A date as the overview writes it: without the year in this year.
@@ -21,13 +21,52 @@ export function signedRate(perWeek, unit) {
   return (perWeek < 0 ? "−" : perWeek > 0 ? "+" : "") + rateNumber(perWeek, unit) + " " + rateUnit(unit) + "/wk";
 }
 
+// How close to the goal counts as holding at it, for a goal to stay at:
+// 0.5 kg, or 1 lb for pounds and for stones, in tenths of the unit shown.
+export const HOLD_TENTHS = { kg: 5, lb: 10, st: 10 };
+
+// What the goal's views say once it's been reached, for progressView and
+// forecastView: the goal's choice of what happens then, as { stay, stayRange },
+// once it has a choice and its 10-day average (`readings`, from calculateTrend)
+// has reached it since its start (goalReachedOn in model.mjs). Otherwise null,
+// and the views say what they did before the choice existed.
+export function holdingOf(goal, readings, unit) {
+  if (!goal?.stay || goalReachedOn(goal, readings, unit) === null) return null;
+  return { stay: goal.stay, stayRange: goal.stayRange };
+}
+
+// The note once a goal has been reached (`holding`, see holdingOf), from where
+// the average is against the choice, in tenths of the unit shown, with the
+// bounds inside. `off` is the average less the goal in those tenths and `sign`
+// the goal's direction, 0 for a goal to stay at its start weight, which can't
+// stay past it and so is held at it.
+function holdingNote({ stay, stayRange }, off, sign, goal, unit, line) {
+  const amount = tenths => formatAmount(fromTenths(tenths, unit), unit);
+  const side = off > 0 ? " above" : " below";
+  const of = " of " + formatWeight(goal, unit);
+  if (stay === "around") {
+    const range = toTenths(stayRange, unit);
+    if (Math.abs(off) <= range) return line("Within " + formatAmount(stayRange, unit) + " of your goal", of);
+    return line(amount(Math.abs(off) - range) + side + " your range", " around " + formatWeight(goal, unit));
+  }
+  if (stay === "beyond" && sign) {
+    if (!off) return line("At your goal", of);
+    if (off * sign > 0) return line((sign < 0 ? "Below" : "Above") + " your goal", of);
+    return line(amount(Math.abs(off)) + side + " your goal", of);
+  }
+  if (Math.abs(off) <= HOLD_TENTHS[unit]) return line("Holding at your goal", of);
+  return line(amount(Math.abs(off)) + side + " your goal", of);
+}
+
 // The progress line under the average, from `shown` (see goalProgress in
 // model.mjs): whether it shows, the track's fill and milestone ticks as
 // fractions of its width, or null when the track is hidden, whether the note
 // is waiting on a weigh-in, and the note: plain `text`, or a bold `lead`
 // followed by quieter `rest`, after `prefix`, "As of Nov 19 · " when `since`
-// (the last weigh-in, when it isn't today) is set.
-export function progressView(shown, { unit, since, today }) {
+// (the last weigh-in, when it isn't today) is set. Once a goal with a choice
+// has been reached (`holding`, see holdingOf), the track goes and the note
+// says where the average is against that choice.
+export function progressView(shown, { unit, since, today, holding = null }) {
   if (!shown) return { shown: false };
   const weight = kg => formatWeight(kg, unit);
   const amount = kg => formatAmount(kg, unit);
@@ -36,6 +75,11 @@ export function progressView(shown, { unit, since, today }) {
     return { shown: true, track: null, pending: true, note: { text: "Log a weigh-in to see your progress toward " + weight(shown.goal) + "." } };
   }
   const line = (lead, rest = "") => ({ lead, rest, prefix: since ? "As of " + shortDate(since, today) + " · " : "" });
+  if (holding) {
+    const off = toTenths(current, unit) - toTenths(shown.goal, unit);
+    const sign = direction === "lose" ? -1 : direction === "gain" ? 1 : 0;
+    return { shown: true, track: null, pending: false, note: holdingNote(holding, off, sign, shown.goal, unit, line) };
+  }
   if (direction === "maintain") {
     const off = shown.difference;
     return {
@@ -85,8 +129,10 @@ export function expected(row, soon, today) {
 // Returns the three rates' labels, the rate that's checked, the lead (a
 // button to add a target rate, plain `text`, or `before` a bold `strong` date
 // and `after`), whether the table shows, and its rows, or null to leave them.
-export function forecastView({ goal, progress, source, weeklyRate, overall, lastDate, today, unit, pending }) {
-  if (!progress?.next || progress.direction === "maintain") return { open: false };
+// It stays closed once a goal with a choice has been reached (`holding`, see
+// holdingOf), even when the average has since moved back from it.
+export function forecastView({ goal, progress, source, weeklyRate, overall, lastDate, today, unit, pending, holding = null }) {
+  if (holding || !progress?.next || progress.direction === "maintain") return { open: false };
   const weight = kg => formatWeight(kg, unit);
   const checked = source ?? (goal.rate ? "committed" : "current");
   const sign = progress.direction === "lose" ? -1 : 1;

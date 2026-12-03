@@ -7,7 +7,7 @@ import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildR
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
-import { fastLossText, forecastView, progressView } from "./goal.mjs";
+import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
 import { WEEK_ROWS, dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
@@ -537,11 +537,12 @@ function writeLine(element, lead, rest = "") {
 // starts with that weigh-in's date when it isn't today. After a break, the bar
 // stays where the last average left it, in grey. `progress` stays today's,
 // which then has none, so the forecast stays hidden and the next weigh-in
-// isn't counted as reaching milestones (see celebrate). The words come from
-// progressView in goal.mjs.
+// isn't counted as reaching milestones (see celebrate). Once a goal with a
+// choice of what happens then has been reached, the note speaks to that choice
+// (holdingOf). The words come from progressView in goal.mjs.
 function showProgress() {
   const stale = status.kind === "lapsed";
-  const view = progressView(stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress, { unit: unit(), since: asOf(), today });
+  const view = progressView(stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress, { unit: unit(), since: asOf(), today, holding: holdingOf(state.goal, trend.readings, unit()) });
   $("goal-progress").hidden = !view.shown;
   $("goal-progress").classList.toggle("is-stale", stale);
   if (!view.shown) return;
@@ -591,12 +592,14 @@ function setRate(id, { text, empty }) {
 }
 
 // The forecast of when the goal is reached, as forecastView in goal.mjs says.
-// Like the average, the rates and dates run from the last weigh-in.
+// Like the average, the rates and dates run from the last weigh-in. It stays
+// closed once a goal with a choice of what happens then has been reached.
 function showForecast() {
   const view = forecastView({
     goal: state.goal, progress, source: rateSource, weeklyRate,
     overall: overallRate(state.goal, trend.current?.average, status.lastDate, unit()),
-    lastDate: status.lastDate, today, unit: unit(), pending: trendPending()
+    lastDate: status.lastDate, today, unit: unit(), pending: trendPending(),
+    holding: holdingOf(state.goal, trend.readings, unit())
   });
   $("forecast").hidden = !view.open;
   if (!view.open) return;
