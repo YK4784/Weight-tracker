@@ -299,6 +299,21 @@
         <h2 id="entries-title">Recent entries</h2>
         <a class="text-link" href="#weight-log" id="view-log">All entries</a>
       </div>
+      <!-- Finding notes, on the log's Entries tab while a weigh-in has one
+           (see noteFilterView in log-views.mjs). It lives only in the page. -->
+      <div class="note-filter" id="note-filter" role="search" aria-label="Notes" hidden>
+        <div class="note-filter-controls">
+          <div class="note-search">
+            <label class="field-label" for="note-search">Find in notes</label>
+            <div class="input-frame"><input id="note-search" type="search" maxlength="100" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-controls="entry-table"></div>
+          </div>
+          <label class="note-only"><input type="checkbox" id="notes-only" aria-controls="entry-table"><span>Notes only</span></label>
+        </div>
+        <div class="note-filter-result">
+          <p class="note-filter-status" id="note-filter-status" role="status" aria-live="polite"></p>
+          <button type="button" class="small-button" id="note-filter-clear" hidden>Clear</button>
+        </div>
+      </div>
       <div class="table-wrap">
         <table id="entry-table">
           <thead><tr><th scope="col">Date</th><th scope="col" class="num">Weight</th><th scope="col" class="num"><span class="long-label">10-day average</span><span class="short-label">10-day avg.</span></th><th scope="col" class="num"><span class="long-label">Weekly trend</span><span class="short-label">Per week</span></th><th scope="col" class="row-action" id="action-heading" hidden><span class="sr-only">Edit entry</span></th></tr></thead>

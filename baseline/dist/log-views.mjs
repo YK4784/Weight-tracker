@@ -5,7 +5,7 @@
 // the page, storage or the app's state: each function is handed the unit,
 // today's date and the figures, so each branch is tested in Node.
 import { dateOf, dayOf, formatAmount, formatWeight, groupByMonth, prettyDate, weightParts } from "./model.mjs";
-import { UNCLEAR_MARK, escapeHtml, gapText, icon, monthName, rateSign } from "./words.mjs";
+import { UNCLEAR_MARK, count, escapeHtml, gapText, icon, monthName, rateSign } from "./words.mjs";
 
 // Weigh-ins on each page of the Log, and in Recent entries on the overview.
 export const PAGE_SIZE = 15;
@@ -77,6 +77,47 @@ export function tableBodies(rows, { isLog, unit, today }) {
   return groups.map(group => "<tbody>" +
     (group.month ? '<tr class="month-row"><th scope="rowgroup" colspan="5">' + prettyDate(group.month + "-01", "month") + "</th></tr>" : "") +
     group.rows.map(point => entryRows(point, { unit, today })).join("") + "</tbody>").join("");
+}
+
+// Finding notes in the Log's Entries tab: "Find in notes" and "Notes only".
+// Text is compared without case or accents, so "cafe" finds "Café" and
+// "TRAVEL" finds "after travel".
+export const foldText = text => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+
+// Whether a weigh-in's `note` is one a search for `query` lists: any note for
+// an empty query, or one that contains it. Spaces around the query don't count.
+export function noteMatches(note, query = "") {
+  if (!note) return false;
+  const text = foldText(query.trim());
+  return !text || foldText(note).includes(text);
+}
+
+// The readings the table lists: all of them, or with Notes only on or a search
+// typed, which implies Notes only, those whose note matches. The readings keep
+// their averages, worked out over the whole log.
+export function filterReadings(readings, { notesOnly = false, query = "" } = {}) {
+  return notesOnly || query.trim() ? readings.filter(point => noteMatches(point.note, query)) : readings;
+}
+
+// What the Entries tab shows for its note filter: whether the `controls` show
+// (only while a weigh-in has a note), the `readings` the table pages through,
+// whether a filter is `active`, the polite `message` for its status line and, when nothing
+// matches, `empty`, which offers Clear. Without notes the filter does nothing,
+// so a log whose last note goes shows in full.
+export function noteFilterView(readings, { notesOnly = false, query = "" } = {}) {
+  const text = query.trim();
+  const view = { controls: readings.some(point => point.note), active: false, readings, message: "", empty: false };
+  if (!view.controls || !notesOnly && !text) return view;
+  const shown = filterReadings(readings, { notesOnly, query });
+  return { ...view, active: true, readings: shown, message: noteFilterStatus(shown.length, text), empty: !shown.length };
+}
+
+// The status line: "4 weigh-ins with notes", "2 notes match “travel”", or
+// with none, "No notes match “xyz”."
+export function noteFilterStatus(shown, query = "") {
+  if (!query) return count(shown, "weigh-in") + (shown === 1 ? " with a note" : " with notes");
+  if (!shown) return "No notes match “" + query + "”.";
+  return count(shown, "note") + (shown === 1 ? " matches" : " match") + " “" + query + "”";
 }
 
 // A weekly trend as a signed figure: "−0.4 kg/wk".
