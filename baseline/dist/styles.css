@@ -501,6 +501,11 @@ tbody:first-of-type .month-row th { padding-top: 20px; }
 .month-figures + .month-note { margin-top: 14px; }
 .month-note { color: var(--ink-2); text-wrap: pretty; }
 .month-gap { padding-block: 16px; border-bottom: 1px solid var(--rule); color: var(--ink-3); }
+/* Print summary, under the monthly summary and on Your data, with the reason
+   it's off for a log without weigh-ins. */
+.print-action { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 20px; }
+.print-reason { color: var(--ink-3); font-size: .9375rem; }
+.setting-text .print-reason { color: var(--ink-3); }
 /* Body fat: below the log, so the weight stays the focus of the overview. */
 .body-fat { margin-top: 48px; padding-top: 36px; border-top: 1px solid var(--rule); }
 .fat-lead { max-width: 60ch; margin-top: 10px; color: var(--ink-3); text-wrap: pretty; }
@@ -774,4 +779,45 @@ dialog.sheet[open] { display: flex; flex-direction: column; overflow: hidden; }
   th, td { padding-inline: 4px; }
   /* Headings wrap only when a table would otherwise be too wide, as with stones. */
   th { vertical-align: bottom; white-space: normal; }
+}
+
+/* The printed summary (see print.mjs and fillPrintSummary in app.mjs). While
+   <html> carries data-print, printing shows #print-summary alone, dark on
+   white in either theme, with nothing else from the page. Without it, as for
+   a log without weigh-ins, the page prints as it is. Sections and months
+   don't split across pages, and nothing is wider than an A4 or US Letter
+   page. */
+@media print {
+  @page { margin: 14mm 16mm; }
+  html[data-print] { color-scheme: light; background: #fff; }
+  html[data-print] body { min-width: 0; padding: 0; background: #fff; color: #1b1b18; }
+  html[data-print] body > :not(#print-summary) { display: none !important; }
+  html[data-print] #print-summary { display: block !important; }
+  .print-summary { color: #1b1b18; font-size: 9.5pt; line-height: 1.35; overflow-wrap: anywhere; }
+  .print-summary h1 { color: #1b1b18; font-size: 16pt; }
+  .print-summary h2 { margin-bottom: 2pt; font-size: 10.5pt; font-weight: 600; }
+  .print-summary h3 { margin: 0; font-size: 9.5pt; font-weight: 600; }
+  .print-summary strong { font-weight: 600; }
+  .print-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 12pt; padding-bottom: 6pt; border-bottom: 1px solid #90908a; }
+  .print-head h1 { flex: 1 0 100%; }
+  .print-dates, .print-note, .print-figure dt, .print-month-head p { color: #585854; }
+  .print-block { padding-block: 6pt; border-bottom: 1px solid #cecec5; break-inside: avoid; }
+  .print-block:last-child { border-bottom: 0; }
+  .print-hero { font-size: 18pt; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
+  .print-hero.is-stale { color: #585854; }
+  .print-trend, .print-progress { margin-top: 1pt; }
+  .print-figures { display: grid; grid-template-columns: repeat(auto-fill, minmax(32mm, 1fr)); gap: 3pt 10pt; margin-top: 3pt; }
+  .print-figures + .print-figures { margin-top: 5pt; }
+  .print-figure dt { font-size: 8pt; }
+  .print-figure dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 5pt; }
+  .print-value { font-weight: 600; }
+  .print-note { font-size: 8pt; }
+  .print-progress + .print-detail { margin-top: 1pt; }
+  /* A month per row: its name and weigh-ins, then its five figures. */
+  .print-months { margin: 0; padding: 0; list-style: none; }
+  .print-month { display: grid; grid-template-columns: 30mm minmax(0, 1fr); gap: 0 8pt; padding-block: 4pt; border-top: 1px solid #e4e4dc; break-inside: avoid; }
+  .print-month:first-child { border-top: 0; }
+  .print-month-head p { font-size: 8pt; }
+  .print-month .print-figures { grid-column: 2; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0 8pt; margin-top: 0; }
+  .print-month .print-detail { grid-column: 2; margin-top: 1pt; font-size: 8.5pt; }
 }

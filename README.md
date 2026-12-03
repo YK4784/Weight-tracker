@@ -19,6 +19,7 @@ It's an installable web app that works offline and keeps one log in sync across 
 - **Offline use.** Changes made without a connection wait on the device and sync in order later.
 - **Import** from Apple Health (`export.zip` as it is), Fitbit via Google Takeout, TrendWeight, Libra, Baseline's own exports, or any CSV. You see a preview first, and you can undo the import afterwards.
 - **Export** to CSV for a spreadsheet, or to JSON with everything in the log.
+- **A printable summary** on one page, of the average, trend, changes, goal and last six months, built on the device to print or save as a PDF.
 - **Privacy.** You agree before anything is saved. There's no analytics and there are no trackers. You can delete your data or your whole account from the app.
 
 ## How the numbers work
@@ -69,6 +70,7 @@ baseline/
     model.mjs              Every calculation, and the checks on what's typed
     goal.mjs               What the goal's progress, forecast and fast-loss note say
     log-views.mjs          What the weight log table and the monthly summary show
+    print.mjs              What the printed summary says
     chart.mjs              The weight and body fat charts, in SVG
     importers.mjs          Import formats, run off the page in import-worker.mjs
     export.mjs             CSV and JSON downloads
@@ -123,6 +125,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | `forecast` | The chart's forecast agreeing with the words under it, in kg, lb and stones |
 | `overview` | The top of the overview and its body fat section: the 10-day average with its count, highest and lowest (as of an earlier weigh-in, and after a break), the weekly trend line and 30-day change, the change figures and the 10-day high and low, the latest weigh-in and BMI, the body fat fact, figures and waist table, logging a waist, and all of it in every unit |
 | `goal` | Setting a goal, its progress, the cap on its target rate, the goal forecast and the note about fast loss, in every weight unit |
+| `print` | Print summary and the browser's own Print filling the printed summary, print media showing it alone in both themes, and it fitting one A4 or US Letter page |
 | `shell` | The service worker: the app opening with no connection, and old caches being cleared (the `offline-shell` project) |
 
 **Row-level security.** `server/tests/rls.test.mjs` runs inside `npm test` only when `TEST_DATABASE_URL` is set, and is skipped otherwise. To run it against Postgres in Docker:
