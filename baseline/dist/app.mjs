@@ -1,17 +1,17 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dateOf, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
-import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, escapeHtml, gapText, hourFormat, hourLabel, icon, lengthMessage, monthName, noted, percent, rateSign, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
+import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, progressView } from "./goal.mjs";
+import { dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weightCell } from "./log-views.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
-const PAGE_SIZE = 15;
 const WAIST_ROWS = 5; // Waist measurements listed before "Show all".
 // On a phone, the charts' tooltips keep clear of the log bar.
 const chart = new TrendChart({ cover: "log-bar" });
@@ -392,9 +392,6 @@ const weight = kg => formatWeight(kg, unit());
 const amount = kg => formatAmount(kg, unit());
 const rateUnit = () => unit() === "kg" ? "kg" : "lb";
 const perUnit = kg => unit() === "kg" ? kg : kg / KG_PER_LB;
-// A weight in a table: numbers with small units. Phones leave out the "lb"
-// after stones to fit ("9 st 9.8").
-const weightCell = kg => weightParts(kg, unit()).map(([number, name], index) => number + '<span class="table-unit' + (index ? " after-stones" : "") + '">' + name + "</span>").join(" ");
 
 // Missing values show a quiet dash instead of a big bold one.
 function setText(id, text) {
@@ -623,7 +620,7 @@ function showForecast() {
   } else lead.textContent = view.lead.text;
   if (!view.rows) return;
   $("forecast-rows").innerHTML = view.rows.map(row => "<tr><td>" + row.label + "</td>" +
-    '<td class="num">' + weightCell(row.weightKg) + '</td><td class="num">' + row.due + "</td></tr>").join("");
+    '<td class="num">' + weightCell(row.weightKg, unit()) + '</td><td class="num">' + row.due + "</td></tr>").join("");
 }
 
 // The change in the average that sits beside the weekly trend under it.
@@ -646,13 +643,9 @@ function showRate() {
   // says so when that isn't today.
   const month = averageChanges(trend, unit()).find(change => change.days === HERO_CHANGE_DAYS);
   const since = asOf();
-  const change = !month ? "" : " · " + signedAmount(month.change) + (since ? " in the " + HERO_CHANGE_DAYS + " days to " + shortDate(since) : " in " + HERO_CHANGE_DAYS + " days");
+  const change = !month ? "" : " · " + signedAmount(month.change, unit()) + (since ? " in the " + HERO_CHANGE_DAYS + " days to " + shortDate(since) : " in " + HERO_CHANGE_DAYS + " days");
   if (lead) writeLine(line, lead, rest + change);
   else line.replaceChildren(rest + change);
-}
-
-function signedAmount(kg) {
-  return (kg < 0 ? "−" : kg > 0 ? "+" : "") + amount(kg);
 }
 
 // One label and value in a row of figures, styled like the facts. A null
@@ -694,7 +687,7 @@ function showFigures() {
   const changes = averageChanges(trend, unit());
   $("change-figures").hidden = !changes.length;
   $("change-pending").hidden = changes.length > 0;
-  $("change-figures").replaceChildren(...changes.map(({ days, change }) => figure(days === null ? "All-time change" : days + "-day change", signedAmount(change))));
+  $("change-figures").replaceChildren(...changes.map(({ days, change }) => figure(days === null ? "All-time change" : days + "-day change", signedAmount(change, unit()))));
   const since = asOf();
   $("figures-as-of").hidden = !since;
   $("figures-as-of").textContent = since ? "As of " + shortDate(since) + ", your last weigh-in." : "";
@@ -722,45 +715,13 @@ function syncEntryForm() {
     : logAge() < NEW_LOG_DAYS || date !== today ? "Choose an earlier date to add a past weigh-in." : "";
 }
 
-// The weekly trend as it stood on a row's date (see showRate). Phones head the
-// column "Per week" and drop the "/wk". A trend that isn't clear yet is a
-// quiet "~−0.2", which #trend-note explains, and screen readers hear as "Not
-// clear yet, about −0.2".
-function rateCell(rate) {
-  if (!rate) return '<span class="dash" aria-hidden="true">—</span><span class="sr-only">Not enough weigh-ins</span>';
-  if (rate.state === "steady") return '<span class="rate-cell">Steady</span>';
-  const [number, name] = amount(rate.perWeek).split(" ");
-  const shown = rateSign(rate.perWeek) + number;
-  return (rate.state === "moving" ? '<span class="rate-cell">' + shown : '<span class="rate-cell unclear">' + UNCLEAR_MARK + shown) +
-    '</span><span class="table-unit">' + name + '<span class="long-label">/wk</span></span>';
-}
-
-// A table's date: the weekday this year, and shorter on phones.
-function dateCell(date) {
-  return '<td><time datetime="' + date + '"><span class="long-label">' + (date.slice(0, 4) === today.slice(0, 4) ? prettyDate(date, "weekday") : prettyDate(date, "full")) +
-    '</span><span class="short-label">' + shortDate(date) + "</span></time></td>";
-}
-
-// A weigh-in's row, and its note on a row of its own underneath.
-function entryRows(point) {
-  const date = prettyDate(point.date, "full");
-  const row = '<tr data-edit="' + point.date + '"' + (point.note ? ' class="has-note"' : "") + ">" + dateCell(point.date) +
-    '<td class="num entry-weight">' + weightCell(point.weight) + "</td>" +
-    '<td class="num">' + weightCell(point.average) + "</td>" +
-    '<td class="num">' + rateCell(point.rate) + "</td>" +
-    '<td class="row-action"><button type="button" class="icon-button" data-edit="' + point.date + '" aria-label="Edit weigh-in for ' + date + '">' + icon("pencil") + "</button></td></tr>";
-  return point.note ? row + '<tr class="note-row" data-edit="' + point.date + '"><td colspan="5"><span class="sr-only">Note: </span>' + escapeHtml(point.note) + "</td></tr>" : row;
-}
-
-// The log page groups each page's rows by month. A month that carries over
-// from the previous page gets its heading again.
+// The log page groups each page's rows by month (see tableBodies in log-views.mjs).
 function showTable(isLog) {
   const readings = trend.readings;
   const total = readings.length;
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  page = Math.max(0, Math.min(page, pages - 1));
-  const offset = isLog ? page * PAGE_SIZE : 0;
-  const rows = readings.slice(Math.max(0, total - offset - (isLog ? PAGE_SIZE : 5)), total - offset).reverse()
+  const shown = tablePage({ total, page, isLog });
+  page = shown.page;
+  const rows = readings.slice(shown.start, shown.end).reverse()
     .map(point => ({ ...point, rate: calculateRate(state.entries, point.date, unit()) }));
   // The note on "~" shows while a row shown has one.
   $("trend-note").hidden = !rows.some(point => point.rate?.state === "unclear");
@@ -768,18 +729,15 @@ function showTable(isLog) {
   $("view-log").hidden = isLog || !total;
   $("action-heading").hidden = !total;
   const table = $("entry-table");
-  const groups = isLog ? groupByMonth(rows) : [{ month: null, rows }];
   $("table-empty").hidden = total > 0;
   rebuildRows(table, "data-edit", () => {
     for (const body of [...table.tBodies]) body.remove();
-    table.insertAdjacentHTML("beforeend", groups.map(group => "<tbody>" +
-      (group.month ? '<tr class="month-row"><th scope="rowgroup" colspan="5">' + prettyDate(group.month + "-01", "month") + "</th></tr>" : "") +
-      group.rows.map(entryRows).join("") + "</tbody>").join(""));
+    table.insertAdjacentHTML("beforeend", tableBodies(rows, { isLog, unit: unit(), today }));
   }, entriesFallback);
-  $("pagination").hidden = !isLog || pages <= 1;
-  $("page-count").textContent = "Page " + (page + 1) + " of " + pages;
+  $("pagination").hidden = !isLog || shown.pages <= 1;
+  $("page-count").textContent = "Page " + (page + 1) + " of " + shown.pages;
   $("prev-page").disabled = page === 0;
-  $("next-page").disabled = page >= pages - 1;
+  $("next-page").disabled = page >= shown.pages - 1;
 }
 
 // The body fat section at the bottom of the overview: the latest estimate and
@@ -818,9 +776,9 @@ function showWaistRows() {
   const rows = [...fat].reverse();
   const shown = allWaists ? rows : rows.slice(0, WAIST_ROWS);
   $("waist-table-wrap").hidden = !rows.length;
-  rebuildRows($("waist-rows"), "data-waist-edit", () => { $("waist-rows").innerHTML = shown.map(point => '<tr data-waist-edit="' + point.date + '">' + dateCell(point.date) +
+  rebuildRows($("waist-rows"), "data-waist-edit", () => { $("waist-rows").innerHTML = shown.map(point => '<tr data-waist-edit="' + point.date + '">' + dateCell(point.date, today) +
     '<td class="num">' + waistParts(point.waist, state.units.height).map(([number, name]) => number + '<span class="table-unit">' + name + "</span>").join("") + "</td>" +
-    '<td class="num">' + (point.weight === null ? dashCell("No weigh-ins in the 10 days up to it") : weightCell(point.weight)) + "</td>" +
+    '<td class="num">' + (point.weight === null ? dashCell("No weigh-ins in the 10 days up to it") : weightCell(point.weight, unit())) + "</td>" +
     '<td class="num fat-cell">' + (point.bodyFat === null ? dashCell("No estimate") : percent(point.bodyFat)) + "</td>" +
     '<td class="row-action"><button type="button" class="icon-button" data-waist-edit="' + point.date + '" aria-label="Edit waist measurement for ' + prettyDate(point.date, "full") + '">' + icon("pencil") + "</button></td></tr>").join(""); }, waistFallback);
   const more = $("waist-more");
@@ -829,95 +787,56 @@ function showWaistRows() {
   more.setAttribute("aria-expanded", String(allWaists));
 }
 
-// A weekly trend as a signed figure: "−0.4 kg/wk".
-function signedRateAmount(perWeek) {
-  return rateSign(perWeek) + amount(perWeek) + "/wk";
-}
-
-// A month's weekly trend among its figures: a moving one as a figure, a steady
-// one in words, and one that isn't clear yet as a quiet "~−0.2 kg/wk", as in
-// the log (see rateCell).
-function monthRate(rate) {
-  if (rate.state === "moving") return signedRateAmount(rate.perWeek);
-  if (rate.state === "steady") return "Steady";
-  const value = document.createElement("span");
-  value.innerHTML = UNCLEAR_MARK;
-  value.append(signedRateAmount(rate.perWeek));
-  return value;
-}
-
-// The milestones a month's average first reached: "Reached milestones 3 to 5
-// of 10." They are always consecutive, and the last one is the goal itself.
-function milestoneNote(indices) {
-  const count = progress.milestones.length;
-  const goal = indices.at(-1) === count;
-  const steps = goal ? indices.slice(0, -1) : indices;
-  const parts = [];
-  if (steps.length) {
-    parts.push((steps.length === 1 ? "milestone " + steps[0] : "milestones " + steps[0] + (steps.length === 2 ? " and " : " to ") + steps.at(-1)) + " of " + count);
-  }
-  if (goal) parts.push("your goal of " + weight(progress.goal));
-  return "Reached " + parts.join(steps.length > 1 ? ", and " : " and ") + ".";
-}
-
+// A month of the monthly summary, from its view (see monthView in log-views.mjs).
 function monthItem(report) {
+  const view = monthView(report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
   const item = document.createElement("li");
   item.className = "month";
   const head = document.createElement("div");
   head.className = "month-head";
   const title = document.createElement("h3");
-  title.textContent = monthName(report);
+  title.textContent = view.title;
   const detail = document.createElement("p");
   detail.className = "month-detail";
-  const count = !report.count ? "No weigh-ins" : report.count + (report.count === 1 ? " weigh-in" : " weigh-ins");
-  detail.textContent = (report.partial ? "Partial month · " : "") + count;
+  detail.textContent = view.detail;
   head.append(title, detail);
   // Figures and the milestone note share a column beside the month's name.
   const body = document.createElement("div");
   body.className = "month-body";
   item.append(head, body);
-  if (report.count) {
-    const { start, end, change, rate, low } = report;
+  if (view.figures.length) {
     const figures = document.createElement("dl");
     figures.className = "figures month-figures";
-    figures.append(
-      // Each average shows the date of the weigh-in it's as of, unless that's the day it stands for.
-      figure("Start average", weight(start.average), start.date === dateOf(dayOf(report.first) - 1) ? "" : prettyDate(start.date)),
-      figure("End average", weight(end.average), end.date === report.through ? "" : prettyDate(end.date)),
-      figure("Change", change === null ? null : signedAmount(change), "", "Not enough weigh-ins"),
-      figure("Weekly trend", rate && monthRate(rate), "", "Not enough weigh-ins", Boolean(rate) && rate.state !== "moving"),
-      figure("Lowest weigh-in", weight(low.weight), prettyDate(low.date))
-    );
+    figures.append(...view.figures.map(({ label, value, note, missing, quiet }) => figure(label, value?.unclear ? unclearValue(value.text) : value, note, missing, quiet)));
     body.append(figures);
   }
-  if (report.milestones.length) {
+  if (view.note) {
     const note = document.createElement("p");
     note.className = "month-note";
-    note.textContent = milestoneNote(report.milestones);
+    note.textContent = view.note;
     body.append(note);
   }
   return item;
 }
 
-// Newest month first. Months without weigh-ins (or milestones) share a line.
+// A figure that isn't clear yet: a quiet "~−0.2 kg/wk", as in the log (see rateCell in log-views.mjs).
+function unclearValue(text) {
+  const value = document.createElement("span");
+  value.innerHTML = UNCLEAR_MARK;
+  value.append(text);
+  return value;
+}
+
+// Newest month first. Months without weigh-ins (or milestones) share a line (see monthEntries in log-views.mjs).
 function showMonths() {
   const reports = monthlyReports(state.entries, today, unit(), state.goal);
-  const items = [];
-  for (let index = 0; index < reports.length;) {
-    const report = reports[index];
-    if (report.count || report.milestones.length) {
-      items.push(monthItem(report));
-      index++;
-      continue;
-    }
-    const run = [];
-    while (index < reports.length && !reports[index].count && !reports[index].milestones.length) run.push(reports[index++]);
+  $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
+    if (entry.kind === "month") return monthItem(entry.report);
     const gap = document.createElement("li");
     gap.className = "month-gap";
-    gap.textContent = gapText(run, reports[index]);
-    items.push(gap);
-  }
-  $("month-list").replaceChildren(...items);
+    gap.textContent = entry.text;
+    return gap;
+  }));
   $("month-list").hidden = !reports.length;
   $("months-empty").hidden = reports.length > 0;
   $("months-note").hidden = !reports.length;

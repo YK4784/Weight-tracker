@@ -68,6 +68,7 @@ baseline/
     app.mjs                Views, events and the sync loop
     model.mjs              Every calculation, and the checks on what's typed
     goal.mjs               What the goal's progress, forecast and fast-loss note say
+    log-views.mjs          What the weight log table and the monthly summary show
     chart.mjs              The weight and body fat charts, in SVG
     importers.mjs          Import formats, run off the page in import-worker.mjs
     export.mjs             CSV and JSON downloads
