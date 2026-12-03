@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -1832,6 +1832,7 @@ function applyUnits() {
     WEIGHT_FIELDS.forEach((id, index) => writeWeight(id, weights[index]));
     setStayRangeInput(weightUnit);
     writeStayRange(range);
+    checkStayRange();
     // A question about a weigh-in names weights in the old unit.
     for (const form of Object.keys(CHECKED_FIELDS)) closeCheck(form);
     $("goal-rate-unit").textContent = rateUnit() + "/wk";
@@ -1953,13 +1954,18 @@ function checkRate() {
     ? "That’s faster than most guidance suggests. Losing more than about " + amount(GOAL_RATE_CAP) + " a week raises the risk of gallstones." : "";
 }
 
+// Which way a goal goes, from its weights as stored, as the server decides
+// whether it can have "beyond" (goalHasDirection): two weights that differ by
+// less than the 0.1 shown still have a direction.
+const goalDirection = goal => !goalHasDirection(goal.weight, goal.startWeight) ? "maintain" : goal.weight < goal.startWeight ? "lose" : "gain";
+
 // The third choice of what happens once the goal is reached follows the
 // direction of the weights typed: below a loss goal, above a gain goal, and
 // none for a goal to stay at the start weight, which picks "Stay at it"
 // instead. The range shows, and is needed, only for "Stay around it".
 function syncStay() {
   const goal = readGoal();
-  const direction = goal && goalProgress(goal, null, unit()).direction;
+  const direction = goal && goalDirection(goal);
   const beyond = document.querySelector('#goal-form [name="stay"][value="beyond"]');
   if (direction === "lose" || direction === "gain") $("goal-stay-beyond").textContent = direction === "lose" ? "Stay below it" : "Stay above it";
   beyond.closest("label").hidden = direction === "maintain";
@@ -1979,11 +1985,11 @@ function updateGoalForm() {
 }
 
 // What the goal preview says happens once the goal is reached, or "" without a choice.
-function staySentence(goal, direction) {
+function staySentence(goal) {
   const target = weight(goal.weight);
   if (goal.stay === "at") return "stay at " + target + ".";
   if (goal.stay === "around") return "stay within " + amount(goal.stayRange) + " of " + target + ".";
-  if (goal.stay === "beyond") return "stay " + (direction === "lose" ? "below " : "above ") + target + ".";
+  if (goal.stay === "beyond") return "stay " + (goalDirection(goal) === "lose" ? "below " : "above ") + target + ".";
   return "";
 }
 
@@ -1993,7 +1999,7 @@ function previewGoal() {
   preview.hidden = !goal;
   if (!goal) return;
   const plan = goalProgress(goal, goal.startWeight, unit());
-  const stay = staySentence(goal, plan.direction);
+  const stay = staySentence(goal);
   if (plan.direction === "maintain") {
     // Staying at the start weight is the goal itself, so it's said once.
     preview.textContent = stay ? "S" + stay.slice(1) : "Stay at " + weight(plan.goal) + ".";

@@ -466,6 +466,38 @@ test.describe("what happens once the goal is reached", () => {
     await expect.poll(() => sent.filter(op => op === "set-goal").length).toBe(1);
   });
 
+  test("weights that show the same in kg but differ as stored keep a saved \"Stay below it\"", async ({ page, store, changes }) => {
+    // 165.4 lb and 165.3 lb, saved in pounds: 75.02 and 74.98 kg, both 75.0 kg on screen.
+    const goal = { weight: 74.98, startDate: dateBefore(28), startWeight: 75.02, rate: null, milestones: 1, stay: "beyond", stayRange: null };
+    store.seed(USER_ID, logOf(MOVING, { goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "beyond");
+    await expect(page.locator("#goal-stay-beyond")).toHaveText("Stay below it");
+    // Both weights show the same, so the preview gives only the choice.
+    await expect(preview(page)).toHaveText("Stay below " + formatWeight(74.98) + ".");
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ weight: 74.98, startWeight: 75.02, stay: "beyond" });
+  });
+
+  test("a unit changed in another tab while the dialog is open converts the range and its limit", async ({ page, store, changes }) => {
+    // 0.23 kg shows as 0.5 lb, and as 0.2 kg once the unit is kg.
+    const goal = { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6, stay: "around", stayRange: 0.23 };
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb", goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "around", "0.5");
+    await store.run(USER_ID, { op: "set-units", units: { weight: "kg", height: "cm" } });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.locator("#goal-stay-range-unit")).toHaveText("kg");
+    await expect(range(page)).toHaveValue("0.2");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(true);
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ stay: "around", stayRange: 0.23 });
+  });
+
   test("a range of 0.2 kg, saved in kg, shows as 0.4 lb in pounds and saves unchanged", async ({ page, store, changes }) => {
     const goal = { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6, stay: "around", stayRange: 0.2 };
     store.seed(USER_ID, logOf(MOVING, { unit: "lb", goal }));
