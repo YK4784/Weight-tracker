@@ -2,19 +2,20 @@ import { KG_PER_LB, THIN_COUNT, dateOf, dayOf, formatRange, formatWaist, formatW
 
 const NS = "http://www.w3.org/2000/svg";
 
-// Colors live in styles.css (by class), so the chart follows light and dark mode.
-function svg(name, attributes = {}, content) {
+// Colors live in styles.css (by class), so the chart follows light and dark
+// mode. The printed summary's chart (fillPrintSummary in app.mjs) draws with it too.
+export function svg(name, attributes = {}, content) {
   const node = document.createElementNS(NS, name);
   for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
   if (content !== undefined) node.textContent = content;
   return node;
 }
 
-const coord = value => Math.round(value * 100) / 100;
+export const coord = value => Math.round(value * 100) / 100;
 
 // Roughly how wide a label is: digits at `digit` px, a point at `point` px,
 // and letters and spaces (as in "9 st 12") at 4.5 px.
-const textWidth = (text, digit, point = digit) => [...text].reduce((sum, char) => sum + (char === "." ? point : /\d/.test(char) ? digit : 4.5), 0);
+export const textWidth = (text, digit, point = digit) => [...text].reduce((sum, char) => sum + (char === "." ? point : /\d/.test(char) ? digit : 4.5), 0);
 
 // The y-axis range: every plotted average and weigh-in, and the goal (null for
 // none) so its line stays on screen, with some room above and below, at least
@@ -39,7 +40,7 @@ export function yDomain(points, goal = null, steps = null, minPad = .25) {
 }
 
 // Grid steps in pounds for stones: whole pounds, then half a stone and stones.
-const STONE_STEPS = [0.5, 1, 2, 7, 14, 28, 70, 140];
+export const STONE_STEPS = [0.5, 1, 2, 7, 14, 28, 70, 140];
 
 // A grid label in pounds, written as stones and pounds: "9 st 10", "10 st".
 export function stoneTick(pounds) {
@@ -49,7 +50,7 @@ export function stoneTick(pounds) {
 }
 
 // The value printed beside a line: "61.8", or "9 st 9.8" for stones.
-function lineLabel(kg, unit) {
+export function lineLabel(kg, unit) {
   const parts = weightParts(kg, unit);
   return parts.length > 1 ? parts[0].join(" ") + " " + parts[1][0] : parts[0][0];
 }
@@ -266,7 +267,7 @@ export function calendarTicks(start, end, maxTicks) {
 
 // How many dates fit along a plot `plotWidth` px wide: one every 64 px or so,
 // which clears the widest label, "Jan 2027", and no more than 8.
-const maxTicksFor = plotWidth => Math.min(8, Math.max(2, Math.floor(plotWidth / 64) + 1));
+export const maxTicksFor = plotWidth => Math.min(8, Math.max(2, Math.floor(plotWidth / 64) + 1));
 
 // Date labels, centred under their days at `y` px but kept inside the chart's
 // `width`, with a faint gridline up through the plot from each. The first and

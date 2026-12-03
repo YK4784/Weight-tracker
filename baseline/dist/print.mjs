@@ -5,9 +5,11 @@
 // (fillPrintSummary), and every decision and string comes from here. Nothing
 // here reads the page, storage or the app's state: printView is handed a log
 // as normalizeState returns it and today's date, so each branch is tested in
-// Node. The report leaves out individual weigh-ins, notes, waist
-// measurements, the chart and anything about the account or the device.
-import { RATE_MIN_ENTRIES, RATE_MIN_SPAN, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, formatWeight, goalProgress, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
+// Node. printChartView does the same for its chart of the 10-day average. The
+// report leaves out individual weigh-ins, notes, waist measurements, the
+// overview's forecast and anything about the account or the device.
+import { KG_PER_LB, RATE_MIN_ENTRIES, RATE_MIN_SPAN, THIN_COUNT, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, dayOf, formatWeight, goalProgress, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
+import { STONE_STEPS, calendarTicks, coord, lineLabel, lineParts, maxTicksFor, separateLabel, stoneTick, textWidth, yDomain } from "./chart.mjs";
 import { forecastView, progressView } from "./goal.mjs";
 import { monthView, signedAmount } from "./log-views.mjs";
 import { count, percent } from "./words.mjs";
@@ -134,4 +136,116 @@ function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, curr
     }
   }
   return { figures, progress: note, forecast };
+}
+
+// The printed chart: the 10-day average over the last PRINT_CHART_DAYS days
+// through the last weigh-in, or from the first average when the log is
+// shorter. It's drawn in the user units of a fixed viewBox, which the print
+// styles scale to the page's width, so it's the same from a phone or a desktop.
+export const PRINT_CHART_DAYS = 90;
+export const PRINT_CHART_SIZE = { width: 680, height: 110 };
+// Where the plot sits: a little tighter than on the screen chart, whose unit
+// goes over the axis, so the summary keeps to one page.
+const CEILING = 12;
+const BELOW_PLOT = 24;
+// The units the caption names: stone labels name their own.
+const UNIT_NAMES = { kg: " in kg", lb: " in lb", st: "" };
+
+// What the printed chart draws for `log` on `today`, all in viewBox units, or
+// null when there's no line to draw: no weigh-ins through today, or one day.
+// Like the screen chart, it plots in the log's unit, with stones on a scale of
+// pounds, breaks the line where a day has no average, and dashes the pieces
+// lineParts calls thin. It leaves out each weigh-in, notes, weekends and the
+// forecast, and only the averages and the goal set the y axis.
+// - `title`, the block's heading, and `caption`, the unit and dates beside it.
+// - `grid`: a line and a label for each step of the y axis.
+// - `dates`: the dates along the bottom, each with its gridline (`grid` null for none).
+// - `pieces`: the average's line, as { thin, d }, and `points`, a run of one
+//   day, as { thin, cx, cy }.
+// - `end`: the dot and value on the last weigh-in.
+// - `goal`: its line and label, or null without a goal.
+// - `label`: the chart's accessible name, which says why the line is dashed,
+//   and `note`: the same in a few words for beside the heading, or "".
+export function printChartView(log, today) {
+  const status = logStatus(log.entries, today);
+  if (status.kind === "empty") return null;
+  const { lastDate } = status;
+  const trend = calculateTrend(log.entries.filter(entry => entry.date <= today), lastDate);
+  const end = dayOf(lastDate);
+  const start = Math.max(trend.days[0]?.day ?? end, end - PRINT_CHART_DAYS + 1);
+  const shown = trend.days.filter(point => point.day >= start);
+  if (shown.length < 2) return null;
+
+  const { width, height } = PRINT_CHART_SIZE;
+  const unit = log.units.weight;
+  const stones = unit === "st";
+  // The scale is in kg or pounds; `y` takes kg.
+  const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+  const goal = Number.isFinite(log.goal?.weight) ? log.goal.weight : null;
+  const { bottom, top, step } = yDomain(shown.map(point => ({ average: point.average * scale, weight: null })), goal === null ? null : goal * scale, stones ? STONE_STEPS : null);
+  const ticks = [];
+  for (let tick = Math.ceil((bottom - 1e-8) / step) * step; tick <= top + 1e-8; tick += step) {
+    ticks.push({ value: tick, text: stones ? stoneTick(tick) : String(Number(tick.toFixed(2))) });
+  }
+  const last = shown.at(-1);
+  const endText = lineLabel(last.average, unit);
+  const goalText = goal === null ? "" : "Goal " + lineLabel(goal, unit);
+  // "Goal " is wider than textWidth's 4.5 a letter.
+  const goalWidth = goal === null ? 0 : textWidth(goalText.slice(5), 8.5) + 32;
+  const left = Math.max(38, Math.max(...ticks.map(tick => textWidth(tick.text, 8, 3.5))) + 14);
+  const right = width - (Math.max(textWidth(endText, 8.5), goalWidth) + 18);
+  const floor = height - BELOW_PLOT;
+  const x = day => left + (day - start) / (end - start) * (right - left);
+  const y = kg => floor - (kg * scale - bottom) / (top - bottom) * (floor - CEILING);
+
+  const grid = ticks.map(tick => {
+    const yy = coord(y(tick.value / scale)) + .5;
+    return { x1: left, x2: width, y: yy, label: { x: left - 12, y: coord(yy + 4), text: tick.text } };
+  });
+  const dateTicks = calendarTicks(start, end, maxTicksFor(right - left));
+  const dates = dateTicks.ticks.map(({ day, label }) => {
+    const xx = x(day);
+    // About 7 units a character at the labels' size, kept inside the chart.
+    const half = label.length * 3.6;
+    return { grid: dateTicks.by === "days" ? null : { x: coord(xx) + .5, y1: CEILING - 8, y2: floor }, x: coord(Math.max(half, Math.min(width - half, xx))), y: height - 6, text: label };
+  });
+
+  const parts = lineParts(shown);
+  const pieces = [];
+  const points = [];
+  for (const part of parts) {
+    if (part.points.length === 1) points.push({ thin: part.thin, cx: coord(x(part.points[0].day)), cy: coord(y(part.points[0].average)) });
+    else pieces.push({ thin: part.thin, d: part.points.map((point, i) => (i ? "L" : "M") + coord(x(point.day)) + " " + coord(y(point.average))).join(" ") });
+  }
+
+  // The last day shown is the last weigh-in, at the right edge, so its value
+  // and the goal's label share it: keep them apart.
+  const endY = y(last.average);
+  const endDot = { cx: coord(x(last.day)), cy: coord(endY), label: { x: coord(x(last.day) + 11), y: coord(endY + 5), text: endText } };
+  let goalLine = null;
+  if (goal !== null) {
+    const goalY = coord(y(goal)) + .5;
+    const labelY = separateLabel(y(goal), endY, 17, CEILING - 6, floor + 6);
+    goalLine = { x1: left, x2: coord(right), y: goalY, label: { x: coord(right + 11), y: coord(labelY + 4), text: goalText } };
+  }
+
+  const first = shown[0];
+  const range = (first.date.slice(0, 4) === lastDate.slice(0, 4) ? prettyDate(first.date) : fullDate(first.date)) + " through " + fullDate(lastDate);
+  const thin = parts.some(part => part.thin);
+  const note = thin ? "Dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins or runs into a break." : "";
+  return {
+    viewBox: "0 0 " + width + " " + height,
+    title: end - start + 1 >= PRINT_CHART_DAYS ? "Last " + PRINT_CHART_DAYS + " days" : "Since " + shortDate(first.date, today),
+    caption: "10-day average" + UNIT_NAMES[unit] + ", " + range,
+    grid,
+    dates,
+    pieces,
+    points,
+    end: endDot,
+    goal: goalLine,
+    label: "10-day average, " + range + ", from " + formatWeight(first.average, unit) + " to " + formatWeight(last.average, unit) + "." +
+      (goal === null ? "" : " Goal " + formatWeight(goal, unit) + ".") +
+      (thin ? " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds a weigh-in’s average on the days after it." : ""),
+    note
+  };
 }

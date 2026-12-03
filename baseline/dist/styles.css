@@ -815,9 +815,26 @@ dialog.sheet[open] { display: flex; flex-direction: column; overflow: hidden; }
   .print-progress + .print-detail { margin-top: 1pt; }
   /* A month per row: its name and weigh-ins, then its five figures. */
   .print-months { margin: 0; padding: 0; list-style: none; }
-  .print-month { display: grid; grid-template-columns: 30mm minmax(0, 1fr); gap: 0 8pt; padding-block: 4pt; border-top: 1px solid #e4e4dc; break-inside: avoid; }
+  .print-month { display: grid; grid-template-columns: 30mm minmax(0, 1fr); gap: 0 8pt; padding-block: 3pt; border-top: 1px solid #e4e4dc; break-inside: avoid; }
   .print-month:first-child { border-top: 0; }
   .print-month-head p { font-size: 8pt; }
-  .print-month .print-figures { grid-column: 2; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0 8pt; margin-top: 0; }
+  /* The lowest weigh-in is wider, so its date fits beside it, even in stones. */
+  .print-month .print-figures { grid-column: 2; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.45fr); gap: 0 8pt; margin-top: 0; }
   .print-month .print-detail { grid-column: 2; margin-top: 1pt; font-size: 8.5pt; }
+  /* The chart of the 10-day average, at its viewBox's shape across the page,
+     in ink on white whatever the theme: a solid line, dashed where it's thin,
+     and a lighter dashed goal. */
+  .print-chart-block { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8pt; }
+  .print-chart-key { margin-left: auto; }
+  .print-chart-figure { flex: 1 0 100%; margin: 2pt 0 0; }
+  .print-chart { display: block; width: 100%; height: auto; }
+  .print-chart text { font-family: inherit; font-size: 12px; fill: #585854; font-variant-numeric: tabular-nums; }
+  .print-grid, .print-grid-v { stroke: #e4e4dc; stroke-width: 1; }
+  .print-goal { stroke: #585854; stroke-width: 1.25; stroke-dasharray: 6 4; }
+  .print-chart .print-goal-label { fill: #585854; font-weight: 600; }
+  .print-avg { fill: none; stroke: #1b1b18; stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
+  .print-avg.is-thin { stroke-width: 1.5; stroke-dasharray: 3 3; stroke-linecap: butt; }
+  .print-avg-single, .print-end { fill: #1b1b18; }
+  .print-avg-single.is-thin { fill: #fff; stroke: #1b1b18; stroke-width: 1.5; }
+  .print-chart .print-end-label { fill: #1b1b18; font-size: 13px; font-weight: 600; }
 }

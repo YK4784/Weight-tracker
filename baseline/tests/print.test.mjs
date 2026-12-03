@@ -5,7 +5,9 @@ import { CONSENT_VERSION, averageChanges, bmi, bodyFatHistory, calculateTrend, d
 import { forecastView, progressView } from "../dist/goal.mjs";
 import { monthView, signedAmount } from "../dist/log-views.mjs";
 import { percent } from "../dist/words.mjs";
-import { PRINT_MONTHS, printView } from "../dist/print.mjs";
+import { STONE_STEPS, lineLabel, lineParts, stoneTick, yDomain } from "../dist/chart.mjs";
+import { KG_PER_LB, THIN_COUNT } from "../dist/model.mjs";
+import { PRINT_CHART_DAYS, PRINT_CHART_SIZE, PRINT_MONTHS, printChartView, printView } from "../dist/print.mjs";
 
 // The printed summary: what printView in print.mjs says for an active log, one
 // as of an earlier weigh-in, a lapsed one and an empty one, with and without
@@ -55,10 +57,10 @@ function seen(log) {
   return { unit, trend, status, since, weeklyRate: rateAsOf(log.entries, TODAY, unit), highLow: trend.current ? recentRange(log.entries, status.lastDate) : null };
 }
 
-test("print.mjs reads only its arguments and model.mjs, goal.mjs, log-views.mjs and words.mjs, never the page", async () => {
+test("print.mjs reads only its arguments and model.mjs, chart.mjs, goal.mjs, log-views.mjs and words.mjs, never the page", async () => {
   const source = await readFile(new URL("../dist/print.mjs", import.meta.url), "utf8");
   const code = source.replace(/^\s*\/\/.*$/gm, "");
-  assert.deepEqual([...code.matchAll(/^import\b[^;]*?\bfrom\s+"([^"]+)"/gm)].map(match => match[1]), ["./model.mjs", "./goal.mjs", "./log-views.mjs", "./words.mjs"]);
+  assert.deepEqual([...code.matchAll(/^import\b[^;]*?\bfrom\s+"([^"]+)"/gm)].map(match => match[1]), ["./model.mjs", "./chart.mjs", "./goal.mjs", "./log-views.mjs", "./words.mjs"]);
   assert.doesNotMatch(code.replace(/"(?:[^"\\]|\\.)*"/g, '""'), /(?<![.\w])(document|window|navigator|localStorage|sessionStorage|location|state|account|clerk)\b|\$\(/);
 });
 
@@ -259,4 +261,168 @@ test("months whose trend isn't clear yet are flagged, so the summary explains th
   assert.equal(view.unclear, view.months.some(month => month.figures.some(item => item.value?.unclear)));
   assert.equal(view.unclear, true);
   assert.equal(printView(LONG, TODAY).unclear, false);
+});
+
+// The printed chart (printChartView): the 10-day average over the last 90
+// days through the last weigh-in. Each case is checked against calculateTrend,
+// lineParts and yDomain, as the screen chart draws from them.
+
+// The days the chart should show for `log`, and how lineParts splits them.
+function chartDays(log) {
+  const { lastDate } = logStatus(log.entries, TODAY);
+  const days = calculateTrend(log.entries.filter(entry => entry.date <= TODAY), lastDate).days;
+  const shown = days.filter(point => point.day > dayOf(lastDate) - PRINT_CHART_DAYS);
+  return { lastDate, shown, parts: lineParts(shown) };
+}
+// The points of a path's d, as [x, y] pairs.
+const pathPoints = d => [...d.matchAll(/[ML](-?[\d.]+) (-?[\d.]+)/g)].map(match => [Number(match[1]), Number(match[2])]);
+// Every coordinate the chart draws at.
+function coordinates(view) {
+  const all = [];
+  for (const line of view.grid) all.push([line.x1, line.y], [line.x2, line.y], [line.label.x, line.label.y]);
+  for (const date of view.dates) all.push([date.x, date.y], ...date.grid ? [[date.grid.x, date.grid.y1], [date.grid.x, date.grid.y2]] : []);
+  for (const piece of view.pieces) all.push(...pathPoints(piece.d));
+  for (const point of view.points) all.push([point.cx, point.cy]);
+  all.push([view.end.cx, view.end.cy], [view.end.label.x, view.end.label.y]);
+  if (view.goal) all.push([view.goal.x1, view.goal.y], [view.goal.x2, view.goal.y], [view.goal.label.x, view.goal.label.y]);
+  return all;
+}
+
+test("the printed chart has a fixed viewBox, and everything it draws is inside it", () => {
+  assert.deepEqual(PRINT_CHART_SIZE, { width: 680, height: 110 });
+  for (const base of [LONG, AS_OF, LAPSED, goalOf({ weight: 60, startWeight: 92 })]) {
+    for (const unit of UNITS) {
+      const view = printChartView(inUnit(base, unit), TODAY);
+      assert.equal(view.viewBox, "0 0 680 110");
+      for (const [x, y] of coordinates(view)) {
+        assert.ok(x >= 0 && x <= 680 && y >= 0 && y <= 110, JSON.stringify([x, y]));
+      }
+    }
+  }
+});
+
+test("the printed chart shows the last 90 days through the last weigh-in, broken at a gap and dashed where lineParts says it's thin", () => {
+  // LONG runs 200 days through today, with no weigh-ins in October.
+  const view = printChartView(LONG, TODAY);
+  const { shown, parts } = chartDays(LONG);
+  assert.equal(shown[0].date, before(89));
+  assert.equal(shown.at(-1).date, TODAY);
+  assert.equal(view.title, "Last 90 days");
+  assert.equal(view.caption, "10-day average in kg, " + prettyDate(before(89)) + " through " + full(TODAY));
+  // Lines of two days or more are paths, and a run of one day a point.
+  const lines = parts.filter(part => part.points.length > 1);
+  assert.deepEqual(view.pieces.map(piece => piece.thin), lines.map(part => part.thin));
+  assert.deepEqual(view.pieces.map(piece => pathPoints(piece.d).length), lines.map(part => part.points.length));
+  assert.equal(view.points.length, parts.length - lines.length);
+  // October's gap breaks the line: the days held after September's last
+  // weigh-in are thin, so are the first days of November, on few weigh-ins.
+  assert.ok(view.pieces.length >= 3);
+  assert.ok(view.pieces.some(piece => piece.thin) && view.pieces.some(piece => !piece.thin));
+  const ends = view.pieces.map(piece => pathPoints(piece.d));
+  const gap = ends.findIndex((points, i) => i && points[0][0] !== ends[i - 1].at(-1)[0]);
+  assert.ok(gap > 0, "a piece starts after a gap");
+  const held = parts.find(part => part.thin && part.points.at(-1).weight === null && part.points.at(-1).count >= THIN_COUNT);
+  assert.ok(held, "the days after a weigh-in before the gap are thin");
+  // The line runs from the plot's left edge to its last weigh-in at the right,
+  // where the end dot and its value are.
+  const all = ends.flat();
+  assert.equal(Math.min(...all.map(([x]) => x)), view.grid[0].x1);
+  assert.deepEqual(all.at(-1), [view.end.cx, view.end.cy]);
+  assert.equal(view.end.label.text, lineLabel(shown.at(-1).average, "kg"));
+  assert.equal(view.note, "Dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins or runs into a break.");
+  assert.equal(view.label, "10-day average, " + prettyDate(before(89)) + " through " + full(TODAY) + ", from " + formatWeight(shown[0].average, "kg") + " to " + formatWeight(shown.at(-1).average, "kg") + "." +
+    " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds a weigh-in’s average on the days after it.");
+  // Without a thin piece, there's nothing to explain.
+  const steady = printChartView(logOf(daily(120, 0, MOVING)), TODAY);
+  assert.deepEqual(steady.pieces.map(piece => piece.thin), [false]);
+  assert.equal(steady.note, "");
+  assert.doesNotMatch(steady.label, /dashed/);
+});
+
+test("a log shorter than 90 days is charted from its first average, through its last weigh-in", () => {
+  // AS_OF runs 40 days through 3 days ago, every day.
+  const view = printChartView(AS_OF, TODAY);
+  const { shown, parts } = chartDays(AS_OF);
+  assert.equal(shown[0].date, before(40));
+  assert.equal(shown.at(-1).date, before(3));
+  assert.equal(view.title, "Since " + short(before(40)));
+  assert.equal(view.caption, "10-day average in kg, " + prettyDate(before(40)) + " through " + full(before(3)));
+  // Thin only for the first days, on fewer than THIN_COUNT weigh-ins.
+  assert.deepEqual(view.pieces.map(piece => piece.thin), [true, false]);
+  assert.deepEqual(view.pieces.map(piece => pathPoints(piece.d).length), parts.map(part => part.points.length));
+  assert.equal(parts[0].points.length, THIN_COUNT);
+  // A lapsed log ends at its last weigh-in too, not today.
+  const lapsed = printChartView(LAPSED, TODAY);
+  assert.match(lapsed.caption, new RegExp(" through " + full(before(20)) + "$"));
+  // Two weigh-ins a day apart are a line.
+  const two = printChartView(logOf([{ date: before(1), weight: 80 }, { date: TODAY, weight: 79 }]), TODAY);
+  assert.equal(two.pieces.length, 1);
+  assert.equal(two.pieces[0].thin, true);
+  // A span without a Monday has its first and last days along the bottom,
+  // with no gridline (TODAY is a Monday).
+  const weekend = printChartView(logOf([{ date: before(3), weight: 80 }, { date: before(2), weight: 79 }]), TODAY);
+  assert.deepEqual(weekend.dates.map(date => [date.text, date.grid]), [[prettyDate(before(3)), null], [prettyDate(before(2)), null]]);
+  assert.ok(printChartView(LONG, TODAY).dates.every(date => date.grid !== null));
+});
+
+test("the y axis takes the averages and the goal, never the weigh-ins, and a goal outside them draws its line and label", () => {
+  for (const unit of UNITS) {
+    const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+    const labels = (points, goal) => {
+      const { bottom, top, step } = yDomain(points.map(point => ({ average: point.average * scale, weight: null })), goal === null ? null : goal * scale, unit === "st" ? STONE_STEPS : null);
+      const ticks = [];
+      for (let tick = Math.ceil((bottom - 1e-8) / step) * step; tick <= top + 1e-8; tick += step) ticks.push(unit === "st" ? stoneTick(tick) : String(Number(tick.toFixed(2))));
+      return ticks;
+    };
+    const plain = inUnit(LONG, unit);
+    const { shown } = chartDays(plain);
+    const view = printChartView(plain, TODAY);
+    assert.deepEqual(view.grid.map(line => line.label.text), labels(shown, null));
+    assert.equal(view.goal, null);
+
+    // A goal 20 kg below every average still gets its line, inside the plot.
+    const goal = 60;
+    const withGoal = printChartView(inUnit(goalOf({ weight: goal, startWeight: 92 }), unit), TODAY);
+    assert.deepEqual(withGoal.grid.map(line => line.label.text), labels(shown, goal));
+    const floor = 110 - 24;
+    assert.ok(withGoal.goal.y > 12 && withGoal.goal.y <= floor + 1, String(withGoal.goal.y));
+    assert.equal(withGoal.goal.label.text, "Goal " + lineLabel(goal, unit));
+    assert.equal(withGoal.goal.x2, withGoal.end.cx);
+    assert.ok(withGoal.label.includes(" Goal " + formatWeight(goal, unit) + "."));
+    // The goal's label keeps clear of the last weigh-in's value beside it.
+    const near = printChartView(inUnit(goalOf({ weight: shown.at(-1).average, startWeight: 92 }), unit), TODAY);
+    assert.ok(Math.abs(near.goal.label.y - near.end.label.y) >= 16, JSON.stringify([near.goal.label, near.end.label]));
+  }
+});
+
+test("the printed chart's labels are in the log's unit, with stones on a scale of pounds", () => {
+  const last = chartDays(LONG).shown.at(-1).average;
+  const kg = printChartView(inUnit(LONG, "kg"), TODAY);
+  assert.match(kg.caption, /^10-day average in kg, /);
+  assert.ok(kg.grid.every(line => /^\d+(\.\d+)?$/.test(line.label.text)));
+  assert.equal(kg.end.label.text, oneDecimal(last));
+  const lb = printChartView(inUnit(LONG, "lb"), TODAY);
+  assert.match(lb.caption, /^10-day average in lb, /);
+  assert.ok(lb.grid.every(line => /^\d+(\.\d+)?$/.test(line.label.text)));
+  assert.equal(lb.end.label.text, oneDecimal(last / KG_PER_LB));
+  assert.ok(Number(lb.grid[0].label.text) > 150);
+  const st = printChartView(inUnit(LONG, "st"), TODAY);
+  assert.match(st.caption, /^10-day average, /);
+  assert.ok(st.grid.every(line => /^\d+ st( \d+(\.\d+)?)?$/.test(line.label.text)), st.grid.map(line => line.label.text).join());
+  assert.match(st.end.label.text, /^\d+ st \d+\.\d$/);
+  assert.match(st.label, / to \d+ st \d+\.\d lb\.( |$)/);
+  assert.ok(st.grid.length >= 2);
+});
+
+test("there's nothing to chart without weigh-ins through today, or with only one day", () => {
+  assert.equal(printChartView(logOf([]), TODAY), null);
+  assert.equal(printChartView(logOf([{ date: dateOf(dayOf(TODAY) + 1), weight: 80 }]), TODAY), null);
+  assert.equal(printChartView(logOf([{ date: TODAY, weight: 80 }]), TODAY), null);
+  // One weigh-in long ago is still one day: its line ends at that weigh-in.
+  assert.equal(printChartView(logOf([{ date: before(30), weight: 80 }]), TODAY), null);
+  // Two weigh-ins 20 days apart are two points, with nothing between them.
+  const apart = printChartView(logOf([{ date: before(20), weight: 80 }, { date: TODAY, weight: 79 }]), TODAY);
+  assert.ok(apart);
+  assert.equal(apart.points.length, 1);
+  assert.deepEqual(apart.pieces.map(piece => piece.thin), [true]);
 });
