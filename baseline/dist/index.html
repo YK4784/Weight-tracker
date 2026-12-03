@@ -162,6 +162,7 @@
       <a id="entries-link" href="#weight-log">Entries</a>
       <a id="months-link" href="#monthly-summary">Monthly summary</a>
       <a id="weeks-link" href="#weekly-summary">Weekly summary</a>
+      <a id="years-link" href="#yearly-summary">Yearly summary</a>
     </nav>
 
     <!-- A new account's overview, until its first weigh-in or "Skip for now"
@@ -245,6 +246,7 @@
             <button type="button" data-range="14" aria-pressed="false">14D<span class="sr-only"> (last 14 days)</span></button>
             <button type="button" data-range="30" aria-pressed="true">30D<span class="sr-only"> (last 30 days)</span></button>
             <button type="button" data-range="90" aria-pressed="false">90D<span class="sr-only"> (last 90 days)</span></button>
+            <button type="button" data-range="365" aria-pressed="false">1Y<span class="sr-only"> (last 12 months)</span></button>
             <button type="button" data-range="all" aria-pressed="false">All<span class="sr-only"> dates</span></button>
           </div>
         </div>
@@ -341,6 +343,13 @@
       <button class="small-button waist-more" type="button" id="weeks-more" aria-controls="week-list" aria-expanded="false" hidden>Show all</button>
       <p class="table-empty" id="weeks-empty" hidden>Your weekly summary will appear here after your first weigh-in.</p>
       <p class="note" id="weeks-note">Each week runs Monday to Sunday. Its change is how far your 10-day average moved during the week, from the average as the week began to the average on its last weigh-in, so each week picks up where the one before ended. The weekly trend is different: it’s fitted over the 21 days up to the week’s last weigh-in, so it covers the last 3 weeks, not the week alone. When an average comes from a weigh-in on another day, a date shows which day. Milestones show in the week your average first reached them. ~ marks a weekly trend that isn’t clear yet: the weigh-ins so far can’t tell it apart from day-to-day swings.</p>
+    </section>
+
+    <section class="months years" id="years" aria-labelledby="years-title" hidden>
+      <h2 class="sr-only" id="years-title">Yearly summary</h2>
+      <ol class="month-list" id="year-list"></ol>
+      <p class="table-empty" id="years-empty" hidden>Your yearly summary will appear here after your first weigh-in.</p>
+      <p class="note" id="years-note">Each year runs from January 1 to December 31. Its change is how far your 10-day average moved during the year, from the average as the year began to the average on its last weigh-in, so each year picks up where the one before ended. When an average comes from a weigh-in on another day, a date shows which day, with its year when it’s from the year before. The lowest weigh-in is the year’s lowest single reading, and milestones show in the year your average first reached them.</p>
     </section>
 
     <section class="body-fat" id="body-fat" aria-labelledby="fat-title">

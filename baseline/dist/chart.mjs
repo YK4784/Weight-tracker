@@ -126,7 +126,7 @@ export function separateLabel(y, avoid, gap, min, max) {
   return preferred >= min && preferred <= max ? preferred : avoid - side * gap;
 }
 
-// The first day the trend chart shows for `range` ("14", "30", "90" or "all")
+// The first day the trend chart shows for `range` ("14", "30", "90", "365" or "all")
 // on `today`: as far back as the range goes, but not before the first average.
 export function rangeStart(trend, range, today) {
   const end = dayOf(today);
