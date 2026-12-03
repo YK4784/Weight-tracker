@@ -1280,6 +1280,47 @@ function milestoneDays(trend, goal, unit) {
   return days;
 }
 
+// A summary of each period from the first weigh-in's through today's, newest
+// first, for monthlyReports and weeklyReports. Periods are whole calendar
+// days: `startOf(date)` is the first day of the period `date` falls in,
+// `after(first)` the first day of the next one, and `key(first)` the period's
+// name, set as the report's `name` property. See monthlyReports for the rest.
+function periodReports(entries, today, unit, goal, { name, key, startOf, after }) {
+  const logged = entries.filter(entry => entry.date <= today);
+  if (!logged.length) return [];
+  const trend = calculateTrend(logged, today);
+  const byDay = new Map(trend.days.map(point => [point.day, point]));
+  const reachedOn = [...milestoneDays(trend, goal, unit)];
+  const shown = point => ({ date: point.asOf, average: point.average });
+  const reports = [];
+  const todayDay = dayOf(today);
+  let next = 0;
+  for (let first = startOf(logged[0].date); first <= today; first = after(first)) {
+    const firstDay = dayOf(first);
+    const end = after(first);
+    const lastDay = Math.min(dayOf(end) - 1, todayDay);
+    const weighIns = [];
+    while (next < logged.length && logged[next].date < end) weighIns.push(logged[next++]);
+    const report = {
+      [name]: key(first), first, through: dateOf(lastDay), partial: dayOf(end) - 1 >= todayDay, count: weighIns.length,
+      start: null, end: null, change: null, rate: null, low: null,
+      milestones: reachedOn.filter(([, day]) => day >= firstDay && day <= lastDay).map(([index]) => index)
+    };
+    reports.push(report);
+    if (!weighIns.length) continue;
+    const start = byDay.get(firstDay - 1) ?? byDay.get(dayOf(weighIns[0].date));
+    const last = byDay.get(dayOf(weighIns.at(-1).date));
+    report.start = shown(start);
+    report.end = shown(last);
+    if (start.asOf !== last.asOf) report.change = fromTenths(toTenths(last.average, unit) - toTenths(start.average, unit), unit);
+    report.rate = calculateRate(logged, last.asOf, unit);
+    let low = weighIns[0];
+    for (const entry of weighIns) if (entry.weight <= low.weight) low = entry;
+    report.low = { date: low.date, weight: low.weight };
+  }
+  return reports.reverse();
+}
+
 // A summary of each calendar month from the first weigh-in's through today's,
 // newest first. The month in progress is `partial` and runs through today.
 // Averages are as of a weigh-in (see calculateTrend), and `date` with each is
@@ -1298,39 +1339,32 @@ function milestoneDays(trend, goal, unit) {
 //   that month (see milestoneDays).
 // A month without weigh-ins has a `count` of 0 and no figures or milestones.
 export function monthlyReports(entries, today, unit = "kg", goal = null) {
-  const logged = entries.filter(entry => entry.date <= today);
-  if (!logged.length) return [];
-  const trend = calculateTrend(logged, today);
-  const byDay = new Map(trend.days.map(point => [point.day, point]));
-  const reachedOn = [...milestoneDays(trend, goal, unit)];
-  const shown = point => ({ date: point.asOf, average: point.average });
-  const reports = [];
-  const current = today.slice(0, 7);
-  let next = 0;
-  for (let month = logged[0].date.slice(0, 7); month <= current; month = monthAfter(month)) {
-    const first = month + "-01";
-    const firstDay = dayOf(first);
-    const lastDay = Math.min(dayOf(lastOfMonth(month)), dayOf(today));
-    const weighIns = [];
-    while (next < logged.length && logged[next].date.slice(0, 7) === month) weighIns.push(logged[next++]);
-    const report = {
-      month, first, through: dateOf(lastDay), partial: month === current, count: weighIns.length,
-      start: null, end: null, change: null, rate: null, low: null,
-      milestones: reachedOn.filter(([, day]) => day >= firstDay && day <= lastDay).map(([index]) => index)
-    };
-    reports.push(report);
-    if (!weighIns.length) continue;
-    const start = byDay.get(firstDay - 1) ?? byDay.get(dayOf(weighIns[0].date));
-    const end = byDay.get(dayOf(weighIns.at(-1).date));
-    report.start = shown(start);
-    report.end = shown(end);
-    if (start.asOf !== end.asOf) report.change = fromTenths(toTenths(end.average, unit) - toTenths(start.average, unit), unit);
-    report.rate = calculateRate(logged, end.asOf, unit);
-    let low = weighIns[0];
-    for (const entry of weighIns) if (entry.weight <= low.weight) low = entry;
-    report.low = { date: low.date, weight: low.weight };
-  }
-  return reports.reverse();
+  return periodReports(entries, today, unit, goal, {
+    name: "month",
+    key: first => first.slice(0, 7),
+    startOf: date => date.slice(0, 7) + "-01",
+    after: first => monthAfter(first.slice(0, 7)) + "-01"
+  });
+}
+
+// The Monday of the Monday-to-Sunday week that `date` falls in. Day 0
+// (1 Jan 1970) was a Thursday, 3 days after a Monday.
+export function weekOf(date) {
+  const day = dayOf(date);
+  return dateOf(day - ((day + 3) % 7 + 7) % 7);
+}
+
+// A summary of each Monday-to-Sunday week from the first weigh-in's through
+// today's, newest first, by the same rules as monthlyReports, with `week`, its
+// Monday, in place of `month`. A week starts with the 10-day average on the
+// Sunday before, and the week in progress is `partial` and runs through today.
+export function weeklyReports(entries, today, unit = "kg", goal = null) {
+  return periodReports(entries, today, unit, goal, {
+    name: "week",
+    key: first => first,
+    startOf: weekOf,
+    after: first => dateOf(dayOf(first) + 7)
+  });
 }
 
 export const FORECAST_MAX_DAYS = 5 * 365;

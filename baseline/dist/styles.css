@@ -237,7 +237,7 @@ body[data-view="log"] .button.quick-log { display: inline-flex; }
 .log-bar .button { width: 100%; min-height: 48px; }
 /* The log's views, under its heading. */
 /* Chips: the view on screen is the solid one. */
-.log-tabs { gap: 8px; margin: -4px 0 20px; }
+.log-tabs { flex-wrap: wrap; gap: 8px; margin: -4px 0 20px; }
 .nav.log-tabs a { padding: 6px 14px; background: var(--sunken); }
 .nav.log-tabs a[aria-current="page"] { background: var(--solid); color: var(--on-solid); }
 

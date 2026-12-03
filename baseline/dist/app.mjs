@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -8,7 +8,7 @@ import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, send
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, progressView } from "./goal.mjs";
-import { dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weightCell } from "./log-views.mjs";
+import { WEEK_ROWS, dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -57,6 +57,7 @@ let status; // logStatus for today: whether the log is empty, active or back aft
 let highLow; // recentRange for the days behind today's average: their highest and lowest weigh-ins, or null.
 let fat = []; // bodyFatHistory through today: each waist measurement and its estimate.
 let allWaists = false; // Whether the body fat table lists every measurement.
+let allWeeks = false; // Whether the weekly summary lists every week.
 let waistAutoFill = true; // The waist dialog shows the measurement on its date until the user types in it.
 let deletingWaist = null; // The date of the waist measurement waiting for the user to confirm its deletion.
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
@@ -788,9 +789,9 @@ function showWaistRows() {
   more.setAttribute("aria-expanded", String(allWaists));
 }
 
-// A month of the monthly summary, from its view (see monthView in log-views.mjs).
-function monthItem(report) {
-  const view = monthView(report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+// A month or week of the monthly or weekly summary, from its view (see
+// monthView and weekView in log-views.mjs).
+function periodItem(view) {
   const item = document.createElement("li");
   item.className = "month";
   const head = document.createElement("div");
@@ -832,15 +833,38 @@ function unclearValue(text) {
 function showMonths() {
   const reports = monthlyReports(state.entries, today, unit(), state.goal);
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
-    if (entry.kind === "month") return monthItem(entry.report);
-    const gap = document.createElement("li");
-    gap.className = "month-gap";
-    gap.textContent = entry.text;
-    return gap;
+    if (entry.kind === "month") return periodItem(monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }));
+    return gapItem(entry.text);
   }));
   $("month-list").hidden = !reports.length;
   $("months-empty").hidden = reports.length > 0;
   $("months-note").hidden = !reports.length;
+}
+
+// A line for a run of months or weeks without weigh-ins.
+function gapItem(text) {
+  const gap = document.createElement("li");
+  gap.className = "month-gap";
+  gap.textContent = text;
+  return gap;
+}
+
+// Newest week first, as the monthly summary lists months, showing the newest
+// WEEK_ROWS entries until Show all (see weekEntries in log-views.mjs).
+function showWeeks() {
+  const reports = weeklyReports(state.entries, today, unit(), state.goal);
+  const entries = weekEntries(reports, today);
+  const shown = allWeeks ? entries : entries.slice(0, WEEK_ROWS);
+  $("week-list").replaceChildren(...shown.map(entry => entry.kind === "week"
+    ? periodItem(weekView(entry.report, { today, unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
+    : gapItem(entry.text)));
+  $("week-list").hidden = !reports.length;
+  $("weeks-empty").hidden = reports.length > 0;
+  $("weeks-note").hidden = !reports.length;
+  const more = $("weeks-more");
+  more.hidden = entries.length <= WEEK_ROWS;
+  more.textContent = allWeeks ? "Show fewer" : "Show all " + entries.length;
+  more.setAttribute("aria-expanded", String(allWeeks));
 }
 
 // The printed summary (see print.mjs). Print summary and the browser's own
@@ -981,11 +1005,11 @@ function printSummary() {
   if (fillPrintSummary()) window.print();
 }
 
-const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#settings": "settings", "#your-data": "data" };
-// "overview", one of the log's views ("entries" or "months"), "settings" or
+const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#weekly-summary": "weeks", "#settings": "settings", "#your-data": "data" };
+// "overview", one of the log's views ("entries", "months" or "weeks"), "settings" or
 // "data" (Your data, linked from Settings and the footer).
 function currentView() { return VIEWS[location.hash] ?? "overview"; }
-const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
+const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", weeks: "Weekly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
 const PAGE_TITLES = { log: "Weight log", settings: "Settings", data: "Your data" };
 
 function markCurrent(links, current) {
@@ -999,7 +1023,7 @@ function showPage() {
   const view = currentView();
   // The page: "overview", "log", "settings" or "data". The nav marks the first
   // three; Your data has no link of its own there.
-  const section = view === "entries" || view === "months" ? "log" : view;
+  const section = view === "entries" || view === "months" || view === "weeks" ? "log" : view;
   const isLog = section === "log";
   // A new account's overview is the first-run screen (see showFirstRun).
   const firstRun = section === "overview" && wantsFirstRun();
@@ -1014,13 +1038,14 @@ function showPage() {
   // An empty log's overview leaves out Recent entries; the log keeps its line about them.
   $("entries").hidden = !(overview && status.kind !== "empty" || view === "entries");
   $("months").hidden = view !== "months";
+  $("weeks").hidden = view !== "weeks";
   $("settings-view").hidden = section !== "settings";
   $("data-view").hidden = section !== "data";
   // Settings and Your data show the account in full, so the line about it would repeat it.
   $("storage-status").hidden = section === "settings" || section === "data";
   $("footer-data-link").hidden = section === "data";
   markCurrent(["overview-link", "log-link", "settings-link"], section + "-link");
-  markCurrent(["entries-link", "months-link"], view === "months" ? "months-link" : "entries-link");
+  markCurrent(["entries-link", "months-link", "weeks-link"], view === "months" || view === "weeks" ? view + "-link" : "entries-link");
   const first = trend.readings[0];
   const last = trend.readings.at(-1);
   const total = trend.readings.length;
@@ -1028,6 +1053,7 @@ function showPage() {
     : (first === last ? prettyDate(first.date, "full") : prettyDate(first.date, "full") + " – " + prettyDate(last.date, "full")) +
       " · " + total + (total === 1 ? " entry" : " entries");
   if (view === "months") showMonths();
+  else if (view === "weeks") showWeeks();
   else if (overview || isLog) showTable(isLog);
   // Body fat sits under the recent entries, on the overview only, unless it's hidden in Settings.
   const bodyFatShown = overview && state.preferences.showBodyFat;
@@ -1322,6 +1348,7 @@ function showLog() {
   sheetAutoFill = true;
   rateSource = null;
   allWaists = false;
+  allWeeks = false;
   $("entry-date").value = today;
   for (const form of Object.keys(CHECKED_FIELDS)) closeCheck(form);
   firstRunUnits = null;
@@ -3290,6 +3317,10 @@ $("waist-more").addEventListener("click", () => {
   allWaists = !allWaists;
   showWaistRows();
 });
+$("weeks-more").addEventListener("click", () => {
+  allWeeks = !allWeeks;
+  showWeeks();
+});
 // Picking a date that has a measurement shows it, unless a waist was typed.
 $("waist-date").addEventListener("change", () => {
   if (state.waists.some(item => item.date === $("waist-date").value)) waistAutoFill = true;
@@ -3493,6 +3524,7 @@ window.addEventListener("hashchange", () => {
   // The consent step stands in for the log until the account agrees.
   if (!state || $("main").hidden) return;
   page = 0;
+  allWeeks = false;
   showPage();
   window.scrollTo({ top: 0, behavior: "auto" });
   // The home-screen shortcut can reach an open window as a new hash.
