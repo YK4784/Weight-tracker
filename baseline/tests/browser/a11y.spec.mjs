@@ -39,6 +39,7 @@ const BASELINE_EXPORT = {
 const VIEWS = [
   ["Overview", "#overview", "#overview-view"],
   ["Log", "#weight-log", "#entries"],
+  ["Monthly summary", "#monthly-summary", "#months"],
   ["Settings", "#settings", "#settings-view"],
   ["Your data", "#your-data", "#data-view"]
 ];
@@ -138,6 +139,19 @@ for (const theme of THEMES) {
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);
         });
+
+        // An empty log's Print summary buttons are off, with the reason beside them.
+        for (const [name, hash, view] of [["Your data of an empty log", "#your-data", "#data-view"], ["the monthly summary of an empty log", "#monthly-summary", "#months"]]) {
+          test(name, async ({ page, store }) => {
+            store.seed(USER_ID, { ...seededLog(0), entries: [] });
+            await open(page, { theme, width, hash });
+            await expect(page.locator(view)).toBeVisible();
+            await expect(page.locator(view + " .print-reason")).toBeVisible();
+            await expectTheme(page, theme);
+            expect(await scan(page)).toEqual([]);
+            await expectNoSideScroll(page);
+          });
+        }
 
         for (const [name, hash, view] of VIEWS) {
           test(name, async ({ page, store }) => {
