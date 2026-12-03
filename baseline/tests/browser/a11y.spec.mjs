@@ -154,6 +154,40 @@ for (const theme of THEMES) {
           });
         }
 
+        // The overview with a goal to stay around, whose band and its key show,
+        // and the forecast on, whose band shows over it.
+        test("the overview with a goal's range and the forecast", async ({ page, store }) => {
+          store.seed(USER_ID, { ...seededLog(30), goal: { weight: 78, startDate: "2026-11-01", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          await open(page, { theme, width, hash: "#overview" });
+          await expect(page.locator("#overview-view")).toBeVisible();
+          await page.locator("#forecast-toggle").click();
+          await expect(page.locator("#trend-chart .band")).toHaveCount(1);
+          await expect(page.locator("#trend-chart .goal-range")).toHaveCount(1);
+          await expect(page.locator("#legend-goal-range")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        // The log's Entries tab with notes, so the controls to find them show:
+        // with a search that finds some, and with one that finds none and offers Clear.
+        test("the log with its notes filtered", async ({ page, store }) => {
+          const log = seededLog(30);
+          store.seed(USER_ID, { ...log, entries: log.entries.map((entry, index) => index % 4 ? entry : { ...entry, note: index % 8 ? "Café after travel" : "New scale" }) });
+          await open(page, { theme, width, hash: "#weight-log" });
+          await expect(page.locator("#note-filter")).toBeVisible();
+          await page.locator("#notes-only").check();
+          await page.locator("#note-search").fill("cafe");
+          await expect(page.locator("#note-filter-status")).toHaveText(/match/);
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+          await page.locator("#note-search").fill("a search that finds nothing at all in these notes");
+          await expect(page.locator("#note-filter-clear")).toBeVisible();
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         for (const [name, hash, view] of VIEWS) {
           test(name, async ({ page, store }) => {
             store.seed(USER_ID, seededLog(30));

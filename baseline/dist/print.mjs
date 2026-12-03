@@ -9,8 +9,8 @@
 // report leaves out individual weigh-ins, notes, waist measurements, the
 // overview's forecast and anything about the account or the device.
 import { KG_PER_LB, RATE_MIN_ENTRIES, RATE_MIN_SPAN, THIN_COUNT, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, dayOf, formatWeight, goalProgress, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
-import { STONE_STEPS, calendarTicks, coord, lineLabel, lineParts, maxTicksFor, separateLabel, stoneTick, textWidth, yDomain } from "./chart.mjs";
-import { forecastView, progressView } from "./goal.mjs";
+import { STONE_STEPS, calendarTicks, coord, goalRange, goalRangeWords, lineLabel, lineParts, maxTicksFor, separateLabel, stoneTick, textWidth, yDomain } from "./chart.mjs";
+import { forecastView, holdingOf, progressView } from "./goal.mjs";
 import { monthView, signedAmount } from "./log-views.mjs";
 import { count, percent } from "./words.mjs";
 
@@ -96,7 +96,8 @@ export function printView(log, today) {
 
   // The goal, its progress and, while the log is active, its forecast.
   const progress = goalProgress(log.goal, status.lastAverage, unit);
-  view.goal = log.goal ? goalPart(log.goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending }) : null;
+  const holding = holdingOf(log.goal, trend.readings, unit);
+  view.goal = log.goal ? goalPart(log.goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending, holding }) : null;
 
   // The last months with weigh-ins, as the monthly summary shows them.
   view.months = monthlyReports(log.entries, today, unit, log.goal).filter(report => report.count).slice(0, PRINT_MONTHS)
@@ -107,9 +108,10 @@ export function printView(log, today) {
 
 // The goal's part of the summary: its figures, the progress note from
 // progressView and the forecast's lead from forecastView, in goal.mjs's words.
-// The forecast is left out after a break, as on the overview, and when there's
-// no date to forecast from the rate the overview would pick.
-function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending }) {
+// The forecast is left out after a break, as on the overview, when there's
+// no date to forecast from the rate the overview would pick, and once a goal
+// with a choice of what happens then has been reached (`holding`).
+function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending, holding }) {
   const weight = kg => formatWeight(kg, unit);
   const figures = [
     { label: "Goal", value: weight(goal.weight), note: "" },
@@ -119,11 +121,11 @@ function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, curr
   if (milestones) {
     figures.push({ label: "Milestones reached", value: progress.completed + " of " + milestones, note: "" });
   }
-  const shown = progressView(progress, { unit, since, today });
+  const shown = progressView(progress, { unit, since, today, holding });
   const note = shown.note.text !== undefined ? { lead: null, rest: shown.note.text } : { lead: shown.note.lead, rest: shown.note.rest, prefix: shown.note.prefix };
   let forecast = null;
   if (!lapsed) {
-    const view = forecastView({ goal, progress, source: null, weeklyRate, overall: overallRate(goal, current.average, lastDate, unit), lastDate, today, unit, pending });
+    const view = forecastView({ goal, progress, source: null, weeklyRate, overall: overallRate(goal, current.average, lastDate, unit), lastDate, today, unit, pending, holding });
     if (view.open && !view.lead.button) {
       const rate = view.rates[view.checked];
       forecast = {
@@ -156,7 +158,7 @@ const UNIT_NAMES = { kg: " in kg", lb: " in lb", st: "" };
 // Like the screen chart, it plots in the log's unit, with stones on a scale of
 // pounds, breaks the line where a day has no average, and dashes the pieces
 // lineParts calls thin. It leaves out each weigh-in, notes, weekends and the
-// forecast, and only the averages and the goal set the y axis.
+// forecast, and only the averages, the goal and its band set the y axis.
 // - `title`, the block's heading, and `caption`, the unit and dates beside it.
 // - `grid`: a line and a label for each step of the y axis.
 // - `dates`: the dates along the bottom, each with its gridline (`grid` null for none).
@@ -164,6 +166,8 @@ const UNIT_NAMES = { kg: " in kg", lb: " in lb", st: "" };
 //   day, as { thin, cx, cy }.
 // - `end`: the dot and value on the last weigh-in.
 // - `goal`: its line and label, or null without a goal.
+// - `range`: the band of a goal to stay around (see goalRange in chart.mjs),
+//   as { x, y, width, height }, or null for any other goal or none.
 // - `label`: the chart's accessible name, which says why the line is dashed,
 //   and `note`: the same in a few words for beside the heading, or "".
 export function printChartView(log, today) {
@@ -182,7 +186,11 @@ export function printChartView(log, today) {
   // The scale is in kg or pounds; `y` takes kg.
   const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
   const goal = Number.isFinite(log.goal?.weight) ? log.goal.weight : null;
-  const { bottom, top, step } = yDomain(shown.map(point => ({ average: point.average * scale, weight: null })), goal === null ? null : goal * scale, stones ? STONE_STEPS : null);
+  const band = goalRange(log.goal);
+  const { bottom, top, step } = yDomain([
+    ...shown.map(point => ({ average: point.average * scale, weight: null })),
+    ...band ? [{ average: band.low * scale, weight: band.high * scale }] : []
+  ], goal === null ? null : goal * scale, stones ? STONE_STEPS : null);
   const ticks = [];
   for (let tick = Math.ceil((bottom - 1e-8) / step) * step; tick <= top + 1e-8; tick += step) {
     ticks.push({ value: tick, text: stones ? stoneTick(tick) : String(Number(tick.toFixed(2))) });
@@ -223,6 +231,11 @@ export function printChartView(log, today) {
   const endY = y(last.average);
   const endDot = { cx: coord(x(last.day)), cy: coord(endY), label: { x: coord(x(last.day) + 11), y: coord(endY + 5), text: endText } };
   let goalLine = null;
+  let range = null;
+  if (band) {
+    const bandTop = coord(y(band.high));
+    range = { x: left, y: bandTop, width: coord(right - left), height: coord(coord(y(band.low)) - bandTop) };
+  }
   if (goal !== null) {
     const goalY = coord(y(goal)) + .5;
     const labelY = separateLabel(y(goal), endY, 17, CEILING - 6, floor + 6);
@@ -230,21 +243,22 @@ export function printChartView(log, today) {
   }
 
   const first = shown[0];
-  const range = (first.date.slice(0, 4) === lastDate.slice(0, 4) ? prettyDate(first.date) : fullDate(first.date)) + " through " + fullDate(lastDate);
+  const span = (first.date.slice(0, 4) === lastDate.slice(0, 4) ? prettyDate(first.date) : fullDate(first.date)) + " through " + fullDate(lastDate);
   const thin = parts.some(part => part.thin);
   const note = thin ? "Dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins or runs into a break." : "";
   return {
     viewBox: "0 0 " + width + " " + height,
     title: end - start + 1 >= PRINT_CHART_DAYS ? "Last " + PRINT_CHART_DAYS + " days" : "Since " + shortDate(first.date, today),
-    caption: "10-day average" + UNIT_NAMES[unit] + ", " + range,
+    caption: "10-day average" + UNIT_NAMES[unit] + ", " + span,
     grid,
     dates,
     pieces,
     points,
     end: endDot,
     goal: goalLine,
-    label: "10-day average, " + range + ", from " + formatWeight(first.average, unit) + " to " + formatWeight(last.average, unit) + "." +
-      (goal === null ? "" : " Goal " + formatWeight(goal, unit) + ".") +
+    range,
+    label: "10-day average, " + span + ", from " + formatWeight(first.average, unit) + " to " + formatWeight(last.average, unit) + "." +
+      (goal === null ? "" : " Goal " + formatWeight(goal, unit) + goalRangeWords(log.goal, unit) + ".") +
       (thin ? " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds a weigh-in’s average on the days after it." : ""),
     note
   };

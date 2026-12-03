@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, goalProgress, maxGoalRate, normalizeGoal, prettyDate } from "../dist/model.mjs";
+import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, maxGoalRate, normalizeGoal, prettyDate, toTenths } from "../dist/model.mjs";
 import { duration } from "../dist/words.mjs";
-import { expected, fastLossText, forecastView, progressView, signedRate } from "../dist/goal.mjs";
+import { HOLD_TENTHS, expected, fastLossText, forecastView, holdingOf, progressView, signedRate } from "../dist/goal.mjs";
 
 // The goal's views under the average: what progressView, fastLossText and
 // forecastView in goal.mjs say for each state of a goal, in each weight unit.
@@ -206,6 +206,150 @@ test("progressView's ticks follow a goal with fewer milestones", () => {
   assert.equal(view.track.fill, shown.overall);
 });
 
+// Once a goal with a choice has been reached: the views as holdingOf sets them.
+const AT = { stay: "at", stayRange: null };
+const AROUND = { stay: "around", stayRange: 1 };
+const BEYOND = { stay: "beyond", stayRange: null };
+// The weight `tenths` tenths of `unit` from `kg`, as shown.
+const offBy = (kg, tenths, unit) => fromTenths(toTenths(kg, unit) + tenths, unit);
+const held = (goal, average, unit, holding, since = null) => progressView(goalProgress(goal, average, unit), { unit, since, today: TODAY, holding });
+const note = (lead, rest) => ({ lead, rest, prefix: "" });
+
+test("holdingOf applies only to a goal with a choice that its average has reached since the start", () => {
+  const reading = (date, average) => ({ date, average });
+  const back = [reading("2026-10-01", 80), reading("2026-11-01", 69.8), reading("2026-11-20", 71.2)];
+  for (const unit of UNITS) {
+    assert.equal(holdingOf(null, back, unit), null);
+    assert.equal(holdingOf({ ...LOSE, stay: null }, back, unit), null);
+    assert.equal(holdingOf({ ...LOSE, stay: "at" }, back.slice(0, 1), unit), null);
+    // Reached and then drifted back still holds.
+    assert.deepEqual(holdingOf({ ...LOSE, stay: "at" }, back, unit), AT);
+    assert.deepEqual(holdingOf(normalizeGoal({ ...LOSE, stay: "around", stayRange: 1.5 }), back, unit), { stay: "around", stayRange: 1.5 });
+    assert.deepEqual(holdingOf({ ...LOSE, stay: "beyond" }, back, unit), BEYOND);
+    // Reached only before the goal's start.
+    assert.equal(holdingOf({ ...LOSE, startDate: "2026-11-10", stay: "at" }, back, unit), null);
+    // A goal to stay at its start weight holds from its start.
+    assert.deepEqual(holdingOf({ ...KEEP, stay: "at" }, [], unit), AT);
+  }
+});
+
+test("progressView without a choice, or before the goal is reached, says what it did before", () => {
+  for (const unit of UNITS) {
+    for (const [goal, average] of [[LOSE, 76.4], [LOSE, 70.3], [LOSE, 69], [GAIN, 85], [KEEP, 71.2]]) {
+      const shown = goalProgress(goal, average, unit);
+      assert.deepEqual(progressView(shown, { unit, since: "2026-11-19", today: TODAY, holding: null }), progressView(shown, { unit, since: "2026-11-19", today: TODAY }));
+    }
+  }
+  assert.equal(progressView(goalProgress(LOSE, 70.3, "kg"), { unit: "kg", since: null, today: TODAY, holding: null }).note.lead, "0.3 kg to go");
+});
+
+test("progressView, once a goal is reached, still waits on a weigh-in before it measures", () => {
+  for (const unit of UNITS) {
+    const view = held(LOSE, null, unit, AT);
+    assert.equal(view.pending, true);
+    assert.equal(view.note.text, "Log a weigh-in to see your progress toward " + formatWeight(70, unit) + ".");
+  }
+});
+
+test("progressView holds at a goal to stay at within 0.5 kg, or 1 lb, without the track", () => {
+  assert.deepEqual(held(LOSE, 70.5, "kg", AT), { shown: true, track: null, pending: false, note: note("Holding at your goal", " of 70.0 kg") });
+  assert.deepEqual(held(LOSE, 69.5, "kg", AT).note, note("Holding at your goal", " of 70.0 kg"));
+  assert.deepEqual(held(LOSE, 70.7, "kg", AT).note, note("0.7 kg above your goal", " of 70.0 kg"));
+  assert.deepEqual(held(LOSE, 69.4, "kg", AT).note, note("0.6 kg below your goal", " of 70.0 kg"));
+  // 70.4 kg shows as 155.2 lb, 0.9 lb over the goal's 154.3 lb, and 70.5 kg as 155.4 lb.
+  assert.deepEqual(held(LOSE, 70.4, "lb", AT).note, note("Holding at your goal", " of 154.3 lb"));
+  assert.deepEqual(held(LOSE, 70.5, "lb", AT).note, note("1.1 lb above your goal", " of 154.3 lb"));
+  assert.deepEqual(held(LOSE, 70.5, "st", AT).note, note("1.1 lb above your goal", " of 11 st 0.3 lb"));
+  for (const unit of UNITS) {
+    const edge = HOLD_TENTHS[unit];
+    assert.equal(edge, unit === "kg" ? 5 : 10);
+    for (const goal of [LOSE, GAIN, KEEP]) {
+      const target = goal.weight;
+      const of = " of " + formatWeight(target, unit);
+      const view = held(goal, offBy(target, edge, unit), unit, AT);
+      assert.equal(view.track, null);
+      assert.equal(view.pending, false);
+      assert.deepEqual(view.note, note("Holding at your goal", of));
+      assert.deepEqual(held(goal, offBy(target, -edge, unit), unit, AT).note, note("Holding at your goal", of));
+      assert.deepEqual(held(goal, target, unit, AT).note, note("Holding at your goal", of));
+      assert.deepEqual(held(goal, offBy(target, edge + 1, unit), unit, AT).note, note(formatAmount(fromTenths(edge + 1, unit), unit) + " above your goal", of));
+      assert.deepEqual(held(goal, offBy(target, -edge - 1, unit), unit, AT).note, note(formatAmount(fromTenths(edge + 1, unit), unit) + " below your goal", of));
+    }
+  }
+});
+
+test("progressView holds a goal to stay around within its range, and says how far outside it", () => {
+  assert.deepEqual(held(LOSE, 71, "kg", AROUND), { shown: true, track: null, pending: false, note: note("Within 1.0 kg of your goal", " of 70.0 kg") });
+  assert.deepEqual(held(LOSE, 69, "kg", AROUND).note, note("Within 1.0 kg of your goal", " of 70.0 kg"));
+  assert.deepEqual(held(LOSE, 71.6, "kg", AROUND).note, note("0.6 kg above your range", " around 70.0 kg"));
+  assert.deepEqual(held(LOSE, 68.7, "kg", AROUND).note, note("0.3 kg below your range", " around 70.0 kg"));
+  // The default range for pounds and stones, 0.91 kg, is 2.0 lb.
+  const pounds = { stay: "around", stayRange: 0.91 };
+  assert.deepEqual(held(LOSE, offBy(70, 20, "lb"), "lb", pounds).note, note("Within 2.0 lb of your goal", " of 154.3 lb"));
+  assert.deepEqual(held(LOSE, offBy(70, 21, "lb"), "lb", pounds).note, note("0.1 lb above your range", " around 154.3 lb"));
+  assert.deepEqual(held(LOSE, offBy(70, -25, "st"), "st", pounds).note, note("0.5 lb below your range", " around 11 st 0.3 lb"));
+  for (const unit of UNITS) {
+    const range = toTenths(AROUND.stayRange, unit);
+    for (const goal of [LOSE, GAIN, KEEP]) {
+      const target = goal.weight;
+      const within = note("Within " + formatAmount(AROUND.stayRange, unit) + " of your goal", " of " + formatWeight(target, unit));
+      assert.deepEqual(held(goal, offBy(target, range, unit), unit, AROUND).note, within);
+      assert.deepEqual(held(goal, offBy(target, -range, unit), unit, AROUND).note, within);
+      assert.deepEqual(held(goal, target, unit, AROUND).note, within);
+      assert.deepEqual(held(goal, offBy(target, range + 3, unit), unit, AROUND).note, note(formatAmount(fromTenths(3, unit), unit) + " above your range", " around " + formatWeight(target, unit)));
+      assert.deepEqual(held(goal, offBy(target, -range - 1, unit), unit, AROUND).note, note(formatAmount(fromTenths(1, unit), unit) + " below your range", " around " + formatWeight(target, unit)));
+      assert.equal(held(goal, offBy(target, range + 3, unit), unit, AROUND).track, null);
+    }
+  }
+});
+
+test("progressView holds a goal to stay past at or past it, and says how far back it is", () => {
+  assert.deepEqual(held(LOSE, 70, "kg", BEYOND), { shown: true, track: null, pending: false, note: note("At your goal", " of 70.0 kg") });
+  assert.deepEqual(held(LOSE, 66.2, "kg", BEYOND).note, note("Below your goal", " of 70.0 kg"));
+  assert.deepEqual(held(LOSE, 70.4, "kg", BEYOND).note, note("0.4 kg above your goal", " of 70.0 kg"));
+  // A gain goal mirrors it.
+  assert.deepEqual(held(GAIN, 90, "kg", BEYOND).note, note("At your goal", " of 90.0 kg"));
+  assert.deepEqual(held(GAIN, 92, "kg", BEYOND).note, note("Above your goal", " of 90.0 kg"));
+  assert.deepEqual(held(GAIN, 89.6, "kg", BEYOND).note, note("0.4 kg below your goal", " of 90.0 kg"));
+  for (const unit of UNITS) {
+    for (const [goal, sign, past] of [[LOSE, -1, "Below your goal"], [GAIN, 1, "Above your goal"]]) {
+      const of = " of " + formatWeight(goal.weight, unit);
+      assert.deepEqual(held(goal, goal.weight, unit, BEYOND).note, note("At your goal", of));
+      assert.deepEqual(held(goal, offBy(goal.weight, sign, unit), unit, BEYOND).note, note(past, of));
+      const back = held(goal, offBy(goal.weight, -sign, unit), unit, BEYOND);
+      assert.equal(back.track, null);
+      assert.deepEqual(back.note, note(formatAmount(fromTenths(1, unit), unit) + (sign < 0 ? " above" : " below") + " your goal", of));
+      // Even a long way back, it measures from the goal, without "to go".
+      assert.deepEqual(held(goal, offBy(goal.weight, -sign * 40, unit), unit, BEYOND).note, note(formatAmount(fromTenths(40, unit), unit) + (sign < 0 ? " above" : " below") + " your goal", of));
+    }
+  }
+  // A goal whose weights differ as stored but show as one weight holds at it.
+  const close = normalizeGoal({ weight: 70, startWeight: 70.02, startDate: "2026-10-01", stay: "beyond" });
+  assert.equal(close.stay, "beyond");
+  assert.equal(goalProgress(close, 70.6, "kg").direction, "maintain");
+  assert.deepEqual(held(close, 70.6, "kg", BEYOND).note, note("0.6 kg above your goal", " of 70.0 kg"));
+  assert.deepEqual(held(close, 70.3, "kg", BEYOND).note, note("Holding at your goal", " of 70.0 kg"));
+});
+
+test("progressView words a goal to keep by its choice in place of how far off it is", () => {
+  assert.deepEqual(held(KEEP, 70.3, "kg", AT).note, note("Holding at your goal", " of 70.0 kg"));
+  assert.deepEqual(held(KEEP, 71.2, "kg", AT).note, note("1.2 kg above your goal", " of 70.0 kg"));
+  assert.deepEqual(held(KEEP, 70.8, "kg", AROUND).note, note("Within 1.0 kg of your goal", " of 70.0 kg"));
+  assert.deepEqual(held(KEEP, 68.6, "kg", AROUND).note, note("0.4 kg below your range", " around 70.0 kg"));
+  // Without a choice, as before.
+  assert.deepEqual(held(KEEP, 71.2, "kg", null).note, note("1.2 kg above", " your goal of 70.0 kg"));
+});
+
+test("progressView starts a held goal's note with the last weigh-in's date when it isn't today", () => {
+  for (const unit of UNITS) {
+    for (const holding of [AT, AROUND, BEYOND]) {
+      assert.equal(held(LOSE, 70.9, unit, holding, "2026-11-19").note.prefix, "As of Nov 19 · ");
+      assert.equal(held(LOSE, 70.9, unit, holding, "2025-12-28").note.prefix, "As of " + prettyDate("2025-12-28", "full") + " · ");
+      assert.equal(held(LOSE, 70.9, unit, holding).note.prefix, "");
+    }
+  }
+});
+
 test("fastLossText names the goal's cap in the unit and the weeks it has held", () => {
   for (const unit of UNITS) {
     for (const startWeight of [80, 140]) {
@@ -238,6 +382,20 @@ test("forecastView is closed without a goal, for a goal to keep, once reached an
     assert.deepEqual(forecastView(forecastOf(unit, { progress: goalProgress(LOSE, 69, unit) })), { open: false });
     assert.deepEqual(forecastView(forecastOf(unit, { progress: goalProgress(LOSE, null, unit) })), { open: false });
     assert.equal(forecastView(forecastOf(unit)).open, true);
+  }
+});
+
+test("forecastView is closed once a goal with a choice has been reached, even back from it", () => {
+  for (const unit of UNITS) {
+    for (const holding of [AT, AROUND, BEYOND]) {
+      for (const average of [76.4, 70.3, 69]) {
+        assert.deepEqual(forecastView(forecastOf(unit, { average, holding, weeklyRate: MOVING_DOWN, overall: -0.4 })), { open: false });
+      }
+    }
+    // Without a choice it opens as before.
+    const open = forecastView(forecastOf(unit, { weeklyRate: MOVING_DOWN, overall: -0.4 }));
+    assert.equal(open.open, true);
+    assert.deepEqual(forecastView(forecastOf(unit, { weeklyRate: MOVING_DOWN, overall: -0.4, holding: null })), open);
   }
 });
 

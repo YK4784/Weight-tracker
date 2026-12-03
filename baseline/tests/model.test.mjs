@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CM_PER_IN, FORECAST_MAX_DAYS, KG_PER_LB, NOTE_MAX_LENGTH, averageChanges, bodyFat, bodyFatChange, bodyFatHistory, changeTarget, formatWaist, roundWaist, saveWaist, spokenWaist, validWaist, waistParts, formatAmount, formatWeight, fromTenths, heightParts, normalizeUnits, toTenths, weightParts, bmi, calculateRate, calculateTrend, cleanNote, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, maxGoalRate, monthlyReports, normalizeGoal, normalizeReminder, validTimeZone, normalizeState, noteLength, overallRate, recentRange, saveWeight, shiftDate, validDate } from "../dist/model.mjs";
+import { CM_PER_IN, FORECAST_MAX_DAYS, KG_PER_LB, NOTE_MAX_LENGTH, averageChanges, bodyFat, bodyFatChange, bodyFatHistory, changeTarget, formatWaist, roundWaist, saveWaist, GOAL_STAY_CHOICES, GOAL_STAY_DEFAULT_RANGE, GOAL_STAY_MAX_RANGE, GOAL_STAY_MIN_RANGE, spokenWaist, validWaist, waistParts, formatAmount, formatWeight, fromTenths, heightParts, normalizeUnits, toTenths, weightParts, bmi, calculateRate, calculateTrend, cleanNote, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, goalProgress, goalReachedOn, goalRateAllowed, goalRateLimit, groupByMonth, maxGoalRate, monthlyReports, normalizeGoal, normalizeReminder, validTimeZone, normalizeState, noteLength, overallRate, recentRange, saveWeight, shiftDate, validDate } from "../dist/model.mjs";
 import { PREFERENCE_KEYS, QUEUEABLE_OPS, applyOp, applyOps, normalizePreferences, preferencesChange, validPreference } from "../dist/model.mjs";
 import { CONSENT_VERSION, hasConsent, normalizeConsent, roundWeight } from "../dist/model.mjs";
 import { FORECAST_CHART_MAX_DAYS, NOISE_CORRELATION, RATE_INTERVAL_ERRORS, RATE_STEADY_BAND, weeklyTrendWords, forecastReach, forecastTrend, formatRange, spokenRange, tQuantile } from "../dist/model.mjs";
@@ -191,7 +191,7 @@ const goalOf = (startWeight, weight, milestones = 10, rate = null) => ({ weight,
 
 test("a goal survives normalizing, rounded like weights, and starts the log", () => {
   const state = normalizeState({ goal: { weight: 60.044, startDate: "2026-09-13", startWeight: 66.056, rate: 0.5004, milestones: 8 } });
-  assert.deepEqual(state.goal, { weight: 60.04, startDate: "2026-09-13", startWeight: 66.06, rate: 0.5, milestones: 8 });
+  assert.deepEqual(state.goal, { weight: 60.04, startDate: "2026-09-13", startWeight: 66.06, rate: 0.5, milestones: 8, stay: null, stayRange: null });
   assert.equal(state.started, true);
   assert.equal(normalizeState({}).goal, null);
   assert.equal(normalizeState({ started: false }).started, false);
@@ -203,6 +203,40 @@ test("an invalid goal is dropped, while a bad rate or milestone count falls back
   }
   for (const rate of [0, -0.5, 5.01, "0.5", NaN]) assert.equal(normalizeGoal(goalOf(66, 60, 10, rate)).rate, null, String(rate));
   for (const milestones of [0, 21, 2.5, "4", undefined]) assert.equal(normalizeGoal(goalOf(66, 60, milestones)).milestones, 10, String(milestones));
+});
+
+test("a goal keeps what happens once it's reached, with a range only for staying around it", () => {
+  const stayOf = (extra, unit) => {
+    const goal = normalizeGoal({ ...goalOf(66, 60), ...extra }, unit);
+    return { stay: goal.stay, stayRange: goal.stayRange };
+  };
+  // A goal saved before the choice has none, which keeps today's behaviour.
+  assert.deepEqual(stayOf({}), { stay: null, stayRange: null });
+  assert.deepEqual(stayOf({ stay: "at" }), { stay: "at", stayRange: null });
+  assert.deepEqual(stayOf({ stay: "beyond" }), { stay: "beyond", stayRange: null });
+  assert.deepEqual(stayOf({ stay: "around", stayRange: 1.504 }), { stay: "around", stayRange: 1.5 });
+  assert.deepEqual(stayOf({ stay: "around", stayRange: GOAL_STAY_MIN_RANGE }), { stay: "around", stayRange: .2 });
+  assert.deepEqual(stayOf({ stay: "around", stayRange: GOAL_STAY_MAX_RANGE }), { stay: "around", stayRange: 5 });
+  // A range goes only with "around".
+  for (const stay of ["at", "beyond", null, undefined]) assert.equal(stayOf({ stay, stayRange: 1.5 }).stayRange, null, String(stay));
+  // "around" without a range it can keep gets the default: 1.0 kg, or 2 lb for pounds and stones.
+  for (const stayRange of [undefined, null, 0, .19, .194, 5.01, 5.006, -1, "1", NaN, Infinity]) {
+    assert.equal(stayOf({ stay: "around", stayRange }).stayRange, 1, String(stayRange));
+    assert.equal(stayOf({ stay: "around", stayRange }, "lb").stayRange, .91, String(stayRange));
+    assert.equal(stayOf({ stay: "around", stayRange }, "st").stayRange, .91, String(stayRange));
+  }
+  assert.equal(roundWeight(2 * KG_PER_LB), GOAL_STAY_DEFAULT_RANGE.lb, "the default in pounds is 2 lb as stored");
+  // An unknown choice is none.
+  for (const stay of ["below", "AT", "", 1, true]) assert.deepEqual(stayOf({ stay, stayRange: 1 }), { stay: null, stayRange: null }, String(stay));
+  // A goal whose start is its target has no direction to stay beyond.
+  assert.equal(normalizeGoal({ ...goalOf(66, 66), stay: "beyond" }).stay, null);
+  assert.equal(normalizeGoal({ ...goalOf(66, 66.004), stay: "beyond" }).stay, null, "the same weight as stored");
+  assert.equal(normalizeGoal({ ...goalOf(66, 66), stay: "at" }).stay, "at");
+  assert.equal(normalizeGoal({ ...goalOf(60, 66), stay: "beyond" }).stay, "beyond", "a gain goal stays above");
+  assert.deepEqual(GOAL_STAY_CHOICES, ["at", "around", "beyond"]);
+  // The log's units pick the default range.
+  assert.equal(normalizeState({ units: { weight: "lb", height: "ft" }, goal: { ...goalOf(66, 60), stay: "around" } }).goal.stayRange, .91);
+  assert.equal(normalizeState({ goal: { ...goalOf(66, 60), stay: "around" } }).goal.stayRange, 1);
 });
 
 test("the fastest target rate is 1.5 kg a week or 1.5% of the start weight, whichever is lower", () => {
@@ -374,6 +408,75 @@ test("a goal equal to the start weight is about staying there", () => {
   assert.equal(progress.difference, 0.4);
   assert.equal(progress.next, null);
   assert.equal(progress.reached, false);
+});
+
+// Readings as calculateTrend gives them, by day from the first, with each
+// average as given: only `date` and `average` matter to goalReachedOn.
+const readingsOf = averages => averages.map((average, index) => ({ date: dateOf(first + index), average }));
+// A goal from `start` to `target` kg starting on day `startDay`.
+const goalFrom = (start, target, startDay = 0) => normalizeGoal({ weight: target, startWeight: start, startDate: dateOf(first + startDay) });
+
+test("goalReachedOn is null without a goal, or until the average reaches it", () => {
+  assert.equal(goalReachedOn(null, readingsOf([70]), "kg"), null);
+  assert.equal(goalReachedOn(goalFrom(80, 70), [], "kg"), null);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goalFrom(80, 70), readingsOf([79, 75, 71, 70.5, 72]), unit), null);
+  }
+});
+
+test("goalReachedOn gives the first weigh-in whose average reached the goal, even after it moved back", () => {
+  const readings = readingsOf([75, 71, 70, 69.5, 70.3, 71.2]);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goalFrom(80, 70), readings, unit), dateOf(first + 2));
+  }
+  // From the averages of real weigh-ins, through calculateTrend.
+  const entries = Array.from({ length: 26 }, (_, index) => entry(index, index < 5 ? 72 : index < 15 ? 66 : 76));
+  const trend = calculateTrend(entries, entries.at(-1).date);
+  const reachedAt = trend.readings.find(point => toTenths(point.average) <= 700);
+  assert.ok(reachedAt && toTenths(trend.readings.at(-1).average) > 700, "reached, then back above the goal");
+  assert.equal(reachedAt.date, dateOf(first + 7), "(72 × 5 + 66 × 3) / 8 = 69.75");
+  assert.equal(goalReachedOn(goalFrom(80, 70), trend.readings, "kg"), reachedAt.date);
+});
+
+test("goalReachedOn counts only weigh-ins on or after the goal's start date", () => {
+  const readings = readingsOf([69, 69.5, 71, 70.4, 70]);
+  // Reached before the start only.
+  assert.equal(goalReachedOn(goalFrom(80, 70, 2), readingsOf([69, 69.5, 71, 70.4]), "kg"), null);
+  assert.equal(goalReachedOn(goalFrom(80, 70, 2), readings, "kg"), dateOf(first + 4));
+  // On the start date counts.
+  assert.equal(goalReachedOn(goalFrom(80, 70, 1), readings, "kg"), dateOf(first + 1));
+});
+
+test("goalReachedOn counts a goal to stay at its start weight as reached from its start date", () => {
+  const goal = goalFrom(70, 70, 3);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goal, readingsOf([72, 73]), unit), goal.startDate);
+    assert.equal(goalReachedOn(goal, [], unit), goal.startDate);
+  }
+});
+
+test("goalReachedOn reaches a gain goal from below", () => {
+  const goal = goalFrom(60, 65);
+  assert.equal(goalReachedOn(goal, readingsOf([60, 63, 64.9, 65, 64]), "kg"), dateOf(first + 3));
+  assert.equal(goalReachedOn(goal, readingsOf([60, 66.2, 64]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goal, readingsOf([60, 63, 64.9]), "kg"), null);
+});
+
+test("goalReachedOn compares the average as shown, to 0.1 of the unit", () => {
+  const goal = goalFrom(80, 70);
+  for (const unit of ["kg", "lb", "st"]) {
+    const end = toTenths(70, unit);
+    // Less than half a tenth over the goal shows as the goal.
+    assert.equal(goalReachedOn(goal, readingsOf([75, fromTenths(end + 0.4, unit)]), unit), dateOf(first + 1), unit);
+    assert.equal(goalReachedOn(goal, readingsOf([75, fromTenths(end + 0.6, unit)]), unit), null, unit);
+  }
+  // 70.02 kg shows as 70.0 kg, at the goal, but as 154.4 lb, over its 154.3 lb.
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "lb"), null);
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "st"), null);
+  // A goal whose start and target show as one weight is one to stay at.
+  assert.equal(goalReachedOn(goalFrom(70.02, 70, 1), readingsOf([75, 75]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goalFrom(70.02, 70, 1), readingsOf([75, 75]), "lb"), null);
 });
 
 test("progress waits for an average, and needs a goal", () => {
@@ -1299,8 +1402,11 @@ test("each change that can wait applies as the server applies it", () => {
   assert.equal(waisted.sex, "female");
   assert.deepEqual(applyOp(waisted, { op: "delete-waist", date: "2026-11-20" }).waists, [{ date: "2026-11-21", waist: 88.5 }]);
   assert.equal(applyOp(waisted, { op: "delete-waist", date: "2026-11-20" }).sex, "female");
-  const goal = { weight: 78, startDate: "2026-11-21", startWeight: 84.4, rate: null, milestones: 5 };
+  const goal = { weight: 78, startDate: "2026-11-21", startWeight: 84.4, rate: null, milestones: 5, stay: "around", stayRange: 1.5 };
   assert.deepEqual(applyOp(log, { op: "set-goal", goal }).goal, goal);
+  // A goal sent without the choice, as an app from before it sends one, has none.
+  const { stay, stayRange, ...older } = goal;
+  assert.deepEqual(applyOp(applyOp(log, { op: "set-goal", goal }), { op: "set-goal", goal: older }).goal, { ...older, stay: null, stayRange: null });
   assert.equal(applyOp(log, { op: "clear-goal" }).goal, null);
   assert.deepEqual(applyOp(log, { op: "set-units", units: { weight: "st", height: "ft" } }).units, { weight: "st", height: "ft" });
   // Preferences merge: the keys sent change and the rest stay.
@@ -1799,7 +1905,7 @@ test("undoing a deletion saves again exactly what was deleted", async () => {
   assert.equal(stones, 84.91);
   const before = normalizeState({
     started: true, sex: "female", height: 165,
-    goal: { weight: 70.5, startDate: "2026-09-01", startWeight: 84.37, rate: 0.47, milestones: 7 },
+    goal: { weight: 70.5, startDate: "2026-09-01", startWeight: 84.37, rate: 0.47, milestones: 7, stay: "around", stayRange: 1.37 },
     entries: [{ date: "2026-11-21", weight: 85.12, note: null }, { date: "2026-11-22", weight: stones, note: "after travel" }, { date: "2026-11-23", weight: 84.6, note: null }],
     waists: [{ date: "2026-11-01", waist: 86.61 }, { date: "2026-11-15", waist: 85.09 }]
   });
@@ -1820,9 +1926,10 @@ test("undoing a deletion saves again exactly what was deleted", async () => {
   assert.deepEqual(waist.inverse, { op: "save-waist", date: "2026-11-01", waist: 86.61, sex: "female" });
   assert.deepEqual(waist.restored, before);
 
-  // A goal comes back whole: weight, start date, start weight, rate and milestones.
+  // A goal comes back whole: weight, start date, start weight, rate, milestones
+  // and what happens once it's reached.
   const goal = undo({ op: "clear-goal" });
-  assert.deepEqual(goal.inverse, { op: "set-goal", goal: { weight: 70.5, startDate: "2026-09-01", startWeight: 84.37, rate: 0.47, milestones: 7 } });
+  assert.deepEqual(goal.inverse, { op: "set-goal", goal: { weight: 70.5, startDate: "2026-09-01", startWeight: 84.37, rate: 0.47, milestones: 7, stay: "around", stayRange: 1.37 } });
   assert.deepEqual(goal.restored, before);
   // A goal without a target rate keeps none.
   const noRate = normalizeState({ ...before, goal: { ...before.goal, rate: null } });

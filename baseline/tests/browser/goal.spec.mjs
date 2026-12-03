@@ -1,4 +1,5 @@
-import { KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, fromTenths, goalProgress, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, toTenths, weightParts } from "../../dist/model.mjs";
+import { yDomain } from "../../dist/chart.mjs";
+import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, spokenWeight, toTenths, weightParts } from "../../dist/model.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The goal: setting it in the goal dialog, its progress under the average, the
@@ -151,7 +152,8 @@ test.describe("setting a goal", () => {
     await page.locator("#goal-rate").fill("0.5");
     await page.locator("#goal-milestones").fill("4");
 
-    const goal = normalizeGoal({ weight: 75, startDate: start, startWeight: Number(startShown), rate: 0.5, milestones: 4 });
+    // A new goal opens on staying around it, within the default range.
+    const goal = normalizeGoal({ weight: 75, startDate: start, startWeight: Number(startShown), rate: 0.5, milestones: 4, stay: "around", stayRange: GOAL_STAY_DEFAULT_RANGE.kg });
     const plan = goalProgress(goal, goal.startWeight);
     const tenths = Math.abs(toTenths(plan.goal) - toTenths(plan.start));
     const count = plan.milestones.length;
@@ -243,6 +245,66 @@ test.describe("progress toward the goal", () => {
   });
 });
 
+test.describe("once the goal is reached", () => {
+  // 41 days down from 76 kg to 70 kg, below the goal of 72 kg from 24 days
+  // ago, then back up at `drift` kg for the last 12 days, so today's 10-day
+  // average is `drift`.
+  const heldLog = (drift, goal, unit = "kg") => logOf(i => i >= 25 ? 76 - (40 - i) * 0.3 : i >= 12 ? 70 : drift, {
+    days: 40, unit, goal: { weight: 72, startDate: dateBefore(40), startWeight: 76, rate: 0.5, milestones: 4, stayRange: null, ...goal }
+  });
+
+  async function expectHeld(page, store, log, text) {
+    const { entries, goal, average, progress } = seen(log);
+    expect(goalReachedOn(goal, calculateTrend(entries, TODAY).readings, log.units.weight)).not.toBe(null);
+    expect(progress.reached).toBe(false);
+    expect(average).toBeGreaterThan(goal.weight);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#goal-progress")).toBeVisible();
+    await expect(page.locator("#progress-note")).toHaveText(text(progress));
+    await expect(page.locator("#progress-note strong")).toHaveCount(1);
+    await expect(page.locator("#progress-track")).toBeHidden();
+    await expect(page.locator("#forecast")).toBeHidden();
+  }
+
+  test("staying at it: holding within 0.5 kg, and how far off past that, without the bar or the forecast", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(72.3, { stay: "at" }), ({ goal }) => "Holding at your goal of " + formatWeight(goal));
+  });
+
+  test("staying at it, further off than 0.5 kg: how far above the goal", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "at" }), ({ goal, difference }) => formatAmount(difference) + " above your goal of " + formatWeight(goal));
+  });
+
+  test("staying around it: within the range, and how far past its edge outside it", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "around", stayRange: 1.5 }), ({ goal }) => "Within " + formatAmount(1.5) + " of your goal of " + formatWeight(goal));
+    const outside = heldLog(73.1, { stay: "around", stayRange: 0.8 });
+    const { progress } = seen(outside);
+    const edge = fromTenths(toTenths(progress.difference) - toTenths(0.8));
+    await expectHeld(page, store, outside, ({ goal }) => formatAmount(edge) + " above your range around " + formatWeight(goal));
+  });
+
+  test("staying below it: how far back above the goal", async ({ page, store }) => {
+    await expectHeld(page, store, heldLog(73.1, { stay: "beyond" }), ({ goal, difference }) => formatAmount(difference) + " above your goal of " + formatWeight(goal));
+  });
+
+  test("in pounds, the hold and its tolerance of 1 lb are in pounds", async ({ page, store }) => {
+    // 72.3 kg is 0.7 lb over the goal's 158.7 lb: within 1 lb.
+    await expectHeld(page, store, heldLog(72.3, { stay: "at" }, "lb"), ({ goal }) => "Holding at your goal of " + formatWeight(goal, "lb"));
+  });
+
+  test("a goal without a choice still says how far there is to go, with the forecast", async ({ page, store }) => {
+    const log = heldLog(73.1, { stay: null });
+    const { entries, goal, progress } = seen(log);
+    expect(goalReachedOn(goal, calculateTrend(entries, TODAY).readings, "kg")).not.toBe(null);
+    store.seed(USER_ID, log);
+    await openOverview(page);
+    await expect(page.locator("#progress-note")).toHaveText(new RegExp("^" + escape(formatAmount(progress.toGo)) + " to go"));
+    await expect(page.locator("#progress-note")).toHaveText(numbersOnly(progressNumbers(progress)));
+    await expect(page.locator("#progress-track")).toBeVisible();
+    await expect(page.locator("#forecast")).toBeVisible();
+  });
+});
+
 test.describe("the target rate's cap", () => {
   const log = logOf(MOVING);
 
@@ -324,6 +386,208 @@ test.describe("the target rate's cap", () => {
     await expect(page.locator("#goal-weight")).toHaveValue("160.5");
     await expect(page.locator("#goal-rate")).toHaveValue("1.25");
     await expect(page.locator("#goal-start-weight")).toHaveValue(startTyped);
+  });
+});
+
+test.describe("what happens once the goal is reached", () => {
+  // Fills a weight field, and its pounds field for stones, with `kg` as shown in `unit`.
+  async function fillWeight(page, id, kg, unit) {
+    const [main, pounds] = figures(kg, unit);
+    await page.locator("#" + id).fill(main);
+    if (unit === "st") await page.locator("#" + id + "-lb").fill(pounds);
+  }
+  const stayInput = (page, stay) => page.locator(`#goal-form [name="stay"][value="${stay}"]`);
+  const range = page => page.locator("#goal-stay-range");
+  const preview = page => page.locator("#goal-preview");
+  // The preview ends with `sentence`.
+  const endsWith = sentence => new RegExp(" " + escape(sentence) + "$");
+
+  async function openGoal(page) {
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+  }
+
+  async function save(page) {
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+  }
+
+  // The dialog shows `stay` chosen, with the range field only for "around".
+  async function expectChosen(page, stay, rangeShown) {
+    for (const choice of ["at", "around", "beyond"]) {
+      if (choice === stay) await expect(stayInput(page, choice)).toBeChecked();
+      else await expect(stayInput(page, choice)).not.toBeChecked();
+    }
+    if (stay === "around") {
+      await expect(page.locator("#goal-stay-range-field")).toBeVisible();
+      await expect(range(page)).toHaveValue(rangeShown);
+    } else {
+      await expect(page.locator("#goal-stay-range-field")).toBeHidden();
+    }
+  }
+
+  for (const unit of ["kg", "lb", "st"]) {
+    test(`in ${unit}, each choice saves, reopens as saved, and ends the preview`, async ({ page, store, changes }) => {
+      store.seed(USER_ID, logOf(MOVING, { unit }));
+      await openOverview(page);
+      await openGoal(page);
+      const target = 75;
+      const shownTarget = formatWeight(target, unit);
+      const rangeUnit = unit === "kg" ? "kg" : "lb";
+      const defaultRange = GOAL_STAY_DEFAULT_RANGE[unit];
+      // A new goal opens on staying around it, within 1.0 kg or 2.0 lb.
+      await expectChosen(page, "around", unit === "kg" ? "1.0" : "2.0");
+      await expect(page.locator("#goal-stay-range-unit")).toHaveText(rangeUnit);
+      await expect(page.locator("#goal-stay legend")).toHaveText("Once you reach it");
+      await expect(page.locator("#goal-stay label")).toHaveText(["Stay at it", "Stay around it", "Stay below it"]);
+      await fillWeight(page, "goal-weight", target, unit);
+      await expect(preview(page)).toHaveText(endsWith("Then stay within " + formatAmount(defaultRange, unit) + " of " + shownTarget + "."));
+
+      // Around, with a range of its own.
+      const typed = unit === "kg" ? "1.5" : "3.0";
+      const rangeKg = roundWeight(Number(typed) * (unit === "kg" ? 1 : KG_PER_LB));
+      await range(page).fill(typed);
+      await expect(preview(page)).toHaveText(endsWith("Then stay within " + formatAmount(rangeKg, unit) + " of " + shownTarget + "."));
+      await save(page);
+      await expect.poll(() => setGoals(changes).length).toBe(1);
+      expect(setGoals(changes)[0].goal).toMatchObject({ stay: "around", stayRange: rangeKg });
+      expect((await store.run(USER_ID)).log.goal).toMatchObject({ stay: "around", stayRange: rangeKg });
+      await openGoal(page);
+      await expectChosen(page, "around", typed);
+
+      // Below it, which needs no range.
+      await stayInput(page, "beyond").check();
+      await expectChosen(page, "beyond");
+      await expect(preview(page)).toHaveText(endsWith("Then stay below " + shownTarget + "."));
+      await save(page);
+      await expect.poll(() => setGoals(changes).length).toBe(2);
+      expect(setGoals(changes)[1].goal).toMatchObject({ stay: "beyond", stayRange: null });
+      await openGoal(page);
+      await expectChosen(page, "beyond");
+      await expect(page.locator("#goal-stay-beyond")).toHaveText("Stay below it");
+
+      // At it, which also survives a reload.
+      await stayInput(page, "at").check();
+      await expect(preview(page)).toHaveText(endsWith("Then stay at " + shownTarget + "."));
+      await save(page);
+      await expect.poll(() => setGoals(changes).length).toBe(3);
+      expect(setGoals(changes)[2].goal).toMatchObject({ stay: "at", stayRange: null });
+      expect((await store.run(USER_ID)).log.goal).toMatchObject({ stay: "at", stayRange: null });
+      await page.reload();
+      await expect(page.locator("#hero")).toBeVisible();
+      await openGoal(page);
+      await expectChosen(page, "at");
+      // The range field keeps the default ready for "Stay around it".
+      await stayInput(page, "around").check();
+      await expectChosen(page, "around", unit === "kg" ? "1.0" : "2.0");
+    });
+  }
+
+  test("the third choice follows the direction typed, and a goal to stay at its start weight has none", async ({ page, store }) => {
+    store.seed(USER_ID, logOf(MOVING));
+    await openOverview(page);
+    await openGoal(page);
+    const start = Number(await page.locator("#goal-start-weight").inputValue());
+    const beyond = page.locator("#goal-stay-beyond");
+    await page.locator("#goal-weight").fill(String(start + 5));
+    await expect(beyond).toHaveText("Stay above it");
+    await stayInput(page, "beyond").check();
+    await expect(preview(page)).toHaveText(endsWith("Then stay above " + formatWeight(start + 5) + "."));
+    await page.locator("#goal-weight").fill(String(start - 5));
+    await expect(beyond).toHaveText("Stay below it");
+    await expect(stayInput(page, "beyond")).toBeChecked();
+    // The same weight as the start: no third choice, and "Stay at it" in its place.
+    await page.locator("#goal-weight").fill(String(start));
+    await expect(beyond).toBeHidden();
+    await expectChosen(page, "at");
+    await expect(preview(page)).toHaveText("Stay at " + formatWeight(start) + ".");
+    await stayInput(page, "around").check();
+    await expect(preview(page)).toHaveText("Stay within 1.0 kg of " + formatWeight(start) + ".");
+    // Back to a loss, the third choice returns, not chosen.
+    await page.locator("#goal-weight").fill(String(start - 5));
+    await expect(beyond).toBeVisible();
+    await expectChosen(page, "around", "1.0");
+  });
+
+  test("the range must be 0.2 to 5 kg, or 0.5 to 11 lb, and only while staying around the goal", async ({ page, store, sent }) => {
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb" }));
+    await openOverview(page);
+    await openGoal(page);
+    await page.locator("#goal-weight").fill("165");
+    for (const [typed, valid] of [["0.4", false], ["0.5", true], ["11", true], ["11.1", false], ["", false]]) {
+      await range(page).fill(typed);
+      expect(await range(page).evaluate(input => input.validity.valid), typed).toBe(valid);
+    }
+    // An empty range keeps the goal from saving while it's needed, and doesn't matter otherwise.
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    expect(sent).not.toContain("set-goal");
+    await stayInput(page, "at").check();
+    await save(page);
+    await expect.poll(() => sent.filter(op => op === "set-goal").length).toBe(1);
+  });
+
+  test("weights that show the same in kg but differ as stored keep a saved \"Stay below it\"", async ({ page, store, changes }) => {
+    // 165.4 lb and 165.3 lb, saved in pounds: 75.02 and 74.98 kg, both 75.0 kg on screen.
+    const goal = { weight: 74.98, startDate: dateBefore(28), startWeight: 75.02, rate: null, milestones: 1, stay: "beyond", stayRange: null };
+    store.seed(USER_ID, logOf(MOVING, { goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "beyond");
+    await expect(page.locator("#goal-stay-beyond")).toHaveText("Stay below it");
+    // Both weights show the same, so the preview gives only the choice.
+    await expect(preview(page)).toHaveText("Stay below " + formatWeight(74.98) + ".");
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ weight: 74.98, startWeight: 75.02, stay: "beyond" });
+  });
+
+  test("a unit changed in another tab while the dialog is open converts the range and its limit", async ({ page, store, changes }) => {
+    // 0.23 kg shows as 0.5 lb, and as 0.2 kg once the unit is kg.
+    const goal = { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6, stay: "around", stayRange: 0.23 };
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb", goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "around", "0.5");
+    await store.run(USER_ID, { op: "set-units", units: { weight: "kg", height: "cm" } });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.locator("#goal-stay-range-unit")).toHaveText("kg");
+    await expect(range(page)).toHaveValue("0.2");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(true);
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ stay: "around", stayRange: 0.23 });
+  });
+
+  test("a range of 0.2 kg, saved in kg, shows as 0.4 lb in pounds and saves unchanged", async ({ page, store, changes }) => {
+    const goal = { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6, stay: "around", stayRange: 0.2 };
+    store.seed(USER_ID, logOf(MOVING, { unit: "lb", goal }));
+    await openOverview(page);
+    await openGoal(page);
+    await expectChosen(page, "around", "0.4");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(true);
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toMatchObject({ stay: "around", stayRange: 0.2 });
+    // A range typed below 0.5 lb that isn't the saved one is still turned down.
+    await openGoal(page);
+    await range(page).fill("0.3");
+    expect(await range(page).evaluate(input => input.validity.valid)).toBe(false);
+  });
+
+  test("a goal saved before the choice shows as before, and opens on staying around it", async ({ page, store, changes }) => {
+    const log = logOf(MOVING, { goal: { weight: 74, startDate: dateBefore(28), startWeight: 83, rate: 0.5, milestones: 6 } });
+    store.seed(USER_ID, log);
+    expect((await store.run(USER_ID)).log.goal.stay).toBe(null);
+    await openOverview(page);
+    const { goal, progress } = seen(log);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(goal.weight)));
+    await expect(page.locator("#progress-note")).toHaveText(numbersOnly(progressNumbers(progress)));
+    await openGoal(page);
+    await expectChosen(page, "around", "1.0");
+    await save(page);
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(setGoals(changes)[0].goal).toEqual({ ...goal, stay: "around", stayRange: 1 });
   });
 });
 
@@ -448,4 +712,171 @@ test("changing the weight unit redraws the goal, its progress and its forecast, 
   await expectRows(page, forecastGoal(progress, -goal.rate, lastDate, TODAY), progress, "st");
   expect(sent.filter(op => op === "set-units")).toHaveLength(2);
   expect(sent).not.toContain("set-goal");
+});
+
+test.describe("the goal's range on the chart", () => {
+  // A goal of 70 kg to stay within 1 kg of, under a log of 30 days between
+  // 74 and 75.5 kg: the goal's line alone would leave 69 kg off the chart.
+  const GOAL = { weight: 70, startDate: dateBefore(30), startWeight: 76, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 };
+  const rangeLog = (unit = "kg", goal = {}) => logOf(i => 74 + i * 0.05, { unit, goal: { ...GOAL, ...goal } });
+  const band = page => page.locator("#trend-chart .goal-range");
+  const key = page => page.locator("#legend-goal-range");
+
+  // Where the chart puts weights: a weight in kg to its y in px, read back from
+  // the gridlines and their labels, which are in the unit shown, with stones
+  // labelled in stones and pounds on a scale of pounds. Also the plot's top
+  // and bottom, from a date's gridline.
+  async function chartAxes(page, unit) {
+    const { grid, plot } = await page.locator("#trend-chart").evaluate(svg => ({
+      grid: [...svg.querySelectorAll("line.grid")].map(line => [Number(line.getAttribute("y1")), line.nextElementSibling.textContent]),
+      plot: (line => ({ top: Number(line.getAttribute("y1")), floor: Number(line.getAttribute("y2")) }))(svg.querySelector("line.grid-v"))
+    }));
+    const valueOf = label => {
+      if (unit !== "st") return Number(label);
+      const [, stones, pounds = "0"] = label.match(/^(\d+) st(?: ([\d.]+))?$/);
+      return Number(stones) * 14 + Number(pounds);
+    };
+    const [[y1, label1], [y2, label2]] = [grid[0], grid.at(-1)];
+    const [v1, v2] = [valueOf(label1), valueOf(label2)];
+    const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+    // Gridlines sit half a pixel down, on the pixel grid.
+    const y = kg => y1 - .5 + (kg * scale - v1) * (y2 - y1) / (v2 - v1);
+    return { y, ...plot };
+  }
+
+  // The band's top and bottom, in px.
+  const bandEdges = async page => {
+    const [top, height] = await Promise.all(["y", "height"].map(name => band(page).getAttribute(name).then(Number)));
+    return { top, bottom: top + height };
+  };
+
+  for (const unit of ["kg", "lb", "st"]) {
+    test(`in ${unit}, a goal to stay around has a band from 69 to 71 kg under its line, which the y axis takes in, and the chart's name says it`, async ({ page, store }) => {
+      // The data and the goal alone put the bottom of the axis above 69 kg.
+      const { entries } = normalizeState(rangeLog(unit));
+      const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+      const days = calculateTrend(entries, TODAY).days;
+      expect(yDomain(days.map(p => ({ average: p.average * scale, weight: p.weight === null ? null : p.weight * scale })), 70 * scale).bottom).toBeGreaterThan(69 * scale);
+      store.seed(USER_ID, rangeLog(unit));
+      await openOverview(page);
+      await expect(band(page)).toHaveCount(1);
+      await expect(key(page)).toBeVisible();
+      await expect(key(page)).toHaveText("Goal range");
+      const { y, top, floor } = await chartAxes(page, unit);
+      const edges = await bandEdges(page);
+      expect(Math.abs(edges.top - y(71))).toBeLessThan(.1);
+      expect(Math.abs(edges.bottom - y(69))).toBeLessThan(.1);
+      // The whole band is inside the plot.
+      expect(edges.top).toBeGreaterThanOrEqual(top);
+      expect(edges.bottom).toBeLessThanOrEqual(floor);
+      // Across the plot, as the goal's line is.
+      const goalLine = page.locator("#trend-chart line.goal");
+      expect(Number(await band(page).getAttribute("x"))).toBeCloseTo(Number(await goalLine.getAttribute("x1")), 1);
+      expect(Number(await band(page).getAttribute("x")) + Number(await band(page).getAttribute("width"))).toBeCloseTo(Number(await goalLine.getAttribute("x2")), 1);
+      // Under the goal's line, the weigh-ins and the average.
+      const order = await page.locator("#trend-chart").evaluate(svg => {
+        const at = selector => [...svg.children].indexOf(svg.querySelector(selector));
+        return { band: at(".goal-range"), goal: at(".goal"), dot: at(".dot"), average: at(".avg, .avg-thin") };
+      });
+      expect(order.band).toBeGreaterThanOrEqual(0);
+      expect(order.band).toBeLessThan(order.goal);
+      expect(order.goal).toBeLessThan(order.dot);
+      expect(order.dot).toBeLessThan(order.average);
+      await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(" Goal " + spokenWeight(70, unit) + ", staying within " + formatAmount(1, unit) + " of it.")));
+    });
+  }
+
+  test("only a goal to stay around has a band and its key: not staying at it, below it, without a choice or without a goal", async ({ page, store }) => {
+    for (const stay of ["at", "beyond", null]) {
+      store.seed(USER_ID, rangeLog("kg", { stay, stayRange: null }));
+      await openOverview(page);
+      await expect(page.locator("#trend-chart line.goal")).toHaveCount(1);
+      await expect(band(page)).toHaveCount(0);
+      await expect(key(page)).toBeHidden();
+      await expect(page.locator("#legend-goal")).toBeVisible();
+      const name = await page.locator("#trend-chart").getAttribute("aria-label");
+      expect(name).toContain(" Goal " + spokenWeight(70) + ".");
+      expect(name).not.toContain("staying within");
+    }
+    store.seed(USER_ID, { ...rangeLog(), goal: null });
+    await openOverview(page);
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+  });
+
+  test("the band and its key go when the goal changes to staying at it, come back with staying around it, and go with the goal", async ({ page, store }) => {
+    store.seed(USER_ID, rangeLog());
+    await openOverview(page);
+    await expect(band(page)).toHaveCount(1);
+    await page.locator("#goal-label").click();
+    await page.locator('#goal-form [name="stay"][value="at"]').check();
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    await page.locator("#goal-label").click();
+    await page.locator('#goal-form [name="stay"][value="around"]').check();
+    await page.locator("#goal-stay-range").fill("2.0");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(band(page)).toHaveCount(1);
+    await expect(key(page)).toBeVisible();
+    const { y } = await chartAxes(page, "kg");
+    const edges = await bandEdges(page);
+    expect(Math.abs(edges.top - y(72))).toBeLessThan(.1);
+    expect(Math.abs(edges.bottom - y(68))).toBeLessThan(.1);
+    await page.locator("#goal-label").click();
+    await page.locator("#clear-goal").click();
+    await page.locator("#confirm-clear-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(page.locator("#legend-goal")).toBeHidden();
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+  });
+
+  test("changing the weight unit keeps the band on the same weights", async ({ page, store }) => {
+    store.seed(USER_ID, rangeLog());
+    await openOverview(page);
+    for (const unit of ["lb", "st", "kg"]) {
+      await page.goto("/#settings");
+      await expect(page.locator("#settings-view")).toBeVisible();
+      await page.locator(`#settings-weight-units [data-unit="${unit}"]`).click();
+      await expect(page.locator(`#settings-weight-units [data-unit="${unit}"]`)).toHaveAttribute("aria-pressed", "true");
+      await page.goto("/#overview");
+      await expect(band(page)).toHaveCount(1);
+      await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(", staying within " + formatAmount(1, unit) + " of it.")));
+      const { y } = await chartAxes(page, unit);
+      const edges = await bandEdges(page);
+      expect(Math.abs(edges.top - y(71))).toBeLessThan(.1);
+      expect(Math.abs(edges.bottom - y(69))).toBeLessThan(.1);
+    }
+  });
+
+  for (const theme of ["light", "dark"]) {
+    test(`with the forecast on, in the ${theme} theme, the forecast's band and the goal's range both show, in different fills`, async ({ page, store }) => {
+      await page.addInitScript(value => {
+        try { localStorage.setItem("baseline.theme.v1", value); } catch { /* The theme check then fails. */ }
+      }, theme);
+      // Weigh-ins through yesterday, coming down, so there's a forecast.
+      store.seed(USER_ID, logOf(i => 72 + i * 0.1 + (i % 3 === 0 ? 0.3 : 0), { today: false, goal: { ...GOAL, weight: 71 } }));
+      await openOverview(page);
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
+      await page.locator("#forecast-toggle").click();
+      await expect(page.locator("#trend-chart .band")).toHaveCount(1);
+      await expect(band(page)).toHaveCount(1);
+      await expect(page.locator("#legend-forecast")).toBeVisible();
+      await expect(key(page)).toBeVisible();
+      const fills = await page.locator("#trend-chart").evaluate(svg => {
+        const fill = selector => getComputedStyle(svg.querySelector(selector)).fill;
+        const at = selector => [...svg.children].indexOf(svg.querySelector(selector));
+        return { band: fill(".goal-range"), forecast: fill(".band"), bandAt: at(".goal-range"), forecastAt: at(".band") };
+      });
+      expect(fills.band).not.toBe(fills.forecast);
+      expect(fills.band).not.toBe("none");
+      // Under the forecast's band.
+      expect(fills.bandAt).toBeLessThan(fills.forecastAt);
+      const keys = await page.evaluate(() => [".key-goal-range", ".key-forecast"].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor));
+      expect(keys[0]).not.toBe(keys[1]);
+    });
+  }
 });

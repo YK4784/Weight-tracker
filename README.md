@@ -9,6 +9,7 @@ It's an installable web app that works offline and keeps one log in sync across 
 ## Features
 
 - **A daily log** in kilograms, pounds, or stones and pounds, with a note per day. If a weight looks mistyped, Baseline asks before saving it and names the likely cause: a unit mix-up or a slipped decimal point.
+- **Finding notes** in the weight log: search them, ignoring case and accents, or list only the weigh-ins with a note.
 - **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
 - **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace.
@@ -37,7 +38,7 @@ Everything below is calculated in the browser by `baseline/dist/model.mjs` from 
 
 **The forecast.** On request, a dotted line carries the average forward at the weekly trend for up to 12 weeks. If the trend holds, the average should land inside the band around it 8 times in 10. In simulated logs, the band held the real average 79–83% of the time.
 
-**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date.
+**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date. A goal also stores what happens once it's reached: stay at it, stay within a range of it, or stay below it (above, for a gain goal). Once the average has reached the goal, the overview and the printed summary say where it is against that choice, such as "Holding at your goal of 70.0 kg" or "0.6 kg above your range around 70.0 kg", in place of how far there is to go, and leave out the bar and the forecast. A goal to stay around it also shows its range on the weight chart and the printed chart, as a light band from the bottom of the range to the top, behind the goal's dashed line.
 
 **Body fat.** This uses the formula in Army Directive 2023-11 (equations in ALARACT 046/2023): a waist measured at the navel, and the 10-day average on the day it was measured.
 
@@ -70,7 +71,7 @@ baseline/
     app.mjs                Views, events and the sync loop
     model.mjs              Every calculation, and the checks on what's typed
     goal.mjs               What the goal's progress, forecast and fast-loss note say
-    log-views.mjs          What the weight log table and the monthly and weekly summaries show
+    log-views.mjs          What the weight log table, its note search, and the monthly and weekly summaries show
     print.mjs              What the printed summary says
     chart.mjs              The weight and body fat charts, in SVG
     importers.mjs          Import formats, run off the page in import-worker.mjs

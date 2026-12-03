@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -7,8 +7,8 @@ import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildR
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
-import { fastLossText, forecastView, progressView } from "./goal.mjs";
-import { WEEK_ROWS, dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
+import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
+import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -67,6 +67,7 @@ let range = "30";
 // until Show forecast is pressed.
 let trendForecast = false;
 let page = 0;
+let noteFilter = { notesOnly: false, query: "" }; // Finding notes on the log's Entries tab. It stays until sign-out.
 let editingDate = null;
 let autoFill = true; // The log form shows the weigh-in on its date until the user types in it.
 let entryEdits = 0; // Counts what's typed into the log form, so a save that's answered later doesn't refill it.
@@ -78,7 +79,7 @@ let worker = null; // The service worker's registration, which receives reminder
 let deviceEndpoint = null; // This device's push subscription, if it has one.
 
 // Where focus goes when the entries or the waist measurements have no row to take it.
-const entriesFallback = () => [$("table-empty"), $("main")];
+const entriesFallback = () => [$("table-empty"), $("note-filter-clear"), $("note-search"), $("main")];
 const waistFallback = () => [...$("body-fat").querySelectorAll("[data-waist]"), $("main")];
 // The goal's controls, for focus once the button that opened the goal dialog
 // has gone, as Edit goal goes with the forecast.
@@ -537,11 +538,12 @@ function writeLine(element, lead, rest = "") {
 // starts with that weigh-in's date when it isn't today. After a break, the bar
 // stays where the last average left it, in grey. `progress` stays today's,
 // which then has none, so the forecast stays hidden and the next weigh-in
-// isn't counted as reaching milestones (see celebrate). The words come from
-// progressView in goal.mjs.
+// isn't counted as reaching milestones (see celebrate). Once a goal with a
+// choice of what happens then has been reached, the note speaks to that choice
+// (holdingOf). The words come from progressView in goal.mjs.
 function showProgress() {
   const stale = status.kind === "lapsed";
-  const view = progressView(stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress, { unit: unit(), since: asOf(), today });
+  const view = progressView(stale ? goalProgress(state.goal, status.lastAverage, unit()) : progress, { unit: unit(), since: asOf(), today, holding: holdingOf(state.goal, trend.readings, unit()) });
   $("goal-progress").hidden = !view.shown;
   $("goal-progress").classList.toggle("is-stale", stale);
   if (!view.shown) return;
@@ -591,12 +593,14 @@ function setRate(id, { text, empty }) {
 }
 
 // The forecast of when the goal is reached, as forecastView in goal.mjs says.
-// Like the average, the rates and dates run from the last weigh-in.
+// Like the average, the rates and dates run from the last weigh-in. It stays
+// closed once a goal with a choice of what happens then has been reached.
 function showForecast() {
   const view = forecastView({
     goal: state.goal, progress, source: rateSource, weeklyRate,
     overall: overallRate(state.goal, trend.current?.average, status.lastDate, unit()),
-    lastDate: status.lastDate, today, unit: unit(), pending: trendPending()
+    lastDate: status.lastDate, today, unit: unit(), pending: trendPending(),
+    holding: holdingOf(state.goal, trend.readings, unit())
   });
   $("forecast").hidden = !view.open;
   if (!view.open) return;
@@ -717,10 +721,16 @@ function syncEntryForm() {
     : logAge() < NEW_LOG_DAYS || date !== today ? "Choose an earlier date to add a past weigh-in." : "";
 }
 
-// The log page groups each page's rows by month (see tableBodies in log-views.mjs).
+// The log page groups each page's rows by month (see tableBodies in log-views.mjs),
+// and on it, notes can be found (see noteFilterView). Overview's Recent entries
+// are never filtered.
 function showTable(isLog) {
-  const readings = trend.readings;
+  const filter = isLog ? noteFilterView(trend.readings, noteFilter) : null;
+  const readings = filter ? filter.readings : trend.readings;
   const total = readings.length;
+  $("note-filter").hidden = !filter?.controls;
+  $("note-filter-status").textContent = filter?.message ?? "";
+  $("note-filter-clear").hidden = !filter?.empty;
   const shown = tablePage({ total, page, isLog });
   page = shown.page;
   const rows = readings.slice(shown.start, shown.end).reverse()
@@ -728,10 +738,10 @@ function showTable(isLog) {
   // The note on "~" shows while a row shown has one.
   $("trend-note").hidden = !rows.some(point => point.rate?.state === "unclear");
   $("entries-title").textContent = isLog ? "All entries" : "Recent entries";
-  $("view-log").hidden = isLog || !total;
+  $("view-log").hidden = isLog || !trend.readings.length;
   $("action-heading").hidden = !total;
   const table = $("entry-table");
-  $("table-empty").hidden = total > 0;
+  $("table-empty").hidden = trend.readings.length > 0;
   rebuildRows(table, "data-edit", () => {
     for (const body of [...table.tBodies]) body.remove();
     table.insertAdjacentHTML("beforeend", tableBodies(rows, { isLog, unit: unit(), today }));
@@ -920,6 +930,8 @@ function printBlock(title, ...children) {
 function printChart(view) {
   const text = ({ x, y, text }, attributes = {}) => svg("text", { x, y, ...attributes }, text);
   const chart = svg("svg", { class: "print-chart", viewBox: view.viewBox, role: "img", "aria-label": view.label });
+  // A goal to stay around has a light band under everything else, its gridlines included.
+  if (view.range) chart.append(svg("rect", { class: "print-goal-range", ...view.range }));
   for (const line of view.grid) chart.append(svg("line", { class: "print-grid", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }), text(line.label, { "text-anchor": "end" }));
   for (const date of view.dates) {
     if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
@@ -1117,7 +1129,7 @@ function drawChart(announce = false) {
   const span = dayOf(today) - rangeStart(trend, range, today) + 1;
   const forecast = trendForecast ? forecastTrend(state.entries, today, forecastReach(span), unit()) : null;
   showTrendForecast(forecast, announce);
-  chart.update(trend, range, today, state.goal?.weight ?? null, unit(), forecast);
+  chart.update(trend, range, today, state.goal, unit(), forecast);
 }
 
 // The first weeks of a loss often include water, which makes the pace look
@@ -1454,6 +1466,11 @@ function closeLog({ keepOutbox = false } = {}) {
   clearPrintSummary();
   // The summaries' figures leave the page with the log.
   for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
+  // So does the search in its notes, with its status line, which quotes it.
+  setNoteFilter({ notesOnly: false, query: "" });
+  $("note-filter-status").textContent = "";
+  $("note-filter-clear").hidden = true;
+  $("note-filter").hidden = true;
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 
@@ -1768,6 +1785,38 @@ function writeRate(kg) {
   $("goal-rate").value = kg ? String(typedRate(kg)) : "";
 }
 
+// What happens once the goal is reached (see GOAL_STAY_CHOICES in model.mjs),
+// and the range for staying around it, typed to 0.1 kg, or 0.1 lb for pounds
+// and for stones. Its limits keep to the 0.2 to 5 kg that can be saved.
+const chosenStay = () => document.querySelector('#goal-form [name="stay"]:checked')?.value ?? null;
+const typedRange = kg => Math.round((fieldUnits.weight === "kg" ? kg : kg / KG_PER_LB) * 10) / 10;
+
+function readStayRange(stored) {
+  const value = $("goal-stay-range").valueAsNumber;
+  if (!Number.isFinite(value)) return null;
+  if (stored && typedRange(stored) === Math.round(value * 10) / 10) return stored;
+  return fieldUnits.weight === "kg" ? value : value * KG_PER_LB;
+}
+
+function writeStayRange(kg) {
+  $("goal-stay-range").value = kg ? typedRange(kg).toFixed(1) : "";
+}
+
+function setStayRangeInput(weightUnit) {
+  setInput("goal-stay-range", { max: weightUnit === "kg" ? 5 : 11, placeholder: weightUnit === "kg" ? "1.0" : "2.0" });
+  $("goal-stay-range-unit").textContent = weightUnit === "kg" ? "kg" : "lb";
+}
+
+// The smallest range that can be typed: 0.2 kg, or 0.5 lb, the first 0.1 lb
+// over 0.2 kg. A saved range can show below that in pounds (0.2 kg is 0.4 lb),
+// and still saves as it was (see readStayRange), so the limit goes down to it,
+// as the target rate's does for a saved rate.
+function checkStayRange() {
+  const saved = goalStayRange(state.goal?.stayRange);
+  const floor = fieldUnits.weight === "kg" ? 0.2 : 0.5;
+  $("goal-stay-range").min = String(saved === null ? floor : Math.min(floor, typedRange(saved)));
+}
+
 function setInput(id, attributes) {
   for (const [name, value] of Object.entries(attributes)) $(id).setAttribute(name, value);
 }
@@ -1794,9 +1843,13 @@ function applyUnits() {
   if (previous?.weight !== weightUnit) {
     const weights = previous ? WEIGHT_FIELDS.map(id => readWeight(id)) : [];
     const rate = previous ? readRate() : null;
+    const range = previous ? readStayRange() : null;
     fieldUnits = { ...fieldUnits, weight: weightUnit };
     for (const id of WEIGHT_FIELDS) setWeightInput(id, weightUnit);
     WEIGHT_FIELDS.forEach((id, index) => writeWeight(id, weights[index]));
+    setStayRangeInput(weightUnit);
+    writeStayRange(range);
+    checkStayRange();
     // A question about a weigh-in names weights in the old unit.
     for (const form of Object.keys(CHECKED_FIELDS)) closeCheck(form);
     $("goal-rate-unit").textContent = rateUnit() + "/wk";
@@ -1845,6 +1898,11 @@ function openGoal(focusId = "goal-weight") {
   $("goal-start-date").value = goal?.startDate ?? today;
   writeRate(goal?.rate);
   $("goal-milestones").value = goal?.milestones ?? GOAL_MILESTONES;
+  // A new goal, or one saved before the choice, opens on staying around it,
+  // so saving it stores a choice.
+  const stay = goal?.stay ?? "around";
+  for (const input of document.querySelectorAll('#goal-form [name="stay"]')) input.checked = input.value === stay;
+  writeStayRange(goal?.stayRange ?? GOAL_STAY_DEFAULT_RANGE[unit()]);
   startWeightFrom = goal ? "saved" : "average";
   if (goal) writeWeight("goal-start-weight", goal.startWeight);
   else fillStartWeight();
@@ -1885,8 +1943,10 @@ function readGoal() {
     startDate: $("goal-start-date").value,
     startWeight: readWeight("goal-start-weight", saved?.startWeight),
     rate: readRate(saved?.rate),
-    milestones: $("goal-milestones").valueAsNumber
-  });
+    milestones: $("goal-milestones").valueAsNumber,
+    stay: chosenStay(),
+    stayRange: readStayRange(saved?.stayRange)
+  }, unit());
 }
 
 // The target rate can be no faster than the cap for the start weight (see
@@ -1911,10 +1971,43 @@ function checkRate() {
     ? "That’s faster than most guidance suggests. Losing more than about " + amount(GOAL_RATE_CAP) + " a week raises the risk of gallstones." : "";
 }
 
+// Which way a goal goes, from its weights as stored, as the server decides
+// whether it can have "beyond" (goalHasDirection): two weights that differ by
+// less than the 0.1 shown still have a direction.
+const goalDirection = goal => !goalHasDirection(goal.weight, goal.startWeight) ? "maintain" : goal.weight < goal.startWeight ? "lose" : "gain";
+
+// The third choice of what happens once the goal is reached follows the
+// direction of the weights typed: below a loss goal, above a gain goal, and
+// none for a goal to stay at the start weight, which picks "Stay at it"
+// instead. The range shows, and is needed, only for "Stay around it".
+function syncStay() {
+  const goal = readGoal();
+  const direction = goal && goalDirection(goal);
+  const beyond = document.querySelector('#goal-form [name="stay"][value="beyond"]');
+  if (direction === "lose" || direction === "gain") $("goal-stay-beyond").textContent = direction === "lose" ? "Stay below it" : "Stay above it";
+  beyond.closest("label").hidden = direction === "maintain";
+  if (direction === "maintain" && beyond.checked) document.querySelector('#goal-form [name="stay"][value="at"]').checked = true;
+  const around = chosenStay() === "around";
+  $("goal-stay-range-field").hidden = !around;
+  $("goal-stay-range").disabled = !around;
+  $("goal-stay-range").required = around;
+  checkStayRange();
+}
+
 // Everything in the goal dialog that follows what's typed.
 function updateGoalForm() {
   checkRate();
+  syncStay();
   previewGoal();
+}
+
+// What the goal preview says happens once the goal is reached, or "" without a choice.
+function staySentence(goal) {
+  const target = weight(goal.weight);
+  if (goal.stay === "at") return "stay at " + target + ".";
+  if (goal.stay === "around") return "stay within " + amount(goal.stayRange) + " of " + target + ".";
+  if (goal.stay === "beyond") return "stay " + (goalDirection(goal) === "lose" ? "below " : "above ") + target + ".";
+  return "";
 }
 
 function previewGoal() {
@@ -1923,8 +2016,10 @@ function previewGoal() {
   preview.hidden = !goal;
   if (!goal) return;
   const plan = goalProgress(goal, goal.startWeight, unit());
+  const stay = staySentence(goal);
   if (plan.direction === "maintain") {
-    preview.textContent = "Stay at " + weight(plan.goal) + ".";
+    // Staying at the start weight is the goal itself, so it's said once.
+    preview.textContent = stay ? "S" + stay.slice(1) : "Stay at " + weight(plan.goal) + ".";
     return;
   }
   // The distance in tenths of the unit shown.
@@ -1934,6 +2029,7 @@ function previewGoal() {
   if (count > 1) text += " in " + count + " milestones of " + (tenths % count ? "about " : "") + amount(fromTenths(tenths / count, unit()));
   text += ".";
   if (goal.rate) text += " At " + rateFormat.format(perUnit(goal.rate)) + " " + rateUnit() + " a week, that’s " + duration(Math.round(fromTenths(tenths, unit()) / goal.rate * 7)) + ".";
+  if (stay) text += " Then " + stay;
   preview.textContent = text;
 }
 
@@ -3196,6 +3292,24 @@ $("forecast-toggle").addEventListener("click", () => {
   drawChart(true);
 });
 $("quick-log").addEventListener("click", () => focusEntry());
+// Finding notes in the log. Each change starts again from the first page.
+function setNoteFilter(filter) {
+  noteFilter = filter;
+  $("note-search").value = filter.query;
+  $("notes-only").checked = filter.notesOnly;
+}
+function filterNotes(filter) {
+  setNoteFilter(filter);
+  page = 0;
+  if (state && currentView() === "entries") showTable(true);
+}
+$("note-search").addEventListener("input", () => filterNotes({ ...noteFilter, query: $("note-search").value }));
+$("notes-only").addEventListener("change", () => filterNotes({ ...noteFilter, notesOnly: $("notes-only").checked }));
+// Clear empties the search and turns Notes only off, then focus goes to the search.
+$("note-filter-clear").addEventListener("click", () => {
+  filterNotes({ notesOnly: false, query: "" });
+  $("note-search").focus();
+});
 $("prev-page").addEventListener("click", () => { page--; showTable(true); });
 $("next-page").addEventListener("click", () => { page++; showTable(true); });
 

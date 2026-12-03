@@ -68,6 +68,12 @@ async function expectChart(page, log) {
   await expect(chart.locator("path.print-avg.is-thin")).toHaveCount(view.pieces.filter(piece => piece.thin).length);
   await expect(chart.locator("circle.dot, .stem, .note-mark, .weekend, .band, .forecast")).toHaveCount(0);
   await expect(chart.locator(".print-goal")).toHaveCount(view.goal ? 1 : 0);
+  // A goal to stay around has its band, first, under everything else.
+  await expect(chart.locator("rect.print-goal-range")).toHaveCount(view.range ? 1 : 0);
+  if (view.range) {
+    for (const name of ["x", "y", "width", "height"]) await expect(chart.locator("rect.print-goal-range")).toHaveAttribute(name, String(view.range[name]));
+    expect(await chart.evaluate(svg => svg.firstElementChild.getAttribute("class"))).toBe("print-goal-range");
+  }
   if (view.goal) await expect(chart.locator(".print-goal-label")).toHaveText(view.goal.label.text);
   await expect(chart.locator(".print-end-label")).toHaveText(view.end.label.text);
   const dashes = await chart.evaluate(svg => [...svg.querySelectorAll("path.print-avg")].map(path => getComputedStyle(path).strokeDasharray));
@@ -86,6 +92,8 @@ async function expectClean(page, problems) {
 }
 
 const LOG = syntheticLog();
+// The same log with a goal to stay within 1 kg of, so its chart has a band.
+const AROUND = { ...LOG, goal: { ...LOG.goal, stay: "around", stayRange: 1 } };
 // The fullest summary: the made-up log with seven more months before it, so
 // six months show, most of them with a milestone, in stones, the widest unit.
 // A break of two weeks in October dashes part of the chart's line, so the
@@ -98,7 +106,7 @@ function fullLog() {
   const breakFrom = dateOf(dayOf(TODAY) - 60);
   const breakTo = dateOf(dayOf(TODAY) - 46);
   const entries = [...earlier, ...log.entries.filter(entry => entry.date < breakFrom || entry.date > breakTo)];
-  return { ...log, units: { weight: "st", height: "ft" }, entries, goal: { ...log.goal, startDate: entries[0].date, startWeight: entries[0].weight, milestones: 10 } };
+  return { ...log, units: { weight: "st", height: "ft" }, entries, goal: { ...log.goal, startDate: entries[0].date, startWeight: entries[0].weight, milestones: 10, stay: "around", stayRange: 2 } };
 }
 
 for (const [name, hash, view, button] of [["Your data", "#your-data", "#data-view", "#print-data"], ["the monthly summary", "#monthly-summary", "#months", "#print-months"]]) {
@@ -133,13 +141,13 @@ for (const [name, hash, view, button] of [["Your data", "#your-data", "#data-vie
 for (const theme of ["light", "dark"]) {
   test(`the browser's own Print fills the summary, which print media shows alone, dark on white in the ${theme} theme`, async ({ page, store, problems }) => {
     await stubPrint(page, theme);
-    store.seed(USER_ID, LOG);
+    store.seed(USER_ID, AROUND);
     await page.goto("/#overview");
     await expect(page.locator("#overview-view")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
     await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
     expect(await printCalls(page)).toBe(0);
-    await expectSummary(page, LOG);
+    await expectSummary(page, AROUND);
 
     await page.emulateMedia({ media: "print" });
     await expect(page.locator("#print-summary")).toBeVisible();
@@ -154,13 +162,14 @@ for (const theme of ["light", "dark"]) {
       };
     });
     expect(colors).toEqual({ text: "rgb(27, 27, 24)", body: "rgb(255, 255, 255)", html: "rgb(255, 255, 255)", hero: "rgb(27, 27, 24)" });
-    await expectChart(page, LOG);
+    await expectChart(page, AROUND);
+    await expect(page.locator("#print-summary rect.print-goal-range")).toHaveCount(1);
     // The chart is ink on white too, not the screen chart's theme colors.
     const ink = await page.evaluate(() => {
       const style = selector => getComputedStyle(document.querySelector("#print-summary " + selector));
-      return { line: style(".print-avg").stroke, end: style(".print-end").fill, value: style(".print-end-label").fill, goal: style(".print-goal").stroke, label: style(".print-chart text").fill };
+      return { line: style(".print-avg").stroke, end: style(".print-end").fill, value: style(".print-end-label").fill, goal: style(".print-goal").stroke, range: style(".print-goal-range").fill, label: style(".print-chart text").fill };
     });
-    expect(ink).toEqual({ line: "rgb(27, 27, 24)", end: "rgb(27, 27, 24)", value: "rgb(27, 27, 24)", goal: "rgb(88, 88, 84)", label: "rgb(88, 88, 84)" });
+    expect(ink).toEqual({ line: "rgb(27, 27, 24)", end: "rgb(27, 27, 24)", value: "rgb(27, 27, 24)", goal: "rgb(88, 88, 84)", range: "rgb(240, 240, 234)", label: "rgb(88, 88, 84)" });
     // axe finds nothing in the summary as it prints.
     const scan = await new AxeBuilder({ page }).include("#print-summary").withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
     expect(scan.violations.map(violation => violation.id + ": " + violation.nodes.map(node => node.target.join(" ")).join(", "))).toEqual([]);
@@ -179,6 +188,7 @@ for (const theme of ["light", "dark"]) test(`the summary, with its chart, fits a
   expect(view.months.filter(month => month.note).length).toBeGreaterThan(3);
   expect(view.goal.forecast).not.toBeNull();
   expect(printChartView(normalizeState(log), TODAY).note).not.toBe("");
+  expect(printChartView(normalizeState(log), TODAY).range).not.toBeNull();
   store.seed(USER_ID, log);
   await page.goto("/#your-data");
   await page.locator("#print-data").click();
@@ -257,6 +267,35 @@ test("a lapsed log's summary is dated to its last weigh-in, with the overview's 
   await page.emulateMedia({ media: "print" });
   await expectChart(page, log);
   await expect(page.locator("#print-summary .print-chart-block > .print-note").first()).toContainText("through Nov 24, 2026");
+  await expectClean(page, problems);
+});
+
+test("a goal held since it was reached prints where the average is against its choice, without a forecast", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  // 41 days down from 76 kg to 70 kg, below the goal of 72 kg, then back up
+  // at 73.1 kg for the last 12 days.
+  const entries = [];
+  for (let i = 40; i >= 0; i--) entries.push({ date: dateOf(dayOf(TODAY) - i), weight: Math.round((i >= 25 ? 76 - (40 - i) * 0.3 : i >= 12 ? 70 : 73.1) * 100) / 100 });
+  const goal = { weight: 72, startDate: entries[0].date, startWeight: 76, rate: 0.5, milestones: 4, stay: "around", stayRange: 0.8 };
+  const log = { ...seededLog(0), entries, goal };
+  const view = printView(normalizeState(log), TODAY).goal;
+  expect(view.progress).toEqual({ lead: "0.3 kg above your range", rest: " around 72.0 kg", prefix: "" });
+  expect(view.forecast).toBeNull();
+  // Without a choice, the same log prints how far there is to go, and the forecast.
+  const plain = printView(normalizeState({ ...log, goal: { ...goal, stay: null, stayRange: null } }), TODAY).goal;
+  expect(plain.progress.lead).toMatch(/ to go$/);
+  expect(plain.forecast).not.toBeNull();
+  store.seed(USER_ID, log);
+  await page.goto("/#your-data");
+  await page.locator("#print-data").click();
+  expect(await printCalls(page)).toBe(1);
+  await expectSummary(page, log);
+  await expect(page.locator("#print-summary .print-progress")).toHaveText("0.3 kg above your range around 72.0 kg");
+  await expect(page.locator("#print-summary .print-progress strong")).toHaveText("0.3 kg above your range");
+  const block = page.locator("#print-summary .print-block").filter({ has: page.locator("h2", { hasText: /^Goal$/ }) });
+  await expect(block).toHaveCount(1);
+  await expect(block.locator(".print-detail")).toHaveCount(0);
+  await expect(block).not.toContainText("From your target rate");
   await expectClean(page, problems);
 });
 

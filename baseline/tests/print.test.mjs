@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { CONSENT_VERSION, averageChanges, bmi, bodyFatHistory, calculateTrend, dateOf, dayOf, formatWeight, goalProgress, logStatus, monthlyReports, normalizeState, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendWords } from "../dist/model.mjs";
+import { CONSENT_VERSION, averageChanges, bmi, bodyFatHistory, calculateTrend, dateOf, dayOf, formatWeight, goalProgress, goalReachedOn, logStatus, monthlyReports, normalizeState, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendWords } from "../dist/model.mjs";
 import { forecastView, progressView } from "../dist/goal.mjs";
 import { monthView, signedAmount } from "../dist/log-views.mjs";
 import { percent } from "../dist/words.mjs";
-import { STONE_STEPS, lineLabel, lineParts, stoneTick, yDomain } from "../dist/chart.mjs";
+import { STONE_STEPS, goalRange, goalRangeWords, lineLabel, lineParts, stoneTick, yDomain } from "../dist/chart.mjs";
 import { KG_PER_LB, THIN_COUNT } from "../dist/model.mjs";
 import { PRINT_CHART_DAYS, PRINT_CHART_SIZE, PRINT_MONTHS, printChartView, printView } from "../dist/print.mjs";
 
@@ -224,6 +224,42 @@ test("a reached goal and a kept weight have no forecast, and a kept weight no mi
   assert.equal(printView(LONG, TODAY).goal, null);
 });
 
+// 61 days through today: down from 76 kg, below 72 kg for two weeks, then
+// back up at 73.5 kg for the last two.
+const DRIFTED = logOf(daily(60, 0, i => i >= 30 ? 76 - (60 - i) * 0.15 : i >= 15 ? 71 : 73.5));
+const heldOf = goal => normalizeState({ ...DRIFTED, goal: { weight: 72, startWeight: 76, startDate: before(60), milestones: 5, rate: 0.5, ...goal } });
+
+test("a goal held since it was reached says where the average is against its choice, without a forecast", () => {
+  for (const unit of UNITS) {
+    for (const [stay, stayRange] of [["at", null], ["around", 1], ["beyond", null]]) {
+      const log = inUnit(heldOf({ stay, stayRange }), unit);
+      const { trend } = seen(log);
+      assert.ok(goalReachedOn(log.goal, trend.readings, unit), "reached");
+      const progress = goalProgress(log.goal, trend.current.average, unit);
+      assert.ok(!progress.reached, "and back above it");
+      const view = printView(log, TODAY).goal;
+      const shown = progressView(progress, { unit, since: null, today: TODAY, holding: { stay, stayRange } });
+      assert.deepEqual(view.progress, { lead: shown.note.lead, rest: shown.note.rest, prefix: "" });
+      assert.doesNotMatch(view.progress.lead, /to go/);
+      assert.equal(view.forecast, null);
+      // Milestones reached stays as it was, from the average now.
+      assert.deepEqual(view.figures.at(-1), { label: "Milestones reached", value: progress.completed + " of 5", note: "" });
+    }
+  }
+  const lead = stay => printView(heldOf({ stay, stayRange: stay === "around" ? 1 : null }), TODAY).goal.progress;
+  assert.deepEqual(lead("at"), { lead: "1.5 kg above your goal", rest: " of 72.0 kg", prefix: "" });
+  assert.deepEqual(lead("around"), { lead: "0.5 kg above your range", rest: " around 72.0 kg", prefix: "" });
+  assert.deepEqual(lead("beyond"), { lead: "1.5 kg above your goal", rest: " of 72.0 kg", prefix: "" });
+  // Without a choice, as before: how far to go, and the forecast.
+  const plain = printView(heldOf({ stay: null }), TODAY).goal;
+  assert.match(plain.progress.lead, / to go$/);
+  assert.notEqual(plain.forecast, null);
+  // As of an earlier weigh-in, the held note says so too.
+  const earlier = normalizeState({ ...heldOf({ stay: "at" }), entries: DRIFTED.entries.filter(entry => entry.date <= before(2)) });
+  assert.equal(printView(earlier, TODAY).goal.progress.prefix, "As of " + short(before(2)) + " · ");
+  assert.equal(printView(earlier, TODAY).goal.forecast, null);
+});
+
 test("after a break, the goal's progress is as of the last weigh-in and there's no forecast", () => {
   const log = normalizeState({ ...LAPSED, goal: { weight: 70, startWeight: 90, startDate: before(60), milestones: 5, rate: 0.5 } });
   const view = printView(log, TODAY).goal;
@@ -285,12 +321,13 @@ function coordinates(view) {
   for (const point of view.points) all.push([point.cx, point.cy]);
   all.push([view.end.cx, view.end.cy], [view.end.label.x, view.end.label.y]);
   if (view.goal) all.push([view.goal.x1, view.goal.y], [view.goal.x2, view.goal.y], [view.goal.label.x, view.goal.label.y]);
+  if (view.range) all.push([view.range.x, view.range.y], [view.range.x + view.range.width, view.range.y + view.range.height]);
   return all;
 }
 
 test("the printed chart has a fixed viewBox, and everything it draws is inside it", () => {
   assert.deepEqual(PRINT_CHART_SIZE, { width: 680, height: 110 });
-  for (const base of [LONG, AS_OF, LAPSED, goalOf({ weight: 60, startWeight: 92 })]) {
+  for (const base of [LONG, AS_OF, LAPSED, goalOf({ weight: 60, startWeight: 92 }), goalOf({ weight: 60, startWeight: 92, stay: "around", stayRange: 5 })]) {
     for (const unit of UNITS) {
       const view = printChartView(inUnit(base, unit), TODAY);
       assert.equal(view.viewBox, "0 0 680 110");
@@ -392,6 +429,44 @@ test("the y axis takes the averages and the goal, never the weigh-ins, and a goa
     // The goal's label keeps clear of the last weigh-in's value beside it.
     const near = printChartView(inUnit(goalOf({ weight: shown.at(-1).average, startWeight: 92 }), unit), TODAY);
     assert.ok(Math.abs(near.goal.label.y - near.end.label.y) >= 16, JSON.stringify([near.goal.label, near.end.label]));
+  }
+});
+
+test("a goal to stay around prints its range as a band across the plot, which the y axis takes in, and no other goal does", () => {
+  for (const unit of UNITS) {
+    const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+    const { shown } = chartDays(LONG);
+    const goal = { weight: 60, startWeight: 92, stay: "around", stayRange: 2 };
+    const log = inUnit(goalOf(goal), unit);
+    const view = printChartView(log, TODAY);
+    // The axis is the one yDomain gives for the averages, the goal and its band.
+    const { bottom, top, step } = yDomain([...shown.map(point => ({ average: point.average * scale, weight: null })), { average: 58 * scale, weight: 62 * scale }], 60 * scale, unit === "st" ? STONE_STEPS : null);
+    const first = Math.ceil((bottom - 1e-8) / step) * step;
+    assert.equal(view.grid[0].label.text, unit === "st" ? stoneTick(first) : String(Number(first.toFixed(2))));
+    // Where a weight in kg sits, from the plot's ceiling and floor, as print.mjs places it.
+    const floor = 110 - 24;
+    const y = kg => floor - (kg * scale - bottom) / (top - bottom) * (floor - 12);
+    assert.deepEqual(goalRange(log.goal), { low: 58, high: 62 });
+    assert.ok(Math.abs(view.range.y - y(62)) <= .01, JSON.stringify([view.range, y(62)]));
+    assert.ok(Math.abs(view.range.y + view.range.height - y(58)) <= .02, JSON.stringify([view.range, y(58)]));
+    assert.ok(view.range.y > 12 - 1 && view.range.y + view.range.height < floor + 1, "the band is inside the plot");
+    // Across the plot, from its left edge to the goal line's end.
+    assert.equal(view.range.x, view.grid[0].x1);
+    assert.ok(Math.abs(view.range.x + view.range.width - view.goal.x2) <= .01);
+    assert.ok(view.range.y < view.goal.y && view.goal.y < view.range.y + view.range.height + .5, "the goal's line is inside its band");
+    assert.ok(view.label.includes(" Goal " + formatWeight(60, unit) + goalRangeWords(log.goal, unit) + "."), view.label);
+    assert.ok(view.label.includes(", staying within " + (unit === "kg" ? "2.0 kg" : "4.4 lb") + " of it."), view.label);
+
+    // Staying at it, past it, or without a choice: no band, and the label and axis are as before.
+    for (const stay of ["at", "beyond", null]) {
+      const other = printChartView(inUnit(goalOf({ ...goal, stay }), unit), TODAY);
+      const plain = printChartView(inUnit(goalOf({ weight: 60, startWeight: 92 }), unit), TODAY);
+      assert.equal(other.range, null, String(stay));
+      assert.deepEqual(other.grid, plain.grid);
+      assert.equal(other.label, plain.label);
+      assert.doesNotMatch(other.label, /staying within/);
+    }
+    assert.equal(printChartView(inUnit(LONG, unit), TODAY).range, null);
   }
 });
 
