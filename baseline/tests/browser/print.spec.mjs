@@ -1,6 +1,7 @@
+import AxeBuilder from "@axe-core/playwright";
 import { writeFile } from "node:fs/promises";
 import { dateOf, dayOf, normalizeState } from "../../dist/model.mjs";
-import { printView } from "../../dist/print.mjs";
+import { printChartView, printView } from "../../dist/print.mjs";
 import { syntheticLog } from "./synthetic-log.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
@@ -10,7 +11,7 @@ import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.
 // on white in both themes, within an A4 and a US Letter page, and the screen
 // never shows it. Every expected line is worked out here in Node with
 // print.mjs's printView, which print.test.mjs checks against the overview's
-// and the monthly summary's own figures.
+// and the monthly summary's own figures, and the chart with printChartView.
 
 const THEME_KEY = "baseline.theme.v1"; // As theme.js keeps the choice.
 // The width a page leaves for the summary between the margins of @page in
@@ -52,6 +53,30 @@ async function expectSummary(page, log) {
   expect(await page.locator("#print-summary table, #print-summary input, #print-summary button").count()).toBe(0);
 }
 
+// The chart of the 10-day average, as printChartView in print.mjs draws it
+// for `log` today: its fixed viewBox, an accessible name, a path for each
+// piece of the line, dashed where it's thin, and no weigh-in dots.
+async function expectChart(page, log) {
+  const view = printChartView(normalizeState(log), TODAY);
+  const chart = page.locator("#print-summary svg.print-chart");
+  await expect(chart).toBeVisible();
+  await expect(chart).toHaveAttribute("viewBox", "0 0 680 110");
+  await expect(chart).toHaveAttribute("role", "img");
+  await expect(chart).toHaveAccessibleName(view.label);
+  await expect(page.locator("#print-summary .print-block h2").nth(1)).toHaveText(view.title);
+  await expect(chart.locator("path.print-avg")).toHaveCount(view.pieces.length);
+  await expect(chart.locator("path.print-avg.is-thin")).toHaveCount(view.pieces.filter(piece => piece.thin).length);
+  await expect(chart.locator("circle.dot, .stem, .note-mark, .weekend, .band, .forecast")).toHaveCount(0);
+  await expect(chart.locator(".print-goal")).toHaveCount(view.goal ? 1 : 0);
+  if (view.goal) await expect(chart.locator(".print-goal-label")).toHaveText(view.goal.label.text);
+  await expect(chart.locator(".print-end-label")).toHaveText(view.end.label.text);
+  const dashes = await chart.evaluate(svg => [...svg.querySelectorAll("path.print-avg")].map(path => getComputedStyle(path).strokeDasharray));
+  expect(dashes).toEqual(view.pieces.map(piece => piece.thin ? "3px, 3px" : "none"));
+  await expect(page.locator("#print-summary .print-chart-block > .print-note").first()).toHaveText(view.caption);
+  if (view.note) await expect(page.locator("#print-summary .print-chart-key")).toHaveText(view.note);
+  else await expect(page.locator("#print-summary .print-chart-key")).toHaveCount(0);
+}
+
 // No CSP violation, error or console error since the page loaded.
 async function expectClean(page, problems) {
   expect(await violations(page)).toEqual([]);
@@ -63,12 +88,16 @@ async function expectClean(page, problems) {
 const LOG = syntheticLog();
 // The fullest summary: the made-up log with seven more months before it, so
 // six months show, most of them with a milestone, in stones, the widest unit.
+// A break of two weeks in October dashes part of the chart's line, so the
+// chart says why.
 function fullLog() {
   const log = syntheticLog();
   const first = log.entries[0];
   const earlier = [];
   for (let i = 300; i > 90; i--) earlier.push({ date: dateOf(dayOf(TODAY) - i), weight: Math.round((first.weight + (i - 90) * 0.05 + (i % 4) * 0.2) * 10) / 10 });
-  const entries = [...earlier, ...log.entries];
+  const breakFrom = dateOf(dayOf(TODAY) - 60);
+  const breakTo = dateOf(dayOf(TODAY) - 46);
+  const entries = [...earlier, ...log.entries.filter(entry => entry.date < breakFrom || entry.date > breakTo)];
   return { ...log, units: { weight: "st", height: "ft" }, entries, goal: { ...log.goal, startDate: entries[0].date, startWeight: entries[0].weight, milestones: 10 } };
 }
 
@@ -88,6 +117,11 @@ for (const [name, hash, view, button] of [["Your data", "#your-data", "#data-vie
       expect(await printCalls(page)).toBe(1);
       expect(await page.evaluate(() => document.documentElement.dataset.print)).toBe("summary");
       await expectSummary(page, log);
+      await page.emulateMedia({ media: "print" });
+      await expectChart(page, log);
+      await expect(page.locator("#print-summary .print-chart text").first()).toHaveText(unit === "st" ? /^\d+ st/ : /^\d+(\.\d+)?$/);
+      await expect(page.locator("#print-summary .print-chart-block > .print-note").first()).toContainText(unit === "st" ? "10-day average, " : "10-day average in " + unit + ", ");
+      await page.emulateMedia({ media: "screen" });
       // On screen, it never shows.
       await expect(page.locator("#print-summary")).toBeHidden();
       await expect(page.locator(view)).toBeVisible();
@@ -120,6 +154,16 @@ for (const theme of ["light", "dark"]) {
       };
     });
     expect(colors).toEqual({ text: "rgb(27, 27, 24)", body: "rgb(255, 255, 255)", html: "rgb(255, 255, 255)", hero: "rgb(27, 27, 24)" });
+    await expectChart(page, LOG);
+    // The chart is ink on white too, not the screen chart's theme colors.
+    const ink = await page.evaluate(() => {
+      const style = selector => getComputedStyle(document.querySelector("#print-summary " + selector));
+      return { line: style(".print-avg").stroke, end: style(".print-end").fill, value: style(".print-end-label").fill, goal: style(".print-goal").stroke, label: style(".print-chart text").fill };
+    });
+    expect(ink).toEqual({ line: "rgb(27, 27, 24)", end: "rgb(27, 27, 24)", value: "rgb(27, 27, 24)", goal: "rgb(88, 88, 84)", label: "rgb(88, 88, 84)" });
+    // axe finds nothing in the summary as it prints.
+    const scan = await new AxeBuilder({ page }).include("#print-summary").withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+    expect(scan.violations.map(violation => violation.id + ": " + violation.nodes.map(node => node.target.join(" ")).join(", "))).toEqual([]);
     await page.emulateMedia({ media: "screen" });
     await expect(page.locator("#print-summary")).toBeHidden();
     await expect(page.locator("#overview-view")).toBeVisible();
@@ -127,17 +171,19 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
-test("the summary fits an A4 and a US Letter page without overflowing sideways, on one page", async ({ page, store, problems }, testInfo) => {
-  await stubPrint(page);
+for (const theme of ["light", "dark"]) test(`the summary, with its chart, fits an A4 and a US Letter page without overflowing sideways, on one page, in the ${theme} theme`, async ({ page, store, problems }, testInfo) => {
+  await stubPrint(page, theme);
   const log = fullLog();
   const view = printView(normalizeState(log), TODAY);
   expect(view.months).toHaveLength(6);
   expect(view.months.filter(month => month.note).length).toBeGreaterThan(3);
   expect(view.goal.forecast).not.toBeNull();
+  expect(printChartView(normalizeState(log), TODAY).note).not.toBe("");
   store.seed(USER_ID, log);
   await page.goto("/#your-data");
   await page.locator("#print-data").click();
   await page.emulateMedia({ media: "print" });
+  await expectChart(page, log);
   for (const format of Object.keys(PAGES)) {
     await page.setViewportSize({ width: printWidth(format), height: 1000 });
     const overflow = await page.evaluate(() => {
@@ -153,14 +199,45 @@ test("the summary fits an A4 and a US Letter page without overflowing sideways, 
     const pdf = await page.pdf({ format });
     expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
     expect(pdf.toString("latin1").match(/\/Type\s*\/Page\b/g), format + " is one page").toHaveLength(1);
-    await testInfo.attach("summary-" + format + ".pdf", { body: pdf, contentType: "application/pdf" });
+    await testInfo.attach("summary-" + format + "-" + theme + ".pdf", { body: pdf, contentType: "application/pdf" });
     // To look at the layout: PRINT_SUMMARY_DIR=<folder> npm run test:browser -- print.spec.mjs
     if (process.env.PRINT_SUMMARY_DIR) {
-      const file = process.env.PRINT_SUMMARY_DIR + "/summary-" + format + "-" + testInfo.project.name;
+      const file = process.env.PRINT_SUMMARY_DIR + "/summary-" + format + "-" + theme + "-" + testInfo.project.name;
       await writeFile(file + ".pdf", pdf);
       await page.screenshot({ path: file + ".png", fullPage: true });
     }
   }
+  await expectClean(page, problems);
+});
+
+test("the chart is drawn the same from a phone-width and a desktop-width page", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  store.seed(USER_ID, LOG);
+  const drawings = [];
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/#your-data");
+    await page.locator("#print-data").click();
+    drawings.push(await page.locator("#print-summary svg.print-chart").evaluate(svg => svg.outerHTML));
+  }
+  expect(drawings[0]).toContain('viewBox="0 0 680 110"');
+  expect(drawings[1]).toBe(drawings[0]);
+  // Printed, it spans the page's width at the viewBox's shape.
+  await page.emulateMedia({ media: "print" });
+  const box = await page.locator("#print-summary svg.print-chart").boundingBox();
+  expect(Math.abs(box.height - box.width * 110 / 680)).toBeLessThan(1.5);
+  await expectClean(page, problems);
+});
+
+test("a log with one weigh-in prints without a chart", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  const log = seededLog(1);
+  store.seed(USER_ID, log);
+  await page.goto("/#your-data");
+  await page.locator("#print-data").click();
+  expect(await printCalls(page)).toBe(1);
+  await expectSummary(page, log);
+  await expect(page.locator("#print-summary svg")).toHaveCount(0);
   await expectClean(page, problems);
 });
 
@@ -177,6 +254,9 @@ test("a lapsed log's summary is dated to its last weigh-in, with the overview's 
   await expect(page.locator("#print-summary h2").first()).toHaveText("Last 10-day average");
   await expect(page.locator("#print-summary .print-dates")).toContainText("As of Nov 24, 2026, your last weigh-in");
   await expect(page.locator("#print-summary .print-hero")).toHaveClass(/is-stale/);
+  await page.emulateMedia({ media: "print" });
+  await expectChart(page, log);
+  await expect(page.locator("#print-summary .print-chart-block > .print-note").first()).toContainText("through Nov 24, 2026");
   await expectClean(page, problems);
 });
 
