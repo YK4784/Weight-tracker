@@ -9,6 +9,7 @@ import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, progressView } from "./goal.mjs";
 import { dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weightCell } from "./log-views.mjs";
+import { printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
@@ -842,6 +843,112 @@ function showMonths() {
   $("months-note").hidden = !reports.length;
 }
 
+// The printed summary (see print.mjs). Print summary and the browser's own
+// Print both fill #print-summary as printing starts, and while <html> carries
+// data-print the print styles show only it. A log without weigh-ins has
+// nothing to print: the buttons are off and say why, and the browser's Print
+// prints the screen as it is.
+function showPrintButtons() {
+  const empty = status.kind === "empty";
+  for (const id of ["print-data", "print-months"]) $(id).disabled = empty;
+  for (const id of ["print-data-reason", "print-months-reason"]) $(id).hidden = !empty;
+}
+
+function printElement(tag, className, text = "") {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  element.textContent = text;
+  return element;
+}
+
+// Labels and values, as in the overview's figures. A null value is a dash,
+// and one that isn't clear yet has a ~, as in the monthly summary.
+function printFigures(figures) {
+  const list = printElement("dl", "print-figures");
+  list.append(...figures.map(({ label, value, note }) => {
+    const item = printElement("div", "print-figure");
+    const detail = document.createElement("dd");
+    detail.append(printElement("span", "print-value", value === null ? "—" : value?.unclear ? "~" + value.text : value));
+    if (note) detail.append(printElement("span", "print-note", note));
+    item.append(printElement("dt", "", label), detail);
+    return item;
+  }));
+  return list;
+}
+
+// A bold lead followed by quieter words, after an optional prefix.
+function printLine(className, { lead = null, rest = "", prefix = "" }) {
+  const line = printElement("p", className, prefix);
+  if (lead) line.append(printElement("strong", "", lead));
+  line.append(rest);
+  return line;
+}
+
+function printBlock(title, ...children) {
+  const block = printElement("section", "print-block");
+  block.append(printElement("h2", "", title), ...children.filter(Boolean));
+  return block;
+}
+
+// Fills #print-summary from the log on screen, and says whether there's a summary to print.
+function fillPrintSummary() {
+  if (state && !$("main").hidden) syncDay();
+  const view = state && !$("main").hidden ? printView(state, today) : null;
+  const section = $("print-summary");
+  if (!view) {
+    delete document.documentElement.dataset.print;
+    section.replaceChildren();
+    return false;
+  }
+  const head = printElement("header", "print-head");
+  const heading = printElement("h1", "", view.heading);
+  heading.id = "print-heading";
+  head.append(heading, printElement("p", "print-range", view.range), printElement("p", "print-dates", view.asOf + " · " + view.printed));
+
+  const average = printBlock(view.average.title,
+    printElement("p", "print-hero" + (view.average.stale ? " is-stale" : ""), view.average.value),
+    printElement("p", "print-detail", view.average.detail),
+    printLine("print-trend", view.trend));
+
+  const changes = printBlock("Figures",
+    view.figuresNote && printElement("p", "print-detail", view.figuresNote),
+    !view.changes.length && printElement("p", "print-detail", view.changesPending),
+    printFigures([...view.changes, ...view.highLow, ...view.body]));
+
+  let goal = null;
+  if (view.goal) {
+    const { forecast } = view.goal;
+    let lead = null;
+    if (forecast) {
+      lead = printElement("p", "print-detail", forecast.text ?? forecast.before);
+      if (forecast.strong) lead.append(printElement("strong", "", forecast.strong), forecast.after);
+    }
+    goal = printBlock("Goal", printFigures(view.goal.figures), printLine("print-progress", view.goal.progress),
+      lead, forecast && printElement("p", "print-note", forecast.basis));
+  }
+
+  const months = printElement("ol", "print-months");
+  months.append(...view.months.map(month => {
+    const item = printElement("li", "print-month");
+    const title = printElement("div", "print-month-head");
+    title.append(printElement("h3", "", month.title), printElement("p", "print-note", month.detail));
+    item.append(title);
+    if (month.figures.length) item.append(printFigures(month.figures));
+    if (month.note) item.append(printElement("p", "print-detail", month.note));
+    return item;
+  }));
+  const monthly = printBlock("Last " + (view.months.length === 1 ? "month" : view.months.length + " months") + " with weigh-ins", months,
+    view.unclear && printElement("p", "print-note", "~ marks a weekly trend that isn’t clear yet."));
+
+  section.replaceChildren(head, average, changes, ...goal ? [goal] : [], monthly);
+  document.documentElement.dataset.print = "summary";
+  return true;
+}
+
+function printSummary() {
+  if (fillPrintSummary()) window.print();
+}
+
 const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#settings": "settings", "#your-data": "data" };
 // "overview", one of the log's views ("entries" or "months"), "settings" or
 // "data" (Your data, linked from Settings and the footer).
@@ -1014,6 +1121,7 @@ function render() {
   showPage();
   showAccount();
   showLogStatus();
+  showPrintButtons();
 }
 
 // The account: the line at the bottom of the page, the email in Settings, the
@@ -3300,6 +3408,9 @@ $("confirm-undo-import").addEventListener("click", () => {
 });
 $("download-csv").addEventListener("click", downloadCsv);
 $("download-json").addEventListener("click", downloadJson);
+$("print-data").addEventListener("click", printSummary);
+$("print-months").addEventListener("click", printSummary);
+window.addEventListener("beforeprint", fillPrintSummary);
 $("erase-download").addEventListener("click", downloadJson);
 $("delete-data").addEventListener("click", () => openErase("data"));
 $("delete-account").addEventListener("click", () => openErase("account"));
