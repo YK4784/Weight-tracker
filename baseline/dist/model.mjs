@@ -1235,6 +1235,20 @@ export function goalProgress(goal, average, unit = "kg") {
   return result;
 }
 
+// When `goal` was first reached since its start: the date of the first
+// weigh-in on or after its start date whose 10-day average (`readings`, from
+// calculateTrend) is at or past the goal, compared in tenths of `unit` as
+// goalProgress's `reached` is. A goal to stay at its start weight counts as
+// reached from its start date. Null without a goal, or when it hasn't been.
+export function goalReachedOn(goal, readings, unit = "kg") {
+  if (!goal) return null;
+  const end = toTenths(goal.weight, unit);
+  const sign = Math.sign(end - toTenths(goal.startWeight, unit));
+  if (!sign) return goal.startDate;
+  const point = readings.find(reading => reading.date >= goal.startDate && (toTenths(reading.average, unit) - end) * sign >= 0);
+  return point ? point.date : null;
+}
+
 export const OVERALL_MIN_DAYS = 14;
 
 // The 10-day average's change since the goal's start, in kg a week, rounded to

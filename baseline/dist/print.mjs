@@ -10,7 +10,7 @@
 // overview's forecast and anything about the account or the device.
 import { KG_PER_LB, RATE_MIN_ENTRIES, RATE_MIN_SPAN, THIN_COUNT, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, dayOf, formatWeight, goalProgress, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
 import { STONE_STEPS, calendarTicks, coord, lineLabel, lineParts, maxTicksFor, separateLabel, stoneTick, textWidth, yDomain } from "./chart.mjs";
-import { forecastView, progressView } from "./goal.mjs";
+import { forecastView, holdingOf, progressView } from "./goal.mjs";
 import { monthView, signedAmount } from "./log-views.mjs";
 import { count, percent } from "./words.mjs";
 
@@ -96,7 +96,8 @@ export function printView(log, today) {
 
   // The goal, its progress and, while the log is active, its forecast.
   const progress = goalProgress(log.goal, status.lastAverage, unit);
-  view.goal = log.goal ? goalPart(log.goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending }) : null;
+  const holding = holdingOf(log.goal, trend.readings, unit);
+  view.goal = log.goal ? goalPart(log.goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending, holding }) : null;
 
   // The last months with weigh-ins, as the monthly summary shows them.
   view.months = monthlyReports(log.entries, today, unit, log.goal).filter(report => report.count).slice(0, PRINT_MONTHS)
@@ -107,9 +108,10 @@ export function printView(log, today) {
 
 // The goal's part of the summary: its figures, the progress note from
 // progressView and the forecast's lead from forecastView, in goal.mjs's words.
-// The forecast is left out after a break, as on the overview, and when there's
-// no date to forecast from the rate the overview would pick.
-function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending }) {
+// The forecast is left out after a break, as on the overview, when there's
+// no date to forecast from the rate the overview would pick, and once a goal
+// with a choice of what happens then has been reached (`holding`).
+function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending, holding }) {
   const weight = kg => formatWeight(kg, unit);
   const figures = [
     { label: "Goal", value: weight(goal.weight), note: "" },
@@ -119,11 +121,11 @@ function goalPart(goal, progress, { unit, today, since, lapsed, weeklyRate, curr
   if (milestones) {
     figures.push({ label: "Milestones reached", value: progress.completed + " of " + milestones, note: "" });
   }
-  const shown = progressView(progress, { unit, since, today });
+  const shown = progressView(progress, { unit, since, today, holding });
   const note = shown.note.text !== undefined ? { lead: null, rest: shown.note.text } : { lead: shown.note.lead, rest: shown.note.rest, prefix: shown.note.prefix };
   let forecast = null;
   if (!lapsed) {
-    const view = forecastView({ goal, progress, source: null, weeklyRate, overall: overallRate(goal, current.average, lastDate, unit), lastDate, today, unit, pending });
+    const view = forecastView({ goal, progress, source: null, weeklyRate, overall: overallRate(goal, current.average, lastDate, unit), lastDate, today, unit, pending, holding });
     if (view.open && !view.lead.button) {
       const rate = view.rates[view.checked];
       forecast = {

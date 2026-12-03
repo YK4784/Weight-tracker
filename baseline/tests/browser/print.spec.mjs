@@ -260,6 +260,35 @@ test("a lapsed log's summary is dated to its last weigh-in, with the overview's 
   await expectClean(page, problems);
 });
 
+test("a goal held since it was reached prints where the average is against its choice, without a forecast", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  // 41 days down from 76 kg to 70 kg, below the goal of 72 kg, then back up
+  // at 73.1 kg for the last 12 days.
+  const entries = [];
+  for (let i = 40; i >= 0; i--) entries.push({ date: dateOf(dayOf(TODAY) - i), weight: Math.round((i >= 25 ? 76 - (40 - i) * 0.3 : i >= 12 ? 70 : 73.1) * 100) / 100 });
+  const goal = { weight: 72, startDate: entries[0].date, startWeight: 76, rate: 0.5, milestones: 4, stay: "around", stayRange: 0.8 };
+  const log = { ...seededLog(0), entries, goal };
+  const view = printView(normalizeState(log), TODAY).goal;
+  expect(view.progress).toEqual({ lead: "0.3 kg above your range", rest: " around 72.0 kg", prefix: "" });
+  expect(view.forecast).toBeNull();
+  // Without a choice, the same log prints how far there is to go, and the forecast.
+  const plain = printView(normalizeState({ ...log, goal: { ...goal, stay: null, stayRange: null } }), TODAY).goal;
+  expect(plain.progress.lead).toMatch(/ to go$/);
+  expect(plain.forecast).not.toBeNull();
+  store.seed(USER_ID, log);
+  await page.goto("/#your-data");
+  await page.locator("#print-data").click();
+  expect(await printCalls(page)).toBe(1);
+  await expectSummary(page, log);
+  await expect(page.locator("#print-summary .print-progress")).toHaveText("0.3 kg above your range around 72.0 kg");
+  await expect(page.locator("#print-summary .print-progress strong")).toHaveText("0.3 kg above your range");
+  const block = page.locator("#print-summary .print-block").filter({ has: page.locator("h2", { hasText: /^Goal$/ }) });
+  await expect(block).toHaveCount(1);
+  await expect(block.locator(".print-detail")).toHaveCount(0);
+  await expect(block).not.toContainText("From your target rate");
+  await expectClean(page, problems);
+});
+
 test("an empty log's buttons are off and say why, and the browser's Print leaves the page as it is", async ({ page, store, problems }) => {
   await stubPrint(page);
   store.seed(USER_ID, { ...seededLog(0), entries: [] });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CM_PER_IN, FORECAST_MAX_DAYS, KG_PER_LB, NOTE_MAX_LENGTH, averageChanges, bodyFat, bodyFatChange, bodyFatHistory, changeTarget, formatWaist, roundWaist, saveWaist, GOAL_STAY_CHOICES, GOAL_STAY_DEFAULT_RANGE, GOAL_STAY_MAX_RANGE, GOAL_STAY_MIN_RANGE, spokenWaist, validWaist, waistParts, formatAmount, formatWeight, fromTenths, heightParts, normalizeUnits, toTenths, weightParts, bmi, calculateRate, calculateTrend, cleanNote, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, goalProgress, goalRateAllowed, goalRateLimit, groupByMonth, maxGoalRate, monthlyReports, normalizeGoal, normalizeReminder, validTimeZone, normalizeState, noteLength, overallRate, recentRange, saveWeight, shiftDate, validDate } from "../dist/model.mjs";
+import { CM_PER_IN, FORECAST_MAX_DAYS, KG_PER_LB, NOTE_MAX_LENGTH, averageChanges, bodyFat, bodyFatChange, bodyFatHistory, changeTarget, formatWaist, roundWaist, saveWaist, GOAL_STAY_CHOICES, GOAL_STAY_DEFAULT_RANGE, GOAL_STAY_MAX_RANGE, GOAL_STAY_MIN_RANGE, spokenWaist, validWaist, waistParts, formatAmount, formatWeight, fromTenths, heightParts, normalizeUnits, toTenths, weightParts, bmi, calculateRate, calculateTrend, cleanNote, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, goalProgress, goalReachedOn, goalRateAllowed, goalRateLimit, groupByMonth, maxGoalRate, monthlyReports, normalizeGoal, normalizeReminder, validTimeZone, normalizeState, noteLength, overallRate, recentRange, saveWeight, shiftDate, validDate } from "../dist/model.mjs";
 import { PREFERENCE_KEYS, QUEUEABLE_OPS, applyOp, applyOps, normalizePreferences, preferencesChange, validPreference } from "../dist/model.mjs";
 import { CONSENT_VERSION, hasConsent, normalizeConsent, roundWeight } from "../dist/model.mjs";
 import { FORECAST_CHART_MAX_DAYS, NOISE_CORRELATION, RATE_INTERVAL_ERRORS, RATE_STEADY_BAND, weeklyTrendWords, forecastReach, forecastTrend, formatRange, spokenRange, tQuantile } from "../dist/model.mjs";
@@ -408,6 +408,75 @@ test("a goal equal to the start weight is about staying there", () => {
   assert.equal(progress.difference, 0.4);
   assert.equal(progress.next, null);
   assert.equal(progress.reached, false);
+});
+
+// Readings as calculateTrend gives them, by day from the first, with each
+// average as given: only `date` and `average` matter to goalReachedOn.
+const readingsOf = averages => averages.map((average, index) => ({ date: dateOf(first + index), average }));
+// A goal from `start` to `target` kg starting on day `startDay`.
+const goalFrom = (start, target, startDay = 0) => normalizeGoal({ weight: target, startWeight: start, startDate: dateOf(first + startDay) });
+
+test("goalReachedOn is null without a goal, or until the average reaches it", () => {
+  assert.equal(goalReachedOn(null, readingsOf([70]), "kg"), null);
+  assert.equal(goalReachedOn(goalFrom(80, 70), [], "kg"), null);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goalFrom(80, 70), readingsOf([79, 75, 71, 70.5, 72]), unit), null);
+  }
+});
+
+test("goalReachedOn gives the first weigh-in whose average reached the goal, even after it moved back", () => {
+  const readings = readingsOf([75, 71, 70, 69.5, 70.3, 71.2]);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goalFrom(80, 70), readings, unit), dateOf(first + 2));
+  }
+  // From the averages of real weigh-ins, through calculateTrend.
+  const entries = Array.from({ length: 26 }, (_, index) => entry(index, index < 5 ? 72 : index < 15 ? 66 : 76));
+  const trend = calculateTrend(entries, entries.at(-1).date);
+  const reachedAt = trend.readings.find(point => toTenths(point.average) <= 700);
+  assert.ok(reachedAt && toTenths(trend.readings.at(-1).average) > 700, "reached, then back above the goal");
+  assert.equal(reachedAt.date, dateOf(first + 7), "(72 × 5 + 66 × 3) / 8 = 69.75");
+  assert.equal(goalReachedOn(goalFrom(80, 70), trend.readings, "kg"), reachedAt.date);
+});
+
+test("goalReachedOn counts only weigh-ins on or after the goal's start date", () => {
+  const readings = readingsOf([69, 69.5, 71, 70.4, 70]);
+  // Reached before the start only.
+  assert.equal(goalReachedOn(goalFrom(80, 70, 2), readingsOf([69, 69.5, 71, 70.4]), "kg"), null);
+  assert.equal(goalReachedOn(goalFrom(80, 70, 2), readings, "kg"), dateOf(first + 4));
+  // On the start date counts.
+  assert.equal(goalReachedOn(goalFrom(80, 70, 1), readings, "kg"), dateOf(first + 1));
+});
+
+test("goalReachedOn counts a goal to stay at its start weight as reached from its start date", () => {
+  const goal = goalFrom(70, 70, 3);
+  for (const unit of ["kg", "lb", "st"]) {
+    assert.equal(goalReachedOn(goal, readingsOf([72, 73]), unit), goal.startDate);
+    assert.equal(goalReachedOn(goal, [], unit), goal.startDate);
+  }
+});
+
+test("goalReachedOn reaches a gain goal from below", () => {
+  const goal = goalFrom(60, 65);
+  assert.equal(goalReachedOn(goal, readingsOf([60, 63, 64.9, 65, 64]), "kg"), dateOf(first + 3));
+  assert.equal(goalReachedOn(goal, readingsOf([60, 66.2, 64]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goal, readingsOf([60, 63, 64.9]), "kg"), null);
+});
+
+test("goalReachedOn compares the average as shown, to 0.1 of the unit", () => {
+  const goal = goalFrom(80, 70);
+  for (const unit of ["kg", "lb", "st"]) {
+    const end = toTenths(70, unit);
+    // Less than half a tenth over the goal shows as the goal.
+    assert.equal(goalReachedOn(goal, readingsOf([75, fromTenths(end + 0.4, unit)]), unit), dateOf(first + 1), unit);
+    assert.equal(goalReachedOn(goal, readingsOf([75, fromTenths(end + 0.6, unit)]), unit), null, unit);
+  }
+  // 70.02 kg shows as 70.0 kg, at the goal, but as 154.4 lb, over its 154.3 lb.
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "lb"), null);
+  assert.equal(goalReachedOn(goal, readingsOf([75, 70.02]), "st"), null);
+  // A goal whose start and target show as one weight is one to stay at.
+  assert.equal(goalReachedOn(goalFrom(70.02, 70, 1), readingsOf([75, 75]), "kg"), dateOf(first + 1));
+  assert.equal(goalReachedOn(goalFrom(70.02, 70, 1), readingsOf([75, 75]), "lb"), null);
 });
 
 test("progress waits for an average, and needs a goal", () => {
