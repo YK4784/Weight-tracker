@@ -1,4 +1,5 @@
-import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, toTenths, weightParts } from "../../dist/model.mjs";
+import { yDomain } from "../../dist/chart.mjs";
+import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, spokenWeight, toTenths, weightParts } from "../../dist/model.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The goal: setting it in the goal dialog, its progress under the average, the
@@ -711,4 +712,171 @@ test("changing the weight unit redraws the goal, its progress and its forecast, 
   await expectRows(page, forecastGoal(progress, -goal.rate, lastDate, TODAY), progress, "st");
   expect(sent.filter(op => op === "set-units")).toHaveLength(2);
   expect(sent).not.toContain("set-goal");
+});
+
+test.describe("the goal's range on the chart", () => {
+  // A goal of 70 kg to stay within 1 kg of, under a log of 30 days between
+  // 74 and 75.5 kg: the goal's line alone would leave 69 kg off the chart.
+  const GOAL = { weight: 70, startDate: dateBefore(30), startWeight: 76, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 };
+  const rangeLog = (unit = "kg", goal = {}) => logOf(i => 74 + i * 0.05, { unit, goal: { ...GOAL, ...goal } });
+  const band = page => page.locator("#trend-chart .goal-range");
+  const key = page => page.locator("#legend-goal-range");
+
+  // Where the chart puts weights: a weight in kg to its y in px, read back from
+  // the gridlines and their labels, which are in the unit shown, with stones
+  // labelled in stones and pounds on a scale of pounds. Also the plot's top
+  // and bottom, from a date's gridline.
+  async function chartAxes(page, unit) {
+    const { grid, plot } = await page.locator("#trend-chart").evaluate(svg => ({
+      grid: [...svg.querySelectorAll("line.grid")].map(line => [Number(line.getAttribute("y1")), line.nextElementSibling.textContent]),
+      plot: (line => ({ top: Number(line.getAttribute("y1")), floor: Number(line.getAttribute("y2")) }))(svg.querySelector("line.grid-v"))
+    }));
+    const valueOf = label => {
+      if (unit !== "st") return Number(label);
+      const [, stones, pounds = "0"] = label.match(/^(\d+) st(?: ([\d.]+))?$/);
+      return Number(stones) * 14 + Number(pounds);
+    };
+    const [[y1, label1], [y2, label2]] = [grid[0], grid.at(-1)];
+    const [v1, v2] = [valueOf(label1), valueOf(label2)];
+    const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+    // Gridlines sit half a pixel down, on the pixel grid.
+    const y = kg => y1 - .5 + (kg * scale - v1) * (y2 - y1) / (v2 - v1);
+    return { y, ...plot };
+  }
+
+  // The band's top and bottom, in px.
+  const bandEdges = async page => {
+    const [top, height] = await Promise.all(["y", "height"].map(name => band(page).getAttribute(name).then(Number)));
+    return { top, bottom: top + height };
+  };
+
+  for (const unit of ["kg", "lb", "st"]) {
+    test(`in ${unit}, a goal to stay around has a band from 69 to 71 kg under its line, which the y axis takes in, and the chart's name says it`, async ({ page, store }) => {
+      // The data and the goal alone put the bottom of the axis above 69 kg.
+      const { entries } = normalizeState(rangeLog(unit));
+      const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+      const days = calculateTrend(entries, TODAY).days;
+      expect(yDomain(days.map(p => ({ average: p.average * scale, weight: p.weight === null ? null : p.weight * scale })), 70 * scale).bottom).toBeGreaterThan(69 * scale);
+      store.seed(USER_ID, rangeLog(unit));
+      await openOverview(page);
+      await expect(band(page)).toHaveCount(1);
+      await expect(key(page)).toBeVisible();
+      await expect(key(page)).toHaveText("Goal range");
+      const { y, top, floor } = await chartAxes(page, unit);
+      const edges = await bandEdges(page);
+      expect(Math.abs(edges.top - y(71))).toBeLessThan(.1);
+      expect(Math.abs(edges.bottom - y(69))).toBeLessThan(.1);
+      // The whole band is inside the plot.
+      expect(edges.top).toBeGreaterThanOrEqual(top);
+      expect(edges.bottom).toBeLessThanOrEqual(floor);
+      // Across the plot, as the goal's line is.
+      const goalLine = page.locator("#trend-chart line.goal");
+      expect(Number(await band(page).getAttribute("x"))).toBeCloseTo(Number(await goalLine.getAttribute("x1")), 1);
+      expect(Number(await band(page).getAttribute("x")) + Number(await band(page).getAttribute("width"))).toBeCloseTo(Number(await goalLine.getAttribute("x2")), 1);
+      // Under the goal's line, the weigh-ins and the average.
+      const order = await page.locator("#trend-chart").evaluate(svg => {
+        const at = selector => [...svg.children].indexOf(svg.querySelector(selector));
+        return { band: at(".goal-range"), goal: at(".goal"), dot: at(".dot"), average: at(".avg, .avg-thin") };
+      });
+      expect(order.band).toBeGreaterThanOrEqual(0);
+      expect(order.band).toBeLessThan(order.goal);
+      expect(order.goal).toBeLessThan(order.dot);
+      expect(order.dot).toBeLessThan(order.average);
+      await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(" Goal " + spokenWeight(70, unit) + ", staying within " + formatAmount(1, unit) + " of it.")));
+    });
+  }
+
+  test("only a goal to stay around has a band and its key: not staying at it, below it, without a choice or without a goal", async ({ page, store }) => {
+    for (const stay of ["at", "beyond", null]) {
+      store.seed(USER_ID, rangeLog("kg", { stay, stayRange: null }));
+      await openOverview(page);
+      await expect(page.locator("#trend-chart line.goal")).toHaveCount(1);
+      await expect(band(page)).toHaveCount(0);
+      await expect(key(page)).toBeHidden();
+      await expect(page.locator("#legend-goal")).toBeVisible();
+      const name = await page.locator("#trend-chart").getAttribute("aria-label");
+      expect(name).toContain(" Goal " + spokenWeight(70) + ".");
+      expect(name).not.toContain("staying within");
+    }
+    store.seed(USER_ID, { ...rangeLog(), goal: null });
+    await openOverview(page);
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+  });
+
+  test("the band and its key go when the goal changes to staying at it, come back with staying around it, and go with the goal", async ({ page, store }) => {
+    store.seed(USER_ID, rangeLog());
+    await openOverview(page);
+    await expect(band(page)).toHaveCount(1);
+    await page.locator("#goal-label").click();
+    await page.locator('#goal-form [name="stay"][value="at"]').check();
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    await page.locator("#goal-label").click();
+    await page.locator('#goal-form [name="stay"][value="around"]').check();
+    await page.locator("#goal-stay-range").fill("2.0");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(band(page)).toHaveCount(1);
+    await expect(key(page)).toBeVisible();
+    const { y } = await chartAxes(page, "kg");
+    const edges = await bandEdges(page);
+    expect(Math.abs(edges.top - y(72))).toBeLessThan(.1);
+    expect(Math.abs(edges.bottom - y(68))).toBeLessThan(.1);
+    await page.locator("#goal-label").click();
+    await page.locator("#clear-goal").click();
+    await page.locator("#confirm-clear-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(page.locator("#legend-goal")).toBeHidden();
+    await expect(band(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+  });
+
+  test("changing the weight unit keeps the band on the same weights", async ({ page, store }) => {
+    store.seed(USER_ID, rangeLog());
+    await openOverview(page);
+    for (const unit of ["lb", "st", "kg"]) {
+      await page.goto("/#settings");
+      await expect(page.locator("#settings-view")).toBeVisible();
+      await page.locator(`#settings-weight-units [data-unit="${unit}"]`).click();
+      await expect(page.locator(`#settings-weight-units [data-unit="${unit}"]`)).toHaveAttribute("aria-pressed", "true");
+      await page.goto("/#overview");
+      await expect(band(page)).toHaveCount(1);
+      await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(", staying within " + formatAmount(1, unit) + " of it.")));
+      const { y } = await chartAxes(page, unit);
+      const edges = await bandEdges(page);
+      expect(Math.abs(edges.top - y(71))).toBeLessThan(.1);
+      expect(Math.abs(edges.bottom - y(69))).toBeLessThan(.1);
+    }
+  });
+
+  for (const theme of ["light", "dark"]) {
+    test(`with the forecast on, in the ${theme} theme, the forecast's band and the goal's range both show, in different fills`, async ({ page, store }) => {
+      await page.addInitScript(value => {
+        try { localStorage.setItem("baseline.theme.v1", value); } catch { /* The theme check then fails. */ }
+      }, theme);
+      // Weigh-ins through yesterday, coming down, so there's a forecast.
+      store.seed(USER_ID, logOf(i => 72 + i * 0.1 + (i % 3 === 0 ? 0.3 : 0), { today: false, goal: { ...GOAL, weight: 71 } }));
+      await openOverview(page);
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
+      await page.locator("#forecast-toggle").click();
+      await expect(page.locator("#trend-chart .band")).toHaveCount(1);
+      await expect(band(page)).toHaveCount(1);
+      await expect(page.locator("#legend-forecast")).toBeVisible();
+      await expect(key(page)).toBeVisible();
+      const fills = await page.locator("#trend-chart").evaluate(svg => {
+        const fill = selector => getComputedStyle(svg.querySelector(selector)).fill;
+        const at = selector => [...svg.children].indexOf(svg.querySelector(selector));
+        return { band: fill(".goal-range"), forecast: fill(".band"), bandAt: at(".goal-range"), forecastAt: at(".band") };
+      });
+      expect(fills.band).not.toBe(fills.forecast);
+      expect(fills.band).not.toBe("none");
+      // Under the forecast's band.
+      expect(fills.bandAt).toBeLessThan(fills.forecastAt);
+      const keys = await page.evaluate(() => [".key-goal-range", ".key-forecast"].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor));
+      expect(keys[0]).not.toBe(keys[1]);
+    });
+  }
 });

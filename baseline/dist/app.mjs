@@ -1,5 +1,5 @@
 import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
-import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
+import { BodyFatChart, TrendChart, goalRange, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
@@ -923,6 +923,8 @@ function printBlock(title, ...children) {
 function printChart(view) {
   const text = ({ x, y, text }, attributes = {}) => svg("text", { x, y, ...attributes }, text);
   const chart = svg("svg", { class: "print-chart", viewBox: view.viewBox, role: "img", "aria-label": view.label });
+  // A goal to stay around has a light band under everything else, its gridlines included.
+  if (view.range) chart.append(svg("rect", { class: "print-goal-range", ...view.range }));
   for (const line of view.grid) chart.append(svg("line", { class: "print-grid", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }), text(line.label, { "text-anchor": "end" }));
   for (const date of view.dates) {
     if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
@@ -1116,11 +1118,12 @@ function leaveFirstRun() {
 // `announce` reads the forecast out, as after a press of Show forecast.
 function drawChart(announce = false) {
   $("legend-goal").hidden = !state.goal;
+  $("legend-goal-range").hidden = !goalRange(state.goal);
   // The forecast looks half as far ahead as the chart looks back.
   const span = dayOf(today) - rangeStart(trend, range, today) + 1;
   const forecast = trendForecast ? forecastTrend(state.entries, today, forecastReach(span), unit()) : null;
   showTrendForecast(forecast, announce);
-  chart.update(trend, range, today, state.goal?.weight ?? null, unit(), forecast);
+  chart.update(trend, range, today, state.goal, unit(), forecast);
 }
 
 // The first weeks of a loss often include water, which makes the pace look

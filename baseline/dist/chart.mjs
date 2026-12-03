@@ -1,4 +1,4 @@
-import { KG_PER_LB, THIN_COUNT, dateOf, dayOf, formatRange, formatWaist, formatWeight, oneDecimal, prettyDate, spokenRange, spokenWaist, spokenWeight, weightParts } from "./model.mjs";
+import { KG_PER_LB, THIN_COUNT, dateOf, dayOf, formatAmount, formatRange, formatWaist, formatWeight, oneDecimal, prettyDate, spokenRange, spokenWaist, spokenWeight, weightParts } from "./model.mjs";
 
 const NS = "http://www.w3.org/2000/svg";
 
@@ -37,6 +37,22 @@ export function yDomain(points, goal = null, steps = null, minPad = .25) {
   const factors = [1, 2, 2.5, 5, 10];
   const step = factors.reduce((best, n) => Math.abs(n - target / power) < Math.abs(best - target / power) ? n : best) * power;
   return { bottom, top, step };
+}
+
+// The band of a goal to stay around (`stay` "around", see normalizeGoal in
+// model.mjs): from its `stayRange` below the goal to as far above it, as
+// { low, high } in kg. Null for a goal to stay at or past, one without a
+// choice, and no goal, which draw no band.
+export function goalRange(goal) {
+  if (goal?.stay !== "around" || !Number.isFinite(goal.weight) || !(goal.stayRange > 0)) return null;
+  return { low: goal.weight - goal.stayRange, high: goal.weight + goal.stayRange };
+}
+
+// What a chart's accessible name says about a goal's band after the goal:
+// ", staying within 1.0 kg of it", in kg, or in pounds for pounds and stones,
+// as the overview's "Within 1.0 kg of your goal". "" without a band.
+export function goalRangeWords(goal, unit = "kg") {
+  return goalRange(goal) ? ", staying within " + formatAmount(goal.stayRange, unit) + " of it" : "";
 }
 
 // Grid steps in pounds for stones: whole pounds, then half a stone and stones.
@@ -426,14 +442,19 @@ export class TrendChart extends Chart {
     this.noted = []; // The points with a note, which have a mark under the plot.
   }
 
-  // `goal` is the goal weight in kg, or null without one. The chart plots in
-  // `unit`, with stones on a scale of pounds. `forecast` is the trend forecast
-  // from the last weigh-in (forecastTrend in model.mjs), or null to show none.
+  // `goal` is the goal as normalizeGoal returns it, its weight in kg alone, or
+  // null without one. A goal to stay around gets its band (see goalRange). The
+  // chart plots in `unit`, with stones on a scale of pounds. `forecast` is the
+  // trend forecast from the last weigh-in (forecastTrend in model.mjs), or
+  // null to show none.
   update(trend, range, today, goal = null, unit = "kg", forecast = null) {
     this.trend = trend;
     this.range = range;
     this.today = today;
-    this.goal = Number.isFinite(goal) ? goal : null;
+    const weight = typeof goal === "object" ? goal?.weight : goal;
+    this.goal = Number.isFinite(weight) ? weight : null;
+    this.goalBand = this.goal === null || typeof goal !== "object" ? null : goalRange(goal);
+    this.goalWords = this.goalBand ? goalRangeWords(goal, unit) : "";
     this.unit = unit;
     this.forecast = forecast;
     this.draw();
@@ -477,10 +498,12 @@ export class TrendChart extends Chart {
     // The scale is in kg or pounds; `y` takes kg.
     const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
     const goal = this.goal;
-    // The band stays on screen too.
+    const goalBand = this.goalBand;
+    // The forecast's band and the goal's band stay on screen too.
     const { bottom, top, step } = yDomain([
       ...points.map(p => ({ average: p.average * scale, weight: p.weight === null ? null : p.weight * scale })),
-      ...ahead.map(p => ({ average: p.low * scale, weight: p.high * scale }))
+      ...ahead.map(p => ({ average: p.low * scale, weight: p.high * scale })),
+      ...goalBand ? [{ average: goalBand.low * scale, weight: goalBand.high * scale }] : []
     ], goal === null ? null : goal * scale, stones ? STONE_STEPS : null);
     // The value at the end of the line: the last weigh-in's average, or with a
     // forecast, its last day's.
@@ -534,7 +557,14 @@ export class TrendChart extends Chart {
     }
     fragment.append(...dayMarks(this.noted.map(p => p.day), x, floor, "note-mark"));
 
-    // The forecast's likely range is a band under everything else, from a
+    // A goal to stay around has a quiet band across the plot, from the bottom
+    // of its range to the top, under the forecast's band and the goal's line.
+    if (goalBand) {
+      const bandTop = coord(y(goalBand.high));
+      fragment.append(svg("rect", { class: "goal-range", x: coord(left), y: bandTop, width: coord(right - left), height: coord(coord(y(goalBand.low)) - bandTop) }));
+    }
+
+    // The forecast's likely range is a band under the data, from a
     // point at the last weigh-in's average to its widest on the last day. A
     // hairline marks the last weigh-in, where the forecast begins.
     if (ahead.length) {
@@ -629,7 +659,7 @@ export class TrendChart extends Chart {
       (reading ? " Last weigh-in " + prettyDate(reading.date, "full") + ", with a 10-day average of " + spokenWeight(reading.average, unit) + "." : "") +
       (parts.some(part => part.thin) ? " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds the last weigh-in’s average after it." : "") +
       (final ? " " + forecastWording(this.forecast, final, unit).summary : "") +
-      (goal === null ? "" : " Goal " + spokenWeight(goal, unit) + ".") +
+      (goal === null ? "" : " Goal " + spokenWeight(goal, unit) + this.goalWords + ".") +
       (this.noted.length ? " Days with notes are marked below the chart." : ""));
   }
 
