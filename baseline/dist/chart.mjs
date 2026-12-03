@@ -439,6 +439,8 @@ export class TrendChart extends Chart {
     super({ wrap: "chart-wrap", canvas: "trend-chart", tooltip: "chart-tooltip", empty: "chart-empty", announce: "chart-announce", cover });
     this.noteKey = document.getElementById("legend-note");
     this.weekendKey = document.getElementById("legend-weekend");
+    // Null on a page from before the band, which a cached copy can still be.
+    this.goalRangeKey = document.getElementById("legend-goal-range");
     this.noted = []; // The points with a note, which have a mark under the plot.
   }
 
@@ -480,6 +482,8 @@ export class TrendChart extends Chart {
     this.noted = points.filter(point => point.note);
     this.noteKey.hidden = !this.noted.length;
     this.weekendKey.hidden = true;
+    // The goal's range shows in the legend while the chart has its band, as the goal does.
+    if (this.goalRangeKey) this.goalRangeKey.hidden = !this.goalBand;
     this.empty.hidden = points.length > 0;
     this.wrap.tabIndex = points.length ? 0 : -1;
     if (!points.length) {
