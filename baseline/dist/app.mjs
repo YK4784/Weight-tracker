@@ -1,5 +1,5 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
-import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
@@ -8,7 +8,8 @@ import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, send
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, progressView } from "./goal.mjs";
-import { dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weightCell } from "./log-views.mjs";
+import { WEEK_ROWS, dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
+import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
@@ -56,6 +57,7 @@ let status; // logStatus for today: whether the log is empty, active or back aft
 let highLow; // recentRange for the days behind today's average: their highest and lowest weigh-ins, or null.
 let fat = []; // bodyFatHistory through today: each waist measurement and its estimate.
 let allWaists = false; // Whether the body fat table lists every measurement.
+let allWeeks = false; // Whether the weekly summary lists every week.
 let waistAutoFill = true; // The waist dialog shows the measurement on its date until the user types in it.
 let deletingWaist = null; // The date of the waist measurement waiting for the user to confirm its deletion.
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
@@ -787,9 +789,9 @@ function showWaistRows() {
   more.setAttribute("aria-expanded", String(allWaists));
 }
 
-// A month of the monthly summary, from its view (see monthView in log-views.mjs).
-function monthItem(report) {
-  const view = monthView(report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+// A month or week of the monthly or weekly summary, from its view (see
+// monthView and weekView in log-views.mjs).
+function periodItem(view) {
   const item = document.createElement("li");
   item.className = "month";
   const head = document.createElement("div");
@@ -831,22 +833,183 @@ function unclearValue(text) {
 function showMonths() {
   const reports = monthlyReports(state.entries, today, unit(), state.goal);
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
-    if (entry.kind === "month") return monthItem(entry.report);
-    const gap = document.createElement("li");
-    gap.className = "month-gap";
-    gap.textContent = entry.text;
-    return gap;
+    if (entry.kind === "month") return periodItem(monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }));
+    return gapItem(entry.text);
   }));
   $("month-list").hidden = !reports.length;
   $("months-empty").hidden = reports.length > 0;
   $("months-note").hidden = !reports.length;
 }
 
-const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#settings": "settings", "#your-data": "data" };
-// "overview", one of the log's views ("entries" or "months"), "settings" or
+// A line for a run of months or weeks without weigh-ins.
+function gapItem(text) {
+  const gap = document.createElement("li");
+  gap.className = "month-gap";
+  gap.textContent = text;
+  return gap;
+}
+
+// Newest week first, as the monthly summary lists months, showing the newest
+// WEEK_ROWS entries until Show all (see weekEntries in log-views.mjs).
+function showWeeks() {
+  const reports = weeklyReports(state.entries, today, unit(), state.goal);
+  const entries = weekEntries(reports, today);
+  const shown = allWeeks ? entries : entries.slice(0, WEEK_ROWS);
+  $("week-list").replaceChildren(...shown.map(entry => entry.kind === "week"
+    ? periodItem(weekView(entry.report, { today, unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
+    : gapItem(entry.text)));
+  $("week-list").hidden = !reports.length;
+  $("weeks-empty").hidden = reports.length > 0;
+  $("weeks-note").hidden = !reports.length;
+  const more = $("weeks-more");
+  more.hidden = entries.length <= WEEK_ROWS;
+  more.textContent = allWeeks ? "Show fewer" : "Show all " + entries.length;
+  more.setAttribute("aria-expanded", String(allWeeks));
+}
+
+// The printed summary (see print.mjs). Print summary and the browser's own
+// Print both fill #print-summary as printing starts, and while <html> carries
+// data-print the print styles show only it. A log without weigh-ins has
+// nothing to print: the buttons are off and say why, and the browser's Print
+// prints the screen as it is.
+function showPrintButtons() {
+  const empty = status.kind === "empty";
+  for (const id of ["print-data", "print-months"]) $(id).disabled = empty;
+  for (const id of ["print-data-reason", "print-months-reason"]) $(id).hidden = !empty;
+}
+
+function printElement(tag, className, text = "") {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  element.textContent = text;
+  return element;
+}
+
+// Labels and values, as in the overview's figures. A null value is a dash,
+// and one that isn't clear yet has a ~, as in the monthly summary.
+function printFigures(figures) {
+  const list = printElement("dl", "print-figures");
+  list.append(...figures.map(({ label, value, note }) => {
+    const item = printElement("div", "print-figure");
+    const detail = document.createElement("dd");
+    detail.append(printElement("span", "print-value", value === null ? "—" : value?.unclear ? "~" + value.text : value));
+    if (note) detail.append(printElement("span", "print-note", note));
+    item.append(printElement("dt", "", label), detail);
+    return item;
+  }));
+  return list;
+}
+
+// A bold lead followed by quieter words, after an optional prefix.
+function printLine(className, { lead = null, rest = "", prefix = "" }) {
+  const line = printElement("p", className, prefix);
+  if (lead) line.append(printElement("strong", "", lead));
+  line.append(rest);
+  return line;
+}
+
+function printBlock(title, ...children) {
+  const block = printElement("section", "print-block");
+  block.append(printElement("h2", "", title), ...children.filter(Boolean));
+  return block;
+}
+
+// The block with the chart of the 10-day average, drawn from printChartView in
+// print.mjs at its fixed size, in print-only classes so it's dark on white in
+// either theme. Its dates, and why its line is dashed, sit beside the heading.
+function printChart(view) {
+  const text = ({ x, y, text }, attributes = {}) => svg("text", { x, y, ...attributes }, text);
+  const chart = svg("svg", { class: "print-chart", viewBox: view.viewBox, role: "img", "aria-label": view.label });
+  for (const line of view.grid) chart.append(svg("line", { class: "print-grid", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }), text(line.label, { "text-anchor": "end" }));
+  for (const date of view.dates) {
+    if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
+    chart.append(text(date, { "text-anchor": "middle" }));
+  }
+  if (view.goal) chart.append(svg("line", { class: "print-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
+  for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "print-avg is-thin" : "print-avg", d: piece.d }));
+  for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "print-avg-single is-thin" : "print-avg-single", cx: point.cx, cy: point.cy, r: 2.5 }));
+  chart.append(svg("circle", { class: "print-end", cx: view.end.cx, cy: view.end.cy, r: 3.5 }), text(view.end.label, { class: "print-end-label" }));
+  if (view.goal) chart.append(text(view.goal.label, { class: "print-goal-label" }));
+  const figure = printElement("figure", "print-chart-figure");
+  figure.append(chart);
+  const block = printBlock(view.title, printElement("p", "print-note", view.caption), view.note && printElement("p", "print-note print-chart-key", view.note), figure);
+  block.classList.add("print-chart-block");
+  return block;
+}
+
+// Empties #print-summary, so the page prints as it is. Closing the log does
+// this too, so no copy of it stays on the page after signing out.
+function clearPrintSummary() {
+  delete document.documentElement.dataset.print;
+  $("print-summary").replaceChildren();
+}
+
+// Fills #print-summary from the log on screen, and says whether there's a summary to print.
+function fillPrintSummary() {
+  if (state && !$("main").hidden) syncDay();
+  const view = state && !$("main").hidden ? printView(state, today) : null;
+  if (!view) {
+    clearPrintSummary();
+    return false;
+  }
+  const section = $("print-summary");
+  const head = printElement("header", "print-head");
+  const heading = printElement("h1", "", view.heading);
+  heading.id = "print-heading";
+  head.append(heading, printElement("p", "print-range", view.range), printElement("p", "print-dates", view.asOf + " · " + view.printed));
+
+  const average = printBlock(view.average.title,
+    printElement("p", "print-hero" + (view.average.stale ? " is-stale" : ""), view.average.value),
+    printElement("p", "print-detail", view.average.detail),
+    printLine("print-trend", view.trend));
+
+  const chartView = printChartView(state, today);
+  const chart = chartView && printChart(chartView);
+
+  const changes = printBlock("Figures",
+    view.figuresNote && printElement("p", "print-detail", view.figuresNote),
+    !view.changes.length && printElement("p", "print-detail", view.changesPending),
+    printFigures([...view.changes, ...view.highLow, ...view.body]));
+
+  let goal = null;
+  if (view.goal) {
+    const { forecast } = view.goal;
+    let lead = null;
+    if (forecast) {
+      lead = printElement("p", "print-detail", forecast.text ?? forecast.before);
+      if (forecast.strong) lead.append(printElement("strong", "", forecast.strong), forecast.after);
+    }
+    goal = printBlock("Goal", printFigures(view.goal.figures), printLine("print-progress", view.goal.progress),
+      lead, forecast && printElement("p", "print-note", forecast.basis));
+  }
+
+  const months = printElement("ol", "print-months");
+  months.append(...view.months.map(month => {
+    const item = printElement("li", "print-month");
+    const title = printElement("div", "print-month-head");
+    title.append(printElement("h3", "", month.title), printElement("p", "print-note", month.detail));
+    item.append(title);
+    if (month.figures.length) item.append(printFigures(month.figures));
+    if (month.note) item.append(printElement("p", "print-detail", month.note));
+    return item;
+  }));
+  const monthly = printBlock("Last " + (view.months.length === 1 ? "month" : view.months.length + " months") + " with weigh-ins", months,
+    view.unclear && printElement("p", "print-note", "~ marks a weekly trend that isn’t clear yet."));
+
+  section.replaceChildren(head, average, ...chart ? [chart] : [], changes, ...goal ? [goal] : [], monthly);
+  document.documentElement.dataset.print = "summary";
+  return true;
+}
+
+function printSummary() {
+  if (fillPrintSummary()) window.print();
+}
+
+const VIEWS = { "#weight-log": "entries", "#monthly-summary": "months", "#weekly-summary": "weeks", "#settings": "settings", "#your-data": "data" };
+// "overview", one of the log's views ("entries", "months" or "weeks"), "settings" or
 // "data" (Your data, linked from Settings and the footer).
 function currentView() { return VIEWS[location.hash] ?? "overview"; }
-const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
+const VIEW_TITLES = { overview: "Baseline", entries: "Weight log · Baseline", months: "Monthly summary · Baseline", weeks: "Weekly summary · Baseline", settings: "Settings · Baseline", data: "Your data · Baseline" };
 const PAGE_TITLES = { log: "Weight log", settings: "Settings", data: "Your data" };
 
 function markCurrent(links, current) {
@@ -860,7 +1023,7 @@ function showPage() {
   const view = currentView();
   // The page: "overview", "log", "settings" or "data". The nav marks the first
   // three; Your data has no link of its own there.
-  const section = view === "entries" || view === "months" ? "log" : view;
+  const section = view === "entries" || view === "months" || view === "weeks" ? "log" : view;
   const isLog = section === "log";
   // A new account's overview is the first-run screen (see showFirstRun).
   const firstRun = section === "overview" && wantsFirstRun();
@@ -875,13 +1038,14 @@ function showPage() {
   // An empty log's overview leaves out Recent entries; the log keeps its line about them.
   $("entries").hidden = !(overview && status.kind !== "empty" || view === "entries");
   $("months").hidden = view !== "months";
+  $("weeks").hidden = view !== "weeks";
   $("settings-view").hidden = section !== "settings";
   $("data-view").hidden = section !== "data";
   // Settings and Your data show the account in full, so the line about it would repeat it.
   $("storage-status").hidden = section === "settings" || section === "data";
   $("footer-data-link").hidden = section === "data";
   markCurrent(["overview-link", "log-link", "settings-link"], section + "-link");
-  markCurrent(["entries-link", "months-link"], view === "months" ? "months-link" : "entries-link");
+  markCurrent(["entries-link", "months-link", "weeks-link"], view === "months" || view === "weeks" ? view + "-link" : "entries-link");
   const first = trend.readings[0];
   const last = trend.readings.at(-1);
   const total = trend.readings.length;
@@ -889,6 +1053,7 @@ function showPage() {
     : (first === last ? prettyDate(first.date, "full") : prettyDate(first.date, "full") + " – " + prettyDate(last.date, "full")) +
       " · " + total + (total === 1 ? " entry" : " entries");
   if (view === "months") showMonths();
+  else if (view === "weeks") showWeeks();
   else if (overview || isLog) showTable(isLog);
   // Body fat sits under the recent entries, on the overview only, unless it's hidden in Settings.
   const bodyFatShown = overview && state.preferences.showBodyFat;
@@ -1014,6 +1179,7 @@ function render() {
   showPage();
   showAccount();
   showLogStatus();
+  showPrintButtons();
 }
 
 // The account: the line at the bottom of the page, the email in Settings, the
@@ -1182,6 +1348,7 @@ function showLog() {
   sheetAutoFill = true;
   rateSource = null;
   allWaists = false;
+  allWeeks = false;
   $("entry-date").value = today;
   for (const form of Object.keys(CHECKED_FIELDS)) closeCheck(form);
   firstRunUnits = null;
@@ -1284,6 +1451,9 @@ function closeLog({ keepOutbox = false } = {}) {
   cacheUpdating = false;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
+  clearPrintSummary();
+  // The summaries' figures leave the page with the log.
+  for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 
@@ -3149,6 +3319,10 @@ $("waist-more").addEventListener("click", () => {
   allWaists = !allWaists;
   showWaistRows();
 });
+$("weeks-more").addEventListener("click", () => {
+  allWeeks = !allWeeks;
+  showWeeks();
+});
 // Picking a date that has a measurement shows it, unless a waist was typed.
 $("waist-date").addEventListener("change", () => {
   if (state.waists.some(item => item.date === $("waist-date").value)) waistAutoFill = true;
@@ -3300,6 +3474,9 @@ $("confirm-undo-import").addEventListener("click", () => {
 });
 $("download-csv").addEventListener("click", downloadCsv);
 $("download-json").addEventListener("click", downloadJson);
+$("print-data").addEventListener("click", printSummary);
+$("print-months").addEventListener("click", printSummary);
+window.addEventListener("beforeprint", fillPrintSummary);
 $("erase-download").addEventListener("click", downloadJson);
 $("delete-data").addEventListener("click", () => openErase("data"));
 $("delete-account").addEventListener("click", () => openErase("account"));
@@ -3349,6 +3526,7 @@ window.addEventListener("hashchange", () => {
   // The consent step stands in for the log until the account agrees.
   if (!state || $("main").hidden) return;
   page = 0;
+  allWeeks = false;
   showPage();
   window.scrollTo({ top: 0, behavior: "auto" });
   // The home-screen shortcut can reach an open window as a new hash.

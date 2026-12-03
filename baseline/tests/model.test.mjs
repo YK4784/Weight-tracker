@@ -5,6 +5,9 @@ import { PREFERENCE_KEYS, QUEUEABLE_OPS, applyOp, applyOps, normalizePreferences
 import { CONSENT_VERSION, hasConsent, normalizeConsent, roundWeight } from "../dist/model.mjs";
 import { FORECAST_CHART_MAX_DAYS, NOISE_CORRELATION, RATE_INTERVAL_ERRORS, RATE_STEADY_BAND, weeklyTrendWords, forecastReach, forecastTrend, formatRange, spokenRange, tQuantile } from "../dist/model.mjs";
 import { asOfDate, rateAsOf } from "../dist/model.mjs";
+import { weekOf, weeklyReports } from "../dist/model.mjs";
+import { readFileSync } from "node:fs";
+import { SEEDED_GOAL, SEEDED_TODAY, seededLog } from "./seeded-log.mjs";
 
 const first = dayOf("2026-03-01");
 const entry = (index, weight) => ({ date: dateOf(first + index), weight });
@@ -1025,6 +1028,111 @@ test("a month ends with its last weigh-in's average, which the days after it don
   }
   const reports = monthlyReports(log, "2026-11-22");
   assert.equal(reports.reduce((sum, report) => sum + report.change, 0).toFixed(1), (november.end.average - reports.at(-1).start.average).toFixed(1), "the changes still add up");
+});
+
+test("monthlyReports gives the same months as before weekly reports shared its code", () => {
+  // The fixture is monthlyReports' output on the seeded log before the change
+  // that added weeklyReports, as JSON, so the key order counts too.
+  const golden = readFileSync(new URL("./fixtures/monthly-reports-seeded.json", import.meta.url), "utf8");
+  const log = seededLog();
+  const goal = normalizeGoal(SEEDED_GOAL);
+  const now = { kg: monthlyReports(log, SEEDED_TODAY, "kg", goal), lb: monthlyReports(log, SEEDED_TODAY, "lb", goal), st: monthlyReports(log, SEEDED_TODAY, "st", goal), noGoal: monthlyReports(log, SEEDED_TODAY, "kg") };
+  assert.equal(JSON.stringify(now) + "\n", golden);
+  // The log has what the comparison needs: months without weigh-ins, and milestones.
+  assert.ok(now.kg.some(report => !report.count));
+  assert.ok(now.kg.some(report => report.milestones.length));
+});
+
+test("weekOf gives the Monday of a date's Monday-to-Sunday week", () => {
+  assert.equal(weekOf("2026-11-30"), "2026-11-30", "a Monday is its own week's");
+  assert.equal(weekOf("2026-12-06"), "2026-11-30", "a Sunday ends the week");
+  assert.equal(weekOf("2026-12-07"), "2026-12-07");
+  assert.equal(weekOf("2026-12-03"), "2026-11-30", "across the month");
+  assert.equal(weekOf("2026-01-01"), "2025-12-29", "and across the year");
+  assert.equal(weekOf("1970-01-01"), "1969-12-29", "before day 0 too");
+});
+
+test("each week runs Monday to Sunday from the average on the Sunday before, newest first", () => {
+  // Daily from Tuesday 1 Sep to Sunday 22 Nov.
+  const reports = weeklyReports(autumn, "2026-11-22");
+  assert.equal(reports.length, 12);
+  assert.deepEqual(reports.map(report => report.week), Array.from({ length: 12 }, (_, i) => dateOf(dayOf("2026-11-16") - 7 * i)));
+  assert.ok(reports.every(report => report.first === report.week && dayOf(report.first) % 7 === dayOf("2026-11-30") % 7), "every week starts on a Monday");
+  const [current, last] = reports;
+  assert.deepEqual([current.partial, current.through, current.count], [true, "2026-11-22", 7], "this week runs through today");
+  assert.deepEqual([last.partial, last.through, last.count], [false, "2026-11-15", 7]);
+  const first = reports.at(-1);
+  assert.deepEqual([first.week, first.count], ["2026-08-31", 6], "the first week, from a Tuesday");
+  assert.deepEqual(first.start, { date: "2026-09-01", average: 80 }, "starts at its first weigh-in");
+  assert.deepEqual(last.start, { date: "2026-11-08", average: 67.3 }, "later weeks start on the Sunday before");
+  assert.deepEqual(current.end, { date: "2026-11-22", average: 64.5 });
+  for (let i = 0; i < reports.length - 1; i++) assert.deepEqual(reports[i].start, reports[i + 1].end, "each week picks up where the one before ended");
+  assert.equal(reports.reduce((sum, report) => sum + report.change, 0).toFixed(1), (64.5 - 80).toFixed(1), "the changes add up");
+  assert.deepEqual(current.rate, moving(-1.4, -1.5, -1.3), "the trend on the week's last weigh-in");
+  assert.equal(first.rate, null, "6 weigh-ins");
+  assert.deepEqual(last.low, { date: "2026-11-15", weight: 80 - 75 / 5 });
+  // The same weeks in pounds round each change to 0.1 lb.
+  const inPounds = weeklyReports(autumn, "2026-11-22", "lb");
+  assert.equal(formatAmount(inPounds[1].change, "lb"), "3.1 lb");
+  assert.deepEqual(inPounds.map(report => report.week), reports.map(report => report.week));
+});
+
+test("a week's start comes from the Sunday before while the average reaches it, or else its first weigh-in", () => {
+  // Daily to Thursday 5 Nov, then 10–12 Nov, and after a break, from Wednesday 25 Nov.
+  const daily = Array.from({ length: 91 }, (_, i) => ({ date: dateOf(dayOf("2026-09-01") + i), weight: 80 - i / 5 }));
+  const log = daily.filter(item => item.date <= "2026-11-05" || item.date >= "2026-11-10" && item.date <= "2026-11-12" || item.date >= "2026-11-25");
+  const [, week23, week16, week9] = weeklyReports(log, "2026-11-30");
+  assert.deepEqual(week9.start, { date: "2026-11-05", average: calculateTrend(log, "2026-11-05").current.average }, "the average on Sunday 8 Nov is as of Thursday 5 Nov");
+  assert.equal(week16.count, 0, "a week without weigh-ins");
+  assert.deepEqual([week16.start, week16.end, week16.change, week16.rate, week16.low], [null, null, null, null, null]);
+  assert.deepEqual(week23.start, { date: "2026-11-25", average: 63 }, "12 Nov's average no longer reaches Sunday 22 Nov");
+  assert.equal(week23.start.average, calculateTrend(log, "2026-11-25").current.average);
+});
+
+test("the week in progress runs through today, even before its first weigh-in", () => {
+  const log = autumn.slice(0, 82); // Through Saturday 21 Nov.
+  const [current, last] = weeklyReports([...log, { date: "2026-11-25", weight: 50 }], "2026-11-24");
+  assert.deepEqual([current.week, current.partial, current.count, current.through, current.start], ["2026-11-23", true, 0, "2026-11-24", null], "weigh-ins after today are left out");
+  assert.deepEqual([last.week, last.partial], ["2026-11-16", false]);
+  // A Monday is the first day of a new partial week.
+  assert.deepEqual(weeklyReports(log, "2026-11-23").slice(0, 2).map(report => [report.week, report.partial, report.through]), [["2026-11-23", true, "2026-11-23"], ["2026-11-16", false, "2026-11-22"]]);
+  assert.deepEqual(weeklyReports([], "2026-11-24"), []);
+  assert.deepEqual(weeklyReports([{ date: "2026-11-25", weight: 50 }], "2026-11-24"), []);
+});
+
+test("a week across the new year is one week, and its lowest weigh-in goes to the most recent of a tie", () => {
+  const log = [
+    { date: "2025-12-29", weight: 80 }, { date: "2025-12-30", weight: 79.5 }, { date: "2025-12-31", weight: 80.2 },
+    { date: "2026-01-02", weight: 79.5 }, { date: "2026-01-04", weight: 79.9 }, { date: "2026-01-05", weight: 79 }
+  ];
+  const [next, week] = weeklyReports(log, "2026-01-05");
+  assert.deepEqual([week.week, week.through, week.count, week.partial], ["2025-12-29", "2026-01-04", 5, false]);
+  assert.deepEqual(week.low, { date: "2026-01-02", weight: 79.5 });
+  assert.deepEqual(week.start, { date: "2025-12-29", average: 80 });
+  assert.deepEqual(week.end, { date: "2026-01-04", average: 79.82 });
+  assert.equal(week.change, -0.2);
+  assert.deepEqual(next.start, week.end);
+});
+
+test("with a goal, a week lists the milestones its average first reached, even a week without weigh-ins", () => {
+  // Daily to Monday 2 Nov, when the average is 68.5. The goal starts a week later.
+  const log = autumn.filter(item => item.date <= "2026-11-02");
+  const goal = normalizeGoal({ weight: 65, startWeight: 70, startDate: "2026-11-09", milestones: 5 });
+  const [current, week9, week2] = weeklyReports(log, "2026-11-22", "kg", goal);
+  assert.deepEqual([week9.count, week9.milestones], [0, [1]], "the average on 9 Nov, as of 2 Nov, is past 69");
+  assert.deepEqual([week2.count, week2.milestones], [1, []], "before the goal began");
+  assert.deepEqual(current.milestones, []);
+  // From the start, the milestones land in the week the average first reached each.
+  const early = normalizeGoal({ weight: 70, startWeight: 80, startDate: "2026-09-01", milestones: 5 });
+  const reached = weeklyReports(autumn, "2026-11-22", "kg", early).filter(report => report.milestones.length).map(report => [report.week, report.milestones]);
+  assert.deepEqual(reached.flatMap(([, milestones]) => milestones).sort(), [1, 2, 3, 4, 5]);
+  for (const [week, milestones] of reached) {
+    for (const index of milestones) {
+      const weight = 80 - index * 2;
+      const day = calculateTrend(autumn, "2026-11-22").days.find(point => Math.round(point.average * 10) <= weight * 10);
+      assert.equal(weekOf(day.date), week, "milestone " + index);
+    }
+  }
 });
 
 test("monthly changes use the averages as shown, and the low goes to the most recent tie", () => {

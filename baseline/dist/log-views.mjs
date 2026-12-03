@@ -1,7 +1,7 @@
-// What the Log's two views show: the weight log table's rows, pages and month
-// headings, and the monthly summary's months and the gaps between them.
-// app.mjs works out the log's figures and writes the page (showTable,
-// showMonths); every decision and string comes from here. Nothing here reads
+// What the Log's three views show: the weight log table's rows, pages and
+// month headings, and the monthly and weekly summaries' periods and the gaps
+// between them. app.mjs works out the log's figures and writes the page
+// (showTable, showMonths, showWeeks); every decision and string comes from here. Nothing here reads
 // the page, storage or the app's state: each function is handed the unit,
 // today's date and the figures, so each branch is tested in Node.
 import { dateOf, dayOf, formatAmount, formatWeight, groupByMonth, prettyDate, weightParts } from "./model.mjs";
@@ -107,18 +107,13 @@ export function milestoneNote(indices, count, goal, unit) {
   return "Reached " + parts.join(steps.length > 1 ? ", and " : " and ") + ".";
 }
 
-// A month of the monthly summary (see monthlyReports in model.mjs): its
-// `title` and `detail` beside it, its `figures` for app.mjs's figure() and
-// the milestone `note`, or "" without milestones. `milestoneCount` and `goal`
-// (in kg) come from the goal's progress, and are only read for a month that
-// reached a milestone. A figure's `value` is null when it's missing, a string,
-// or { unclear: true, text } for a trend that isn't clear yet. Months without
-// weigh-ins have no figures.
-export function monthView(report, { unit, milestoneCount, goal }) {
+// A month or week of a summary, as monthView and weekView give it. `trendLabel`
+// names the weekly trend's figure.
+function periodView(report, { unit, milestoneCount, goal }, { title, period, trendLabel }) {
   const count = !report.count ? "No weigh-ins" : report.count + (report.count === 1 ? " weigh-in" : " weigh-ins");
   const view = {
-    title: monthName(report),
-    detail: (report.partial ? "Partial month · " : "") + count,
+    title,
+    detail: (report.partial ? "Partial " + period + " · " : "") + count,
     figures: [],
     note: report.milestones.length ? milestoneNote(report.milestones, milestoneCount, goal, unit) : ""
   };
@@ -131,28 +126,89 @@ export function monthView(report, { unit, milestoneCount, goal }) {
       item("Start average", weight(start.average), start.date === dateOf(dayOf(report.first) - 1) ? "" : prettyDate(start.date)),
       item("End average", weight(end.average), end.date === report.through ? "" : prettyDate(end.date)),
       item("Change", change === null ? null : signedAmount(change, unit), "", "Not enough weigh-ins"),
-      item("Weekly trend", rate && monthRate(rate, unit), "", "Not enough weigh-ins", Boolean(rate) && rate.state !== "moving"),
+      item(trendLabel, rate && monthRate(rate, unit), "", "Not enough weigh-ins", Boolean(rate) && rate.state !== "moving"),
       item("Lowest weigh-in", weight(low.weight), prettyDate(low.date))
     ];
   }
   return view;
 }
 
-// The monthly summary's list, newest month first, from monthlyReports: each
-// month with weigh-ins or milestones as { kind: "month", report }, and each
-// run of months without either as one { kind: "gap", text } line.
-export function monthEntries(reports) {
+// A month of the monthly summary (see monthlyReports in model.mjs): its
+// `title` and `detail` beside it, its `figures` for app.mjs's figure() and
+// the milestone `note`, or "" without milestones. `milestoneCount` and `goal`
+// (in kg) come from the goal's progress, and are only read for a month that
+// reached a milestone. A figure's `value` is null when it's missing, a string,
+// or { unclear: true, text } for a trend that isn't clear yet. Months without
+// weigh-ins have no figures.
+export function monthView(report, options) {
+  return periodView(report, options, { title: monthName(report), period: "month", trendLabel: "Weekly trend" });
+}
+
+// The days from `from` to `to`, a week or a run of weeks, as short as reads
+// clearly: "Dec 1–7", "Nov 30 – Dec 6", and with the year when it isn't this
+// year, "Dec 1–7, 2025", or when the days span two, "Dec 29, 2025 – Jan 4, 2026".
+export function dateSpan(from, to, today) {
+  const [fromYear, toYear] = [from.slice(0, 4), to.slice(0, 4)];
+  if (fromYear !== toYear) return prettyDate(from, "full") + " – " + prettyDate(to, "full");
+  const year = fromYear === today.slice(0, 4) ? "" : ", " + fromYear;
+  const end = from.slice(0, 7) === to.slice(0, 7) ? "–" + Number(to.slice(8)) : " – " + prettyDate(to);
+  return prettyDate(from) + end + year;
+}
+
+// A week of the weekly summary (see weeklyReports in model.mjs), named by its
+// Monday to Sunday even while it's in progress.
+export const weekName = (report, today) => dateSpan(report.first, dateOf(dayOf(report.first) + 6), today);
+
+// Its weekly trend is fitted over the 21 days up to the week's last weigh-in,
+// so its label says so, to keep it apart from the week's own change.
+export const WEEK_TREND_LABEL = "Weekly trend (last 3 weeks)";
+
+// A week of the weekly summary, as monthView gives a month, with `today` to
+// tell whether its title needs the year.
+export function weekView(report, { today, ...options }) {
+  return periodView(report, options, { title: weekName(report, today), period: "week", trendLabel: WEEK_TREND_LABEL });
+}
+
+// A summary's list, newest first: each period with weigh-ins or milestones as
+// { kind, report }, and each run of periods without either as one
+// { kind: "gap", text } line, with `text` from `gap(run, before)`.
+function periodEntries(reports, kind, gap) {
   const entries = [];
   for (let index = 0; index < reports.length;) {
     const report = reports[index];
     if (report.count || report.milestones.length) {
-      entries.push({ kind: "month", report });
+      entries.push({ kind, report });
       index++;
       continue;
     }
     const run = [];
     while (index < reports.length && !reports[index].count && !reports[index].milestones.length) run.push(reports[index++]);
-    entries.push({ kind: "gap", text: gapText(run, reports[index]) });
+    entries.push({ kind: "gap", text: gap(run, reports[index]) });
   }
   return entries;
 }
+
+// The monthly summary's list, newest month first, from monthlyReports: each
+// month with weigh-ins or milestones as { kind: "month", report }, and each
+// run of months without either as one { kind: "gap", text } line.
+export function monthEntries(reports) {
+  return periodEntries(reports, "month", gapText);
+}
+
+// A run of weeks without weigh-ins, newest first, as one line. `before` is
+// the week with weigh-ins (or milestones) that came before them.
+export function weekGapText(run, before, today) {
+  if (run[0].partial) return run.length === 1 ? "No weigh-ins yet this week." : "No weigh-ins since the week of " + weekName(before, today) + ".";
+  if (run.length === 1) return "No weigh-ins in the week of " + weekName(run[0], today) + ".";
+  return "No weigh-ins for " + run.length + " weeks, " + dateSpan(run.at(-1).first, run[0].through, today) + ".";
+}
+
+// The weekly summary's list, newest week first, from weeklyReports, as
+// monthEntries lists months: { kind: "week", report } or { kind: "gap", text }.
+export function weekEntries(reports, today) {
+  return periodEntries(reports, "week", (run, before) => weekGapText(run, before, today));
+}
+
+// The weekly summary shows this many of its newest entries (weeks or gap
+// lines) until Show all is pressed.
+export const WEEK_ROWS = 12;

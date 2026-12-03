@@ -49,6 +49,7 @@
   <link rel="modulepreload" href="./sync.mjs">
   <link rel="modulepreload" href="./goal.mjs">
   <link rel="modulepreload" href="./log-views.mjs">
+  <link rel="modulepreload" href="./print.mjs">
   <link rel="modulepreload" href="./auth.mjs">
   <link rel="modulepreload" href="./config.mjs">
   <script type="module" src="./app.mjs"></script>
@@ -160,6 +161,7 @@
     <nav class="nav log-tabs" id="log-tabs" aria-label="Weight log" hidden>
       <a id="entries-link" href="#weight-log">Entries</a>
       <a id="months-link" href="#monthly-summary">Monthly summary</a>
+      <a id="weeks-link" href="#weekly-summary">Weekly summary</a>
     </nav>
 
     <!-- A new account's overview, until its first weigh-in or "Skip for now"
@@ -312,6 +314,18 @@
       <ol class="month-list" id="month-list"></ol>
       <p class="table-empty" id="months-empty" hidden>Your monthly summary will appear here after your first weigh-in.</p>
       <p class="note" id="months-note">Each month starts with the 10-day average as it began and ends with the average on its last weigh-in, so it picks up where the month before ended. When an average comes from a weigh-in on another day, as when a month’s last weigh-in comes before its last day or the log starts partway through a month, a date shows which day. The weekly trend is as it stood on the month’s last weigh-in, and milestones show in the month your average first reached them. ~ marks a weekly trend that isn’t clear yet: the weigh-ins so far can’t tell it apart from day-to-day swings.</p>
+      <div class="print-action">
+        <button class="small-button" type="button" id="print-months" aria-describedby="print-months-reason">Print summary</button>
+        <p class="print-reason" id="print-months-reason" hidden>Your summary prints once you’ve logged a weigh-in.</p>
+      </div>
+    </section>
+
+    <section class="months weeks" id="weeks" aria-labelledby="weeks-title" hidden>
+      <h2 class="sr-only" id="weeks-title">Weekly summary</h2>
+      <ol class="month-list" id="week-list"></ol>
+      <button class="small-button waist-more" type="button" id="weeks-more" aria-controls="week-list" aria-expanded="false" hidden>Show all</button>
+      <p class="table-empty" id="weeks-empty" hidden>Your weekly summary will appear here after your first weigh-in.</p>
+      <p class="note" id="weeks-note">Each week runs Monday to Sunday. Its change is how far your 10-day average moved during the week, from the average as the week began to the average on its last weigh-in, so each week picks up where the one before ended. The weekly trend is different: it’s fitted over the 21 days up to the week’s last weigh-in, so it covers the last 3 weeks, not the week alone. When an average comes from a weigh-in on another day, a date shows which day. Milestones show in the week your average first reached them. ~ marks a weekly trend that isn’t clear yet: the weigh-ins so far can’t tell it apart from day-to-day swings.</p>
     </section>
 
     <section class="body-fat" id="body-fat" aria-labelledby="fat-title">
@@ -549,10 +563,13 @@
           <div class="setting-text">
             <h3>Download</h3>
             <p>Your weigh-ins as a spreadsheet, with each one’s note and 10-day average. Or everything in your log as JSON: weigh-ins with their notes and where imported ones came from, waist measurements, height, the body fat formula, your goal, units, what the overview shows, reminder time and your agreement to the health data policy. Importing that file in Baseline restores its weigh-ins with their notes and its waist measurements on dates your log doesn’t have, and its height, goal and body fat formula where your log has none.</p>
+            <p>Print summary prints one page, or saves it as a PDF, with your 10-day average and a chart of it over the last 90 days, weekly trend, changes, goal and last six months, made on this device. It leaves out your notes, each weigh-in and your account.</p>
+            <p class="print-reason" id="print-data-reason" hidden>Your summary prints once you’ve logged a weigh-in.</p>
           </div>
           <div class="setting-actions">
             <button class="small-button" type="button" id="download-csv">Download weigh-ins (CSV)</button>
             <button class="small-button" type="button" id="download-json">Download everything (JSON)</button>
+            <button class="small-button" type="button" id="print-data" aria-describedby="print-data-reason">Print summary</button>
           </div>
         </div>
         <div class="setting-row wide-actions">
@@ -755,6 +772,10 @@
     <p class="toast-message" id="toast-message" role="status" aria-live="polite"></p>
     <div class="toast-actions" id="toast-actions"></div>
   </div>
+  <!-- The summary that prints, from Print summary or the browser's own Print.
+       It's filled as printing starts (see fillPrintSummary in app.mjs and
+       print.mjs), and never shows on screen. -->
+  <section class="print-summary" id="print-summary" aria-labelledby="print-heading" hidden></section>
   <noscript><p class="noscript">Enable JavaScript to calculate your moving average and save weigh-ins.</p></noscript>
 </body>
 </html>

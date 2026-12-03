@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { calculateRate, calculateTrend, dateOf, dayOf, formatAmount, formatWeight, monthlyReports, normalizeGoal, prettyDate } from "../dist/model.mjs";
 import { UNCLEAR_MARK, gapText, icon } from "../dist/words.mjs";
+import { WEEK_ROWS, WEEK_TREND_LABEL, dateSpan, weekEntries, weekGapText, weekName, weekView } from "../dist/log-views.mjs";
+import { weeklyReports } from "../dist/model.mjs";
 import { OVERVIEW_ROWS, PAGE_SIZE, dateCell, entryRows, milestoneNote, monthEntries, monthRate, monthView, rateCell, signedAmount, signedRateAmount, tableBodies, tablePage, weightCell } from "../dist/log-views.mjs";
 
 // The Log's two views: what the weight log table's rows, pages and month
@@ -302,4 +304,103 @@ test("monthEntries and monthView describe what monthlyReports finds in a real lo
   assert.deepEqual(november.figures.map(figure => figure.label), ["Start average", "End average", "Change", "Weekly trend", "Lowest weigh-in"]);
   assert.equal(november.figures[4].value, formatWeight(74.2, "kg"));
   assert.equal(november.figures[4].note, short("2026-11-19"));
+});
+
+// The weekly summary. TODAY is Tuesday 1 Dec 2026.
+const week = (first, extra = {}) => ({
+  week: first, first, through: shiftDays(first, 6), partial: false, count: 7,
+  start: { date: shiftDays(first, -1), average: 80 }, end: { date: shiftDays(first, 6), average: 79.6 },
+  change: -0.4, rate: { state: "moving", perWeek: -0.4 }, low: { date: shiftDays(first, 5), weight: 79.2 },
+  milestones: [], ...extra
+});
+const emptyWeek = (first, extra = {}) => week(first, { count: 0, start: null, end: null, change: null, rate: null, low: null, ...extra });
+
+test("dateSpan names a week's days, with the year only when it isn't this year or they span two", () => {
+  assert.equal(dateSpan("2026-11-16", "2026-11-22", TODAY), "Nov 16–22");
+  assert.equal(dateSpan("2026-11-30", "2026-12-06", TODAY), "Nov 30 – Dec 6");
+  assert.equal(dateSpan("2025-12-01", "2025-12-07", TODAY), "Dec 1–7, 2025");
+  assert.equal(dateSpan("2025-11-24", "2025-12-14", TODAY), "Nov 24 – Dec 14, 2025");
+  assert.equal(dateSpan("2025-12-29", "2026-01-04", TODAY), "Dec 29, 2025 – Jan 4, 2026");
+  assert.equal(dateSpan("2025-12-29", "2026-01-04", "2026-01-02"), "Dec 29, 2025 – Jan 4, 2026", "even in one of those years");
+  assert.equal(weekName(week("2026-11-30", { partial: true, through: TODAY }), TODAY), "Nov 30 – Dec 6", "the week in progress is named Monday to Sunday");
+});
+
+test("weekView gives a week's dates, weigh-ins and figures, with the trend labelled as the last 3 weeks", () => {
+  for (const unit of UNITS) {
+    const weight = kg => formatWeight(kg, unit);
+    assert.deepEqual(weekView(week("2026-11-16"), { today: TODAY, unit }), {
+      title: "Nov 16–22", detail: "7 weigh-ins", note: "",
+      figures: [
+        { label: "Start average", value: weight(80), note: "", missing: "", quiet: false },
+        { label: "End average", value: weight(79.6), note: "", missing: "", quiet: false },
+        { label: "Change", value: signedAmount(-0.4, unit), note: "", missing: "Not enough weigh-ins", quiet: false },
+        { label: "Weekly trend (last 3 weeks)", value: signedRateAmount(-0.4, unit), note: "", missing: "Not enough weigh-ins", quiet: false },
+        { label: "Lowest weigh-in", value: weight(79.2), note: "Nov 21", missing: "", quiet: false }
+      ]
+    });
+    // Averages from other days say which.
+    const asOf = weekView(week("2026-11-16", { start: { date: "2026-11-12", average: 80 }, end: { date: "2026-11-20", average: 79.6 } }), { today: TODAY, unit });
+    assert.deepEqual(asOf.figures.slice(0, 2).map(figure => figure.note), ["Nov 12", "Nov 20"]);
+    const partial = weekView(week("2026-11-30", { partial: true, through: TODAY, count: 1, end: { date: TODAY, average: 79.5 }, low: { date: TODAY, weight: 79.4 } }), { today: TODAY, unit });
+    assert.deepEqual([partial.title, partial.detail, partial.figures[1].note], ["Nov 30 – Dec 6", "Partial week · 1 weigh-in", ""]);
+    // A missing, steady or unclear trend, as months show them.
+    const missing = weekView(week("2026-11-16", { change: null, rate: null }), { today: TODAY, unit });
+    assert.deepEqual(missing.figures.slice(2, 4).map(figure => [figure.value, figure.missing]), [[null, "Not enough weigh-ins"], [null, "Not enough weigh-ins"]]);
+    assert.deepEqual(weekView(week("2026-11-16", { rate: { state: "steady", perWeek: 0 } }), { today: TODAY, unit }).figures[3], { label: WEEK_TREND_LABEL, value: "Steady", note: "", missing: "Not enough weigh-ins", quiet: true });
+    assert.deepEqual(weekView(week("2026-11-16", { rate: { state: "unclear", perWeek: -0.2 } }), { today: TODAY, unit }).figures[3].value, { unclear: true, text: signedRateAmount(-0.2, unit) });
+    // Milestones, with or without weigh-ins.
+    assert.equal(weekView(week("2026-11-16", { milestones: [2] }), { today: TODAY, unit, milestoneCount: 4, goal: 70 }).note, "Reached milestone 2 of 4.");
+    assert.deepEqual(weekView(emptyWeek("2026-11-16", { milestones: [4] }), { today: TODAY, unit, milestoneCount: 4, goal: 70 }), { title: "Nov 16–22", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
+  }
+  assert.equal(weekView(week("2025-12-29"), { today: TODAY, unit: "kg" }).title, "Dec 29, 2025 – Jan 4, 2026");
+});
+
+test("weekEntries lists weeks with weigh-ins or milestones, and each run of weeks without either as one gap", () => {
+  const now = week("2026-11-30", { partial: true, through: TODAY });
+  const w23 = emptyWeek("2026-11-23");
+  const w16 = week("2026-11-16");
+  const w9 = emptyWeek("2026-11-09");
+  const w2 = emptyWeek("2026-11-02");
+  const oct26 = emptyWeek("2026-10-26");
+  const oct19 = emptyWeek("2026-10-19", { milestones: [1] });
+  const oct12 = week("2026-10-12");
+  assert.deepEqual(weekEntries([now, w23, w16, w9, w2, oct26, oct19, oct12], TODAY), [
+    { kind: "week", report: now },
+    { kind: "gap", text: "No weigh-ins in the week of Nov 23–29." },
+    { kind: "week", report: w16 },
+    { kind: "gap", text: "No weigh-ins for 3 weeks, Oct 26 – Nov 15." },
+    { kind: "week", report: oct19 },
+    { kind: "week", report: oct12 }
+  ]);
+  // This week without weigh-ins yet, alone or with the weeks before it.
+  const empty = emptyWeek("2026-11-30", { partial: true, through: TODAY });
+  assert.deepEqual(weekEntries([empty, w16], TODAY), [{ kind: "gap", text: "No weigh-ins yet this week." }, { kind: "week", report: w16 }]);
+  assert.deepEqual(weekEntries([empty, w23, w16], TODAY)[0], { kind: "gap", text: "No weigh-ins since the week of Nov 16–22." });
+  assert.equal(weekGapText([emptyWeek("2026-01-05"), emptyWeek("2025-12-29")], week("2025-12-22"), TODAY), "No weigh-ins for 2 weeks, Dec 29, 2025 – Jan 11, 2026.");
+  assert.deepEqual(weekEntries([], TODAY), []);
+  assert.equal(WEEK_ROWS, 12);
+});
+
+test("weekEntries and weekView describe what weeklyReports finds in a real log, in each unit", () => {
+  // Daily for two weeks to Sunday 15 Nov, then nothing until Tuesday 1 Dec.
+  const entries = [
+    ...Array.from({ length: 14 }, (_, index) => ({ date: shiftDays("2026-11-02", index), weight: 80 - index * 0.2 })),
+    { date: TODAY, weight: 77 }
+  ];
+  const goal = normalizeGoal({ weight: 76, startWeight: 80, startDate: "2026-11-02", rate: 0.5 });
+  for (const unit of UNITS) {
+    const listed = weekEntries(weeklyReports(entries, TODAY, unit, goal), TODAY);
+    const views = listed.map(entry => entry.kind === "week" ? weekView(entry.report, { today: TODAY, unit, milestoneCount: 4, goal: 76 }) : entry.text);
+    assert.deepEqual(views.map(view => view.title ?? view), ["Nov 30 – Dec 6", "No weigh-ins for 2 weeks, Nov 16–29.", "Nov 9–15", "Nov 2–8"]);
+    const [current, , second, first] = views;
+    assert.equal(current.detail, "Partial week · 1 weigh-in");
+    assert.equal(current.figures[0].value, formatWeight(77, unit), "no average reaches Sunday 29 Nov, so this week starts at its first weigh-in");
+    assert.equal(current.figures[0].note, "Dec 1");
+    assert.equal(first.figures[0].note, "Nov 2", "the first week starts at its first weigh-in, not on the Sunday before");
+    assert.equal(second.figures[0].note, "", "the second starts on the Sunday before");
+    assert.equal(second.figures[1].note, "");
+    assert.equal(second.figures[3].label, WEEK_TREND_LABEL);
+    assert.equal(second.figures[4].value, formatWeight(77.4, unit));
+    assert.equal(second.figures[4].note, short("2026-11-15"));
+  }
 });
