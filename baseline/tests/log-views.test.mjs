@@ -5,6 +5,7 @@ import { calculateRate, calculateTrend, dateOf, dayOf, formatAmount, formatWeigh
 import { UNCLEAR_MARK, gapText, icon } from "../dist/words.mjs";
 import { WEEK_ROWS, WEEK_TREND_LABEL, dateSpan, weekEntries, weekGapText, weekName, weekView } from "../dist/log-views.mjs";
 import { weeklyReports } from "../dist/model.mjs";
+import { foldText, filterReadings, noteFilterStatus, noteFilterView, noteMatches } from "../dist/log-views.mjs";
 import { OVERVIEW_ROWS, PAGE_SIZE, dateCell, entryRows, milestoneNote, monthEntries, monthRate, monthView, rateCell, signedAmount, signedRateAmount, tableBodies, tablePage, weightCell } from "../dist/log-views.mjs";
 
 // The Log's two views: what the weight log table's rows, pages and month
@@ -403,4 +404,99 @@ test("weekEntries and weekView describe what weeklyReports finds in a real log, 
     assert.equal(second.figures[4].value, formatWeight(77.4, unit));
     assert.equal(second.figures[4].note, short("2026-11-15"));
   }
+});
+
+// Finding notes on the Log's Entries tab.
+
+test("foldText drops case and accents, so a search reads Café as cafe", () => {
+  assert.equal(foldText("Café"), "cafe");
+  assert.equal(foldText("ÉLAN Über naïve Ñ"), "elan uber naive n");
+  // Composed and decomposed forms fold alike.
+  assert.equal(foldText("Cafe\u0301"), foldText("Caf\u00e9"));
+  assert.equal(foldText("İstanbul"), "istanbul");
+});
+
+test("noteMatches finds the query in a note without case, accents or the spaces around it", () => {
+  assert.equal(noteMatches("Café with friends", "cafe"), true);
+  assert.equal(noteMatches("cafe with friends", "CAFÉ"), true);
+  assert.equal(noteMatches("after travel", "TRAVEL"), true);
+  assert.equal(noteMatches("after travel", "  travel  "), true);
+  assert.equal(noteMatches("after travel", "ill"), false);
+  // Spaces inside the query count.
+  assert.equal(noteMatches("after travel", "r t"), true);
+  assert.equal(noteMatches("after travel", "aftertravel"), false);
+  // An empty or blank query matches every note, and nothing matches no note.
+  assert.equal(noteMatches("new scale", ""), true);
+  assert.equal(noteMatches("new scale", "   "), true);
+  assert.equal(noteMatches("new scale"), true);
+  for (const note of [undefined, null, ""]) {
+    assert.equal(noteMatches(note, ""), false);
+    assert.equal(noteMatches(note, "scale"), false);
+  }
+});
+
+const NOTED = [
+  { date: "2026-11-01", weight: 80, average: 80, note: "New scale" },
+  { date: "2026-11-02", weight: 79.8, average: 79.9 },
+  { date: "2026-11-03", weight: 79.6, average: 79.8, note: "Café dinner" },
+  { date: "2026-11-04", weight: 79.9, average: 79.83, note: "" },
+  { date: "2026-11-05", weight: 79.4, average: 79.74, note: "after travel" }
+];
+
+test("filterReadings lists every reading without a filter, and with one only those whose note matches, as they are", () => {
+  assert.equal(filterReadings(NOTED, { notesOnly: false, query: "" }), NOTED);
+  assert.equal(filterReadings(NOTED, { notesOnly: false, query: "  " }), NOTED);
+  assert.equal(filterReadings(NOTED), NOTED);
+  const dates = filter => filterReadings(NOTED, filter).map(point => point.date);
+  assert.deepEqual(dates({ notesOnly: true, query: "" }), ["2026-11-01", "2026-11-03", "2026-11-05"]);
+  // A search implies Notes only.
+  assert.deepEqual(dates({ notesOnly: false, query: "cafe" }), ["2026-11-03"]);
+  assert.deepEqual(dates({ notesOnly: true, query: " CAFÉ " }), ["2026-11-03"]);
+  assert.deepEqual(dates({ notesOnly: false, query: "e" }), ["2026-11-01", "2026-11-03", "2026-11-05"]);
+  assert.deepEqual(dates({ notesOnly: false, query: "xyz" }), []);
+  // The readings themselves, averages and all, are the ones handed in.
+  assert.equal(filterReadings(NOTED, { notesOnly: true })[1], NOTED[2]);
+});
+
+test("noteFilterStatus counts the weigh-ins with notes or the notes that match, and says when none do", () => {
+  assert.equal(noteFilterStatus(4), "4 weigh-ins with notes");
+  assert.equal(noteFilterStatus(1), "1 weigh-in with a note");
+  assert.equal(noteFilterStatus(1234), "1,234 weigh-ins with notes");
+  assert.equal(noteFilterStatus(2, "travel"), "2 notes match “travel”");
+  assert.equal(noteFilterStatus(1, "travel"), "1 note matches “travel”");
+  assert.equal(noteFilterStatus(0, "xyz"), "No notes match “xyz”.");
+});
+
+test("noteFilterView shows the controls only while a weigh-in has a note, and filters only with one", () => {
+  const plain = NOTED.map(({ note, ...point }) => point);
+  // No notes: no controls, and a filter left on does nothing.
+  for (const filter of [{ notesOnly: false, query: "" }, { notesOnly: true, query: "" }, { notesOnly: true, query: "scale" }]) {
+    assert.deepEqual(noteFilterView(plain, filter), { controls: false, active: false, readings: plain, message: "", empty: false });
+  }
+  assert.deepEqual(noteFilterView([], { notesOnly: true, query: "x" }), { controls: false, active: false, readings: [], message: "", empty: false });
+  // Notes but no filter: the whole log, no status.
+  const off = noteFilterView(NOTED, { notesOnly: false, query: " " });
+  assert.deepEqual(off, { controls: true, active: false, readings: NOTED, message: "", empty: false });
+  assert.equal(off.readings, NOTED);
+  const only = noteFilterView(NOTED, { notesOnly: true, query: "" });
+  assert.deepEqual(only, { controls: true, active: true, readings: [NOTED[0], NOTED[2], NOTED[4]], message: "3 weigh-ins with notes", empty: false });
+  // The status quotes the query as typed, less the spaces around it.
+  const found = noteFilterView(NOTED, { notesOnly: false, query: "  TRAVEL " });
+  assert.deepEqual(found, { controls: true, active: true, readings: [NOTED[4]], message: "1 note matches “TRAVEL”", empty: false });
+  const none = noteFilterView(NOTED, { notesOnly: true, query: "xyz" });
+  assert.deepEqual(none, { controls: true, active: true, readings: [], message: "No notes match “xyz”.", empty: true });
+});
+
+test("filtered rows keep the trend of the whole log, and page from the newest", () => {
+  // 40 daily weigh-ins, every third with a note: the filtered rows' averages
+  // are those of the whole log on the same dates.
+  const entries = Array.from({ length: 40 }, (_, index) => ({ date: shiftDays(TODAY, index - 39), weight: 80 - index * 0.1 + (index % 2 ? 0.3 : 0), ...index % 3 === 0 ? { note: "Day " + index } : {} }));
+  const { readings } = calculateTrend(entries, TODAY);
+  const { readings: shown } = noteFilterView(readings, { notesOnly: true, query: "" });
+  assert.equal(shown.length, 14);
+  for (const point of shown) assert.equal(point, readings.find(item => item.date === point.date));
+  const first = tablePage({ total: shown.length, page: 0, isLog: true });
+  assert.deepEqual(first, { page: 0, pages: 1, start: 0, end: 14 });
+  const day = noteFilterView(readings, { notesOnly: false, query: "day 3" }).readings.map(point => point.note);
+  assert.deepEqual(day, ["Day 3", "Day 30", "Day 33", "Day 36", "Day 39"]);
 });

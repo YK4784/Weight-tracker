@@ -9,6 +9,7 @@ It's an installable web app that works offline and keeps one log in sync across 
 ## Features
 
 - **A daily log** in kilograms, pounds, or stones and pounds, with a note per day. If a weight looks mistyped, Baseline asks before saving it and names the likely cause: a unit mix-up or a slipped decimal point.
+- **Finding notes** in the weight log: search them, ignoring case and accents, or list only the weigh-ins with a note.
 - **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
 - **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace.
@@ -70,7 +71,7 @@ baseline/
     app.mjs                Views, events and the sync loop
     model.mjs              Every calculation, and the checks on what's typed
     goal.mjs               What the goal's progress, forecast and fast-loss note say
-    log-views.mjs          What the weight log table and the monthly and weekly summaries show
+    log-views.mjs          What the weight log table, its note search, and the monthly and weekly summaries show
     print.mjs              What the printed summary says
     chart.mjs              The weight and body fat charts, in SVG
     importers.mjs          Import formats, run off the page in import-worker.mjs

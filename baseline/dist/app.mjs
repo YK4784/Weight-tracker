@@ -8,7 +8,7 @@ import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, send
 import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
-import { WEEK_ROWS, dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
+import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
@@ -67,6 +67,7 @@ let range = "30";
 // until Show forecast is pressed.
 let trendForecast = false;
 let page = 0;
+let noteFilter = { notesOnly: false, query: "" }; // Finding notes on the log's Entries tab. It stays until sign-out.
 let editingDate = null;
 let autoFill = true; // The log form shows the weigh-in on its date until the user types in it.
 let entryEdits = 0; // Counts what's typed into the log form, so a save that's answered later doesn't refill it.
@@ -78,7 +79,7 @@ let worker = null; // The service worker's registration, which receives reminder
 let deviceEndpoint = null; // This device's push subscription, if it has one.
 
 // Where focus goes when the entries or the waist measurements have no row to take it.
-const entriesFallback = () => [$("table-empty"), $("main")];
+const entriesFallback = () => [$("table-empty"), $("note-filter-clear"), $("note-search"), $("main")];
 const waistFallback = () => [...$("body-fat").querySelectorAll("[data-waist]"), $("main")];
 // The goal's controls, for focus once the button that opened the goal dialog
 // has gone, as Edit goal goes with the forecast.
@@ -720,10 +721,16 @@ function syncEntryForm() {
     : logAge() < NEW_LOG_DAYS || date !== today ? "Choose an earlier date to add a past weigh-in." : "";
 }
 
-// The log page groups each page's rows by month (see tableBodies in log-views.mjs).
+// The log page groups each page's rows by month (see tableBodies in log-views.mjs),
+// and on it, notes can be found (see noteFilterView). Overview's Recent entries
+// are never filtered.
 function showTable(isLog) {
-  const readings = trend.readings;
+  const filter = isLog ? noteFilterView(trend.readings, noteFilter) : null;
+  const readings = filter ? filter.readings : trend.readings;
   const total = readings.length;
+  $("note-filter").hidden = !filter?.controls;
+  $("note-filter-status").textContent = filter?.message ?? "";
+  $("note-filter-clear").hidden = !filter?.empty;
   const shown = tablePage({ total, page, isLog });
   page = shown.page;
   const rows = readings.slice(shown.start, shown.end).reverse()
@@ -731,10 +738,10 @@ function showTable(isLog) {
   // The note on "~" shows while a row shown has one.
   $("trend-note").hidden = !rows.some(point => point.rate?.state === "unclear");
   $("entries-title").textContent = isLog ? "All entries" : "Recent entries";
-  $("view-log").hidden = isLog || !total;
+  $("view-log").hidden = isLog || !trend.readings.length;
   $("action-heading").hidden = !total;
   const table = $("entry-table");
-  $("table-empty").hidden = total > 0;
+  $("table-empty").hidden = trend.readings.length > 0;
   rebuildRows(table, "data-edit", () => {
     for (const body of [...table.tBodies]) body.remove();
     table.insertAdjacentHTML("beforeend", tableBodies(rows, { isLog, unit: unit(), today }));
@@ -1459,6 +1466,8 @@ function closeLog({ keepOutbox = false } = {}) {
   clearPrintSummary();
   // The summaries' figures leave the page with the log.
   for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
+  // So does the search in its notes.
+  setNoteFilter({ notesOnly: false, query: "" });
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 
@@ -3280,6 +3289,24 @@ $("forecast-toggle").addEventListener("click", () => {
   drawChart(true);
 });
 $("quick-log").addEventListener("click", () => focusEntry());
+// Finding notes in the log. Each change starts again from the first page.
+function setNoteFilter(filter) {
+  noteFilter = filter;
+  $("note-search").value = filter.query;
+  $("notes-only").checked = filter.notesOnly;
+}
+function filterNotes(filter) {
+  setNoteFilter(filter);
+  page = 0;
+  if (state && currentView() === "entries") showTable(true);
+}
+$("note-search").addEventListener("input", () => filterNotes({ ...noteFilter, query: $("note-search").value }));
+$("notes-only").addEventListener("change", () => filterNotes({ ...noteFilter, notesOnly: $("notes-only").checked }));
+// Clear empties the search and turns Notes only off, then focus goes to the search.
+$("note-filter-clear").addEventListener("click", () => {
+  filterNotes({ notesOnly: false, query: "" });
+  $("note-search").focus();
+});
 $("prev-page").addEventListener("click", () => { page--; showTable(true); });
 $("next-page").addEventListener("click", () => { page++; showTable(true); });
 

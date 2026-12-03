@@ -169,6 +169,25 @@ for (const theme of THEMES) {
           await expectNoSideScroll(page);
         });
 
+        // The log's Entries tab with notes, so the controls to find them show:
+        // with a search that finds some, and with one that finds none and offers Clear.
+        test("the log with its notes filtered", async ({ page, store }) => {
+          const log = seededLog(30);
+          store.seed(USER_ID, { ...log, entries: log.entries.map((entry, index) => index % 4 ? entry : { ...entry, note: index % 8 ? "Café after travel" : "New scale" }) });
+          await open(page, { theme, width, hash: "#weight-log" });
+          await expect(page.locator("#note-filter")).toBeVisible();
+          await page.locator("#notes-only").check();
+          await page.locator("#note-search").fill("cafe");
+          await expect(page.locator("#note-filter-status")).toHaveText(/match/);
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+          await page.locator("#note-search").fill("a search that finds nothing at all in these notes");
+          await expect(page.locator("#note-filter-clear")).toBeVisible();
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         for (const [name, hash, view] of VIEWS) {
           test(name, async ({ page, store }) => {
             store.seed(USER_ID, seededLog(30));

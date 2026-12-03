@@ -491,6 +491,15 @@ tbody:first-of-type .month-row th { padding-top: 20px; }
 .row-action .icon-button::before { inset: min(0px, calc((100% - 44px) / 2)) 0 min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 44px)); }
 @media (hover: hover) { .icon-button:hover { background: var(--sunken); color: var(--ink); } }
 .short-label { display: none; }
+/* Finding notes in the log: a search field and Notes only, with its count under them. */
+.note-filter { margin-top: 16px; }
+.note-filter-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 20px; }
+.note-search { flex: 1 1 220px; max-width: 360px; }
+.note-search .input-frame input { min-height: 44px; padding-block: 8px; font-size: 1rem; }
+.note-only { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 500; cursor: pointer; }
+.note-only input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.note-filter-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 8px; }
+.note-filter-status { color: var(--ink-3); font-size: .875rem; overflow-wrap: anywhere; }
 .table-empty { padding: 28px 0; color: var(--ink-3); }
 .pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 16px; color: var(--ink-3); }
 .pagination > div { display: flex; gap: 8px; }
