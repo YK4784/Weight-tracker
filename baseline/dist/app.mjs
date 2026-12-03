@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -1768,6 +1768,38 @@ function writeRate(kg) {
   $("goal-rate").value = kg ? String(typedRate(kg)) : "";
 }
 
+// What happens once the goal is reached (see GOAL_STAY_CHOICES in model.mjs),
+// and the range for staying around it, typed to 0.1 kg, or 0.1 lb for pounds
+// and for stones. Its limits keep to the 0.2 to 5 kg that can be saved.
+const chosenStay = () => document.querySelector('#goal-form [name="stay"]:checked')?.value ?? null;
+const typedRange = kg => Math.round((fieldUnits.weight === "kg" ? kg : kg / KG_PER_LB) * 10) / 10;
+
+function readStayRange(stored) {
+  const value = $("goal-stay-range").valueAsNumber;
+  if (!Number.isFinite(value)) return null;
+  if (stored && typedRange(stored) === Math.round(value * 10) / 10) return stored;
+  return fieldUnits.weight === "kg" ? value : value * KG_PER_LB;
+}
+
+function writeStayRange(kg) {
+  $("goal-stay-range").value = kg ? typedRange(kg).toFixed(1) : "";
+}
+
+function setStayRangeInput(weightUnit) {
+  setInput("goal-stay-range", { max: weightUnit === "kg" ? 5 : 11, placeholder: weightUnit === "kg" ? "1.0" : "2.0" });
+  $("goal-stay-range-unit").textContent = weightUnit === "kg" ? "kg" : "lb";
+}
+
+// The smallest range that can be typed: 0.2 kg, or 0.5 lb, the first 0.1 lb
+// over 0.2 kg. A saved range can show below that in pounds (0.2 kg is 0.4 lb),
+// and still saves as it was (see readStayRange), so the limit goes down to it,
+// as the target rate's does for a saved rate.
+function checkStayRange() {
+  const saved = goalStayRange(state.goal?.stayRange);
+  const floor = fieldUnits.weight === "kg" ? 0.2 : 0.5;
+  $("goal-stay-range").min = String(saved === null ? floor : Math.min(floor, typedRange(saved)));
+}
+
 function setInput(id, attributes) {
   for (const [name, value] of Object.entries(attributes)) $(id).setAttribute(name, value);
 }
@@ -1794,9 +1826,13 @@ function applyUnits() {
   if (previous?.weight !== weightUnit) {
     const weights = previous ? WEIGHT_FIELDS.map(id => readWeight(id)) : [];
     const rate = previous ? readRate() : null;
+    const range = previous ? readStayRange() : null;
     fieldUnits = { ...fieldUnits, weight: weightUnit };
     for (const id of WEIGHT_FIELDS) setWeightInput(id, weightUnit);
     WEIGHT_FIELDS.forEach((id, index) => writeWeight(id, weights[index]));
+    setStayRangeInput(weightUnit);
+    writeStayRange(range);
+    checkStayRange();
     // A question about a weigh-in names weights in the old unit.
     for (const form of Object.keys(CHECKED_FIELDS)) closeCheck(form);
     $("goal-rate-unit").textContent = rateUnit() + "/wk";
@@ -1845,6 +1881,11 @@ function openGoal(focusId = "goal-weight") {
   $("goal-start-date").value = goal?.startDate ?? today;
   writeRate(goal?.rate);
   $("goal-milestones").value = goal?.milestones ?? GOAL_MILESTONES;
+  // A new goal, or one saved before the choice, opens on staying around it,
+  // so saving it stores a choice.
+  const stay = goal?.stay ?? "around";
+  for (const input of document.querySelectorAll('#goal-form [name="stay"]')) input.checked = input.value === stay;
+  writeStayRange(goal?.stayRange ?? GOAL_STAY_DEFAULT_RANGE[unit()]);
   startWeightFrom = goal ? "saved" : "average";
   if (goal) writeWeight("goal-start-weight", goal.startWeight);
   else fillStartWeight();
@@ -1885,8 +1926,10 @@ function readGoal() {
     startDate: $("goal-start-date").value,
     startWeight: readWeight("goal-start-weight", saved?.startWeight),
     rate: readRate(saved?.rate),
-    milestones: $("goal-milestones").valueAsNumber
-  });
+    milestones: $("goal-milestones").valueAsNumber,
+    stay: chosenStay(),
+    stayRange: readStayRange(saved?.stayRange)
+  }, unit());
 }
 
 // The target rate can be no faster than the cap for the start weight (see
@@ -1911,10 +1954,43 @@ function checkRate() {
     ? "That’s faster than most guidance suggests. Losing more than about " + amount(GOAL_RATE_CAP) + " a week raises the risk of gallstones." : "";
 }
 
+// Which way a goal goes, from its weights as stored, as the server decides
+// whether it can have "beyond" (goalHasDirection): two weights that differ by
+// less than the 0.1 shown still have a direction.
+const goalDirection = goal => !goalHasDirection(goal.weight, goal.startWeight) ? "maintain" : goal.weight < goal.startWeight ? "lose" : "gain";
+
+// The third choice of what happens once the goal is reached follows the
+// direction of the weights typed: below a loss goal, above a gain goal, and
+// none for a goal to stay at the start weight, which picks "Stay at it"
+// instead. The range shows, and is needed, only for "Stay around it".
+function syncStay() {
+  const goal = readGoal();
+  const direction = goal && goalDirection(goal);
+  const beyond = document.querySelector('#goal-form [name="stay"][value="beyond"]');
+  if (direction === "lose" || direction === "gain") $("goal-stay-beyond").textContent = direction === "lose" ? "Stay below it" : "Stay above it";
+  beyond.closest("label").hidden = direction === "maintain";
+  if (direction === "maintain" && beyond.checked) document.querySelector('#goal-form [name="stay"][value="at"]').checked = true;
+  const around = chosenStay() === "around";
+  $("goal-stay-range-field").hidden = !around;
+  $("goal-stay-range").disabled = !around;
+  $("goal-stay-range").required = around;
+  checkStayRange();
+}
+
 // Everything in the goal dialog that follows what's typed.
 function updateGoalForm() {
   checkRate();
+  syncStay();
   previewGoal();
+}
+
+// What the goal preview says happens once the goal is reached, or "" without a choice.
+function staySentence(goal) {
+  const target = weight(goal.weight);
+  if (goal.stay === "at") return "stay at " + target + ".";
+  if (goal.stay === "around") return "stay within " + amount(goal.stayRange) + " of " + target + ".";
+  if (goal.stay === "beyond") return "stay " + (goalDirection(goal) === "lose" ? "below " : "above ") + target + ".";
+  return "";
 }
 
 function previewGoal() {
@@ -1923,8 +1999,10 @@ function previewGoal() {
   preview.hidden = !goal;
   if (!goal) return;
   const plan = goalProgress(goal, goal.startWeight, unit());
+  const stay = staySentence(goal);
   if (plan.direction === "maintain") {
-    preview.textContent = "Stay at " + weight(plan.goal) + ".";
+    // Staying at the start weight is the goal itself, so it's said once.
+    preview.textContent = stay ? "S" + stay.slice(1) : "Stay at " + weight(plan.goal) + ".";
     return;
   }
   // The distance in tenths of the unit shown.
@@ -1934,6 +2012,7 @@ function previewGoal() {
   if (count > 1) text += " in " + count + " milestones of " + (tenths % count ? "about " : "") + amount(fromTenths(tenths / count, unit()));
   text += ".";
   if (goal.rate) text += " At " + rateFormat.format(perUnit(goal.rate)) + " " + rateUnit() + " a week, that’s " + duration(Math.round(fromTenths(tenths, unit()) / goal.rate * 7)) + ".";
+  if (stay) text += " Then " + stay;
   preview.textContent = text;
 }
 

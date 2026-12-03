@@ -403,8 +403,8 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     entries: [{ date: day(-3), weight: 82.4 }, { date: day(-2), weight: 82.1, note: "after a run" }, { date: day(-1), weight: 81.9 }]
   });
   const exportFile = { name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: Buffer.from(exportJson(backup, new Date(TODAY + "T12:00:00Z"))) };
-  // The log's own height and goal, which an import never replaces.
-  const own = { height: 165, goal: { weight: 70, startDate: day(-20), startWeight: 80, rate: null, milestones: 5 } };
+  // The log's own height and goal, with what happens once it's reached, which an import never replaces.
+  const own = { height: 165, goal: { weight: 70, startDate: day(-20), startWeight: 80, rate: null, milestones: 5, stay: "at", stayRange: null } };
 
   const choose = async page => {
     await page.goto("/#settings");

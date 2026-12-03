@@ -174,7 +174,7 @@ test("the store saves each kind of change as the app's role, and reads only that
   await store.run(A, change({ op: "delete-weight", date: daysAgo(3) }));
   await store.run(A, change({ op: "save-waist", date: daysAgo(1), waist: 85, sex: "female" }));
   await store.run(A, change({ op: "delete-waist", date: daysAgo(1) }));
-  await store.run(A, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: 0.5, milestones: 10 } }));
+  await store.run(A, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: 0.5, milestones: 10, stay: "around", stayRange: 0.907 } }));
   await store.run(A, change({ op: "set-units", units: { weight: "lb", height: "ft" } }));
   await store.run(A, change({ op: "set-preferences", preferences: { showBmi: false } }));
   const { log } = await store.run(A);
@@ -182,11 +182,19 @@ test("the store saves each kind of change as the app's role, and reads only that
   assert.deepEqual(log.waists, [{ date: daysAgo(2), waist: 86 }]);
   assert.equal(log.height, 170);
   assert.equal(log.goal.weight, 75);
+  assert.equal(log.goal.stay, "around");
+  assert.equal(log.goal.stayRange, 0.91);
   assert.deepEqual(log.units, { weight: "lb", height: "ft" });
   assert.equal(log.preferences.showBmi, false);
   assert.ok(log.consent);
   await store.run(A, change({ op: "clear-goal" }));
   assert.equal((await store.run(A)).log.goal, null);
+  // A goal saved without the choice, as before it existed, reads back with none.
+  await store.run(A, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: null, milestones: 10 } }));
+  assert.deepEqual((await store.run(A)).log.goal, { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: null, milestones: 10, stay: null, stayRange: null });
+  await store.run(A, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: null, milestones: 10, stay: "beyond" } }));
+  assert.equal((await store.run(A)).log.goal.stay, "beyond");
+  await store.run(A, change({ op: "clear-goal" }));
   const other = (await store.run(B)).log;
   assert.equal(other.entries.length, 2, "B's log is as B saved it");
   assert.deepEqual(other.units, { weight: "kg", height: "cm" });

@@ -155,13 +155,14 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       case "delete-waist":
         return [sql`DELETE FROM waist_measurements WHERE user_id = ${userId} AND date = ${change.date}::date`];
       case "set-goal": {
-        const { weight, startDate, startWeight, rate, milestones } = change.goal;
+        const { weight, startDate, startWeight, rate, milestones, stay, stayRange } = change.goal;
         return [sql`
-          INSERT INTO profiles (user_id, started, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones)
-          VALUES (${userId}, true, ${weight}, ${startDate}::date, ${startWeight}, ${rate}, ${milestones})
+          INSERT INTO profiles (user_id, started, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg)
+          VALUES (${userId}, true, ${weight}, ${startDate}::date, ${startWeight}, ${rate}, ${milestones}, ${stay}, ${stayRange})
           ON CONFLICT (user_id) DO UPDATE SET started = true, goal_kg = excluded.goal_kg, goal_start_date = excluded.goal_start_date,
             goal_start_kg = excluded.goal_start_kg, goal_rate_kg_week = excluded.goal_rate_kg_week,
-            goal_milestones = excluded.goal_milestones, updated_at = now()`];
+            goal_milestones = excluded.goal_milestones, goal_stay = excluded.goal_stay,
+            goal_stay_range_kg = excluded.goal_stay_range_kg, updated_at = now()`];
       }
       case "set-units":
         return [sql`INSERT INTO profiles (user_id, started, weight_unit, height_unit) VALUES (${userId}, true, ${change.units.weight}, ${change.units.height})
@@ -201,7 +202,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
         ];
       case "clear-goal":
         return [sql`UPDATE profiles SET goal_kg = NULL, goal_start_date = NULL, goal_start_kg = NULL, goal_rate_kg_week = NULL,
-                      goal_milestones = NULL, updated_at = now()
+                      goal_milestones = NULL, goal_stay = NULL, goal_stay_range_kg = NULL, updated_at = now()
                     WHERE user_id = ${userId}`];
       case "start":
         return [sql`INSERT INTO profiles (user_id, started) VALUES (${userId}, true)
@@ -271,7 +272,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           ...queries,
           sql`SELECT started, height_cm::float8 AS height, goal_kg::float8 AS goal_weight,
                      to_char(goal_start_date, 'YYYY-MM-DD') AS goal_start_date, goal_start_kg::float8 AS goal_start_weight,
-                     goal_rate_kg_week::float8 AS goal_rate, goal_milestones, weight_unit, height_unit, preferences, reminder_hour, time_zone, sex,
+                     goal_rate_kg_week::float8 AS goal_rate, goal_milestones, goal_stay, goal_stay_range_kg::float8 AS goal_stay_range, weight_unit, height_unit, preferences, reminder_hour, time_zone, sex,
                      consent_version, to_char(consented_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS consented_at
               FROM profiles WHERE user_id = ${userId}`,
           sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, weight_kg::float8 AS weight, note, source
@@ -298,7 +299,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       const written = results[account.length + guard.length + queries.length - 1];
       const goal = profile?.goal_weight == null ? null : {
         weight: profile.goal_weight, startDate: profile.goal_start_date, startWeight: profile.goal_start_weight,
-        rate: profile.goal_rate, milestones: profile.goal_milestones
+        rate: profile.goal_rate, milestones: profile.goal_milestones, stay: profile.goal_stay ?? null, stayRange: profile.goal_stay_range ?? null
       };
       const units = { weight: profile?.weight_unit ?? "kg", height: profile?.height_unit ?? "cm" };
       // Every preference this version knows, with defaults for those not set.

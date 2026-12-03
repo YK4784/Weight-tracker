@@ -162,11 +162,11 @@ const GOAL = { weight: 60, startDate: "2026-09-13", startWeight: 66, rate: 0.5, 
 
 test("goals are checked and rounded like weights, with the rate to 0.001 kg a week", () => {
   assert.deepEqual(parseOp({ op: "set-goal", goal: { weight: 60.044, startDate: "2026-11-23", startWeight: 66.056, rate: 0.4536, milestones: 20, extra: 1 } }, NOW),
-    { op: "set-goal", goal: { weight: 60.04, startDate: "2026-11-23", startWeight: 66.06, rate: 0.454, milestones: 20 } });
+    { op: "set-goal", goal: { weight: 60.04, startDate: "2026-11-23", startWeight: 66.06, rate: 0.454, milestones: 20, stay: null, stayRange: null } });
   assert.equal(parseOp({ op: "set-goal", goal: { ...GOAL, rate: 0.001 } }, NOW).goal.rate, 0.001);
   assert.deepEqual(parseOp({ op: "set-goal", goal: { ...GOAL, rate: null } }, NOW).goal.rate, null);
   assert.deepEqual(parseOp({ op: "set-goal", goal: { ...GOAL, rate: undefined } }, NOW).goal.rate, null);
-  assert.deepEqual(parseOp({ op: "set-goal", goal: { ...GOAL, milestones: 1, rate: 0.99 } }, NOW).goal, { ...GOAL, milestones: 1, rate: 0.99 });
+  assert.deepEqual(parseOp({ op: "set-goal", goal: { ...GOAL, milestones: 1, rate: 0.99 } }, NOW).goal, { ...GOAL, milestones: 1, rate: 0.99, stay: null, stayRange: null });
   assert.deepEqual(parseOp({ op: "clear-goal", goal: GOAL }, NOW), { op: "clear-goal" });
 });
 
@@ -180,6 +180,71 @@ test("goals with a bad field are rejected", () => {
   for (const change of bad) assert.equal(parseOp({ op: "set-goal", goal: { ...GOAL, ...change } }, NOW), null, JSON.stringify(change));
   assert.equal(parseOp({ op: "set-goal" }, NOW), null);
   assert.equal(parseOp({ op: "set-goal", goal: "60" }, NOW), null);
+});
+
+test("a goal keeps what happens once it's reached, with a range only for staying around it", () => {
+  const stayOf = extra => parseOp({ op: "set-goal", goal: { ...GOAL, ...extra } }, NOW)?.goal;
+  assert.deepEqual(stayOf({ stay: "at" }), { ...GOAL, stay: "at", stayRange: null });
+  assert.deepEqual(stayOf({ stay: "beyond" }), { ...GOAL, stay: "beyond", stayRange: null });
+  assert.deepEqual(stayOf({ stay: "around", stayRange: 0.907 }), { ...GOAL, stay: "around", stayRange: 0.91 });
+  assert.equal(stayOf({ stay: "around", stayRange: 0.2 }).stayRange, 0.2);
+  assert.equal(stayOf({ stay: "around", stayRange: 5 }).stayRange, 5);
+  assert.equal(stayOf({ stay: "around" }).stayRange, null, "the app fills the default range");
+  assert.equal(stayOf({ stay: "around", stayRange: null }).stayRange, null);
+  // A goal sent without the choice, as an app from before it sends one, stores none.
+  assert.deepEqual(stayOf({}), { ...GOAL, stay: null, stayRange: null });
+  assert.deepEqual(stayOf({ stay: null }), { ...GOAL, stay: null, stayRange: null });
+  // A gain goal can stay above its weight.
+  assert.equal(stayOf({ weight: 70, startWeight: 66, stay: "beyond" }).stay, "beyond");
+});
+
+test("an unknown choice, a range out of bounds or without \"around\", and \"beyond\" with no direction are rejected", () => {
+  const bad = [
+    { stay: "below" }, { stay: "" }, { stay: 1 }, { stay: "AT" },
+    { stay: "around", stayRange: 0.19 }, { stay: "around", stayRange: 0.194 }, { stay: "around", stayRange: 5.01 }, { stay: "around", stayRange: 0 },
+    { stay: "around", stayRange: -1 }, { stay: "around", stayRange: "1" }, { stay: "around", stayRange: NaN },
+    { stay: "at", stayRange: 1 }, { stay: "beyond", stayRange: 1 }, { stayRange: 1 },
+    { stay: "beyond", weight: 66 }, { stay: "beyond", weight: 66.004, startWeight: 66 }
+  ];
+  for (const change of bad) assert.equal(parseOp({ op: "set-goal", goal: { ...GOAL, ...change } }, NOW), null, JSON.stringify(change));
+  assert.equal(parseOp({ op: "set-goal", goal: { ...GOAL, weight: 66, stay: "at" } }, NOW).goal.stay, "at", "a goal to stay at its start can stay at it");
+});
+
+test("the API answers a bad after-goal choice with a 400 and saves a good one", async () => {
+  const { calls, send } = setup();
+  assert.equal((await send("POST", { op: "set-goal", goal: { ...GOAL, stay: "at", stayRange: 1 } })).status, 400);
+  assert.equal((await send("POST", { op: "set-goal", goal: { ...GOAL, weight: 66, stay: "beyond" } })).status, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await send("POST", { op: "set-goal", goal: { ...GOAL, stay: "around", stayRange: 1.5 } })).status, 200);
+  assert.deepEqual(calls, [["user_1", { op: "set-goal", goal: { ...GOAL, stay: "around", stayRange: 1.5 } }]]);
+});
+
+test("the store writes the after-goal choice, reads it back into the goal, and clears it with the goal", async () => {
+  const profile = { ...READS[0][0], goal_weight: 60, goal_start_date: "2026-09-13", goal_start_weight: 66, goal_rate: 0.5, goal_milestones: 10 };
+  let row = profile;
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -5).map(() => []), [row], [], [], [], []]);
+  await store.run("user_1", parseOp({ op: "set-goal", goal: { ...GOAL, stay: "around", stayRange: 1.5 } }, NOW));
+  const write = transactions.at(-1).find(query => /goal_stay/.test(query.text));
+  assert.match(write.text, /goal_stay, goal_stay_range_kg\)/);
+  assert.match(write.text, /goal_stay = excluded\.goal_stay,\s+goal_stay_range_kg = excluded\.goal_stay_range_kg/);
+  assert.deepEqual(write.params.slice(-2), ["around", 1.5]);
+  row = { ...profile, goal_stay: "around", goal_stay_range: 1.5 };
+  assert.deepEqual((await store.run("user_1")).log.goal, { ...GOAL, stay: "around", stayRange: 1.5 });
+  // A goal saved before the choice has null columns, and reads back without one.
+  row = { ...profile, goal_stay: null, goal_stay_range: null };
+  assert.deepEqual((await store.run("user_1")).log.goal, { ...GOAL, stay: null, stayRange: null });
+  row = profile;
+  assert.deepEqual((await store.run("user_1")).log.goal, { ...GOAL, stay: null, stayRange: null });
+  await store.run("user_1", parseOp({ op: "clear-goal" }, NOW));
+  assert.match(transactions.at(-1).find(query => /goal_kg = NULL/.test(query.text)).text, /goal_stay = NULL, goal_stay_range_kg = NULL/);
+  const read = transactions.at(-1).at(-5).text;
+  assert.match(read, /goal_stay, goal_stay_range_kg::float8 AS goal_stay_range/);
+});
+
+test("the after-goal columns are added to existing databases, nullable and bounded", () => {
+  const statement = schema.find(text => /goal_stay/.test(text));
+  assert.match(statement, /ALTER TABLE profiles\s+ADD COLUMN IF NOT EXISTS goal_stay text CHECK \(goal_stay IN \('at', 'around', 'beyond'\)\),\s+ADD COLUMN IF NOT EXISTS goal_stay_range_kg numeric\(4, 2\) CHECK \(goal_stay_range_kg > 0 AND goal_stay_range_kg <= 10\)/);
+  assert.doesNotMatch(statement, /NOT NULL|DEFAULT/);
 });
 
 test("a goal's target rate is no faster than 1.5 kg a week or 1.5% of the start weight", () => {
@@ -212,7 +277,7 @@ test("the API answers a goal past the cap with a 400 and saves one at the cap", 
   assert.equal((await send("POST", { op: "set-goal", goal: { ...GOAL, rate: 1.2 } })).status, 400);
   assert.equal(calls.length, 0);
   assert.equal((await send("POST", { op: "set-goal", goal: { ...GOAL, rate: 0.99 } })).status, 200);
-  assert.deepEqual(calls, [["user_1", { op: "set-goal", goal: { ...GOAL, rate: 0.99 } }]]);
+  assert.deepEqual(calls, [["user_1", { op: "set-goal", goal: { ...GOAL, rate: 0.99, stay: null, stayRange: null } }]]);
 });
 
 const SUBSCRIPTION = {
@@ -548,6 +613,13 @@ test("the server takes the change that undoes a deletion as the app sends it", a
     const inverse = inverseOf(change, before);
     assert.ok(inverse, change.op);
     assert.deepEqual(parseOp(JSON.parse(JSON.stringify(inverse)), NOW), inverse, change.op);
+  }
+  // Undoing the goal's removal brings its after-goal choice back too.
+  for (const stay of [{ stay: "around", stayRange: 1.37 }, { stay: "beyond" }, { stay: "at" }]) {
+    const inverse = inverseOf({ op: "clear-goal" }, normalizeState({ ...before, goal: { ...before.goal, ...stay } }));
+    assert.deepEqual(parseOp(JSON.parse(JSON.stringify(inverse)), NOW), inverse, stay.stay);
+    assert.equal(inverse.goal.stay, stay.stay);
+    assert.equal(inverse.goal.stayRange, stay.stayRange ?? null);
   }
 });
 
