@@ -1,5 +1,5 @@
 import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
-import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
+import { BodyFatChart, TrendChart, rangeStart, sparklineView, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
@@ -800,8 +800,10 @@ function showWaistRows() {
 }
 
 // A month, week or year of the monthly, weekly or yearly summary, from its
-// view (see monthView, weekView and yearView in log-views.mjs).
-function periodItem(view) {
+// view (see monthView, weekView and yearView in log-views.mjs). A month's card
+// can have a small chart of its average under its dates (`spark`, see
+// sparklineView in chart.mjs), or null for none.
+function periodItem(view, spark = null) {
   const item = document.createElement("li");
   item.className = "month";
   const head = document.createElement("div");
@@ -812,6 +814,7 @@ function periodItem(view) {
   detail.className = "month-detail";
   detail.textContent = view.detail;
   head.append(title, detail);
+  if (spark) head.append(sparkline(spark));
   // Figures and the milestone note share a column beside the month's name.
   const body = document.createElement("div");
   body.className = "month-body";
@@ -831,6 +834,19 @@ function periodItem(view) {
   return item;
 }
 
+// A month's small chart of its 10-day average, drawn from sparklineView in
+// chart.mjs. It's hidden from screen readers: the card's figures say every
+// number it shows.
+function sparkline(view) {
+  const chart = svg("svg", { class: "month-spark", viewBox: view.viewBox, "aria-hidden": "true", focusable: "false" });
+  if (view.range) chart.append(svg("rect", { class: "spark-goal-range", ...view.range }));
+  if (view.goal) chart.append(svg("line", { class: "spark-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
+  for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "spark-avg is-thin" : "spark-avg", d: piece.d }));
+  for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "spark-single is-thin" : "spark-single", cx: point.cx, cy: point.cy, r: 1.75 }));
+  chart.append(svg("circle", { class: "spark-end", cx: view.end.cx, cy: view.end.cy, r: 2.75 }));
+  return chart;
+}
+
 // A figure that isn't clear yet: a quiet "~−0.2 kg/wk", as in the log (see rateCell in log-views.mjs).
 function unclearValue(text) {
   const value = document.createElement("span");
@@ -839,11 +855,16 @@ function unclearValue(text) {
   return value;
 }
 
-// Newest month first. Months without weigh-ins (or milestones) share a line (see monthEntries in log-views.mjs).
+// Newest month first. Months without weigh-ins (or milestones) share a line
+// (see monthEntries in log-views.mjs). Each month's small chart reads the
+// days of today's trend, worked out once in render.
 function showMonths() {
   const reports = monthlyReports(state.entries, today, unit(), state.goal);
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
-    if (entry.kind === "month") return periodItem(monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }));
+    if (entry.kind === "month") {
+      const view = monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+    }
     return gapItem(entry.text);
   }));
   $("month-list").hidden = !reports.length;

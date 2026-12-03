@@ -166,6 +166,116 @@ export function lineParts(points) {
   return parts;
 }
 
+// The index of the first of `points` (in order of day) on or after `day`, or
+// their length when none is.
+function firstFrom(points, day) {
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (points[middle].day < day) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// The small chart on each card of the monthly summary, in the user units of a
+// fixed viewBox, which the page scales to the card.
+export const SPARK_SIZE = { width: 180, height: 44 };
+// The least a card's scale spans, in kg, so a month that barely moves draws
+// flat rather than steep. It's the same weight in every unit.
+export const SPARK_MIN_SPAN = 1.5;
+// Room around the plot for the line's ends and the end dot.
+const SPARK_PAD = { top: 5, right: 5, bottom: 5, left: 3 };
+
+// What a month's card draws: the 10-day average across the month, from `days`
+// (calculateTrend's, in order of day, through today or later) and the month's
+// `first` and `through` dates (see monthlyReports in model.mjs). Null when
+// there's no line to draw: no weigh-in in the month, or fewer than 2 days to plot.
+// - Across: the day before `first`, where the month's start average stands,
+//   through `through` (today for the month in progress), so late starts and
+//   gaps sit where they fell.
+// - The line starts from the average carried in from the month before when
+//   there is one, as the card's `start` does, and ends on the month's last
+//   weigh-in, the card's `end`, with a dot. It breaks and dashes as lineParts
+//   says, as on the main chart: `pieces` as { thin, d }, and `points`, a run of
+//   one day, as { thin, cx, cy }. No weigh-ins, notes, weekends or forecast.
+// - Up: the card's own averages, at least SPARK_MIN_SPAN kg tall. It's all in
+//   kg, so the shape is the same in every unit.
+// - `goal` (as normalizeGoal returns it, or null) is a dashed line, as
+//   { x1, x2, y }, only from its start date on, so a month before it has none,
+//   and only when it's near enough to keep the line legible: within the larger
+//   of SPARK_MIN_SPAN or the month's own spread of its lowest or highest
+//   average. A goal to stay around adds its band (see goalRange), cut to the
+//   plot, as `range` { x, y, width, height }. Both are null otherwise.
+export function sparklineView(days, { first, through, goal = null }) {
+  const firstDay = dayOf(first);
+  const lastDay = dayOf(through);
+  const before = firstDay - 1;
+  const shown = [];
+  for (let i = firstFrom(days, before); i < days.length && days[i].day <= lastDay; i++) shown.push(days[i]);
+  const lastReading = shown.findLastIndex(point => point.weight !== null && point.day >= firstDay);
+  if (lastReading < 0) return null;
+  const line = shown.slice(0, lastReading + 1);
+  if (line.length < 2) return null;
+
+  let low = Infinity;
+  let high = -Infinity;
+  for (const point of line) {
+    low = Math.min(low, point.average);
+    high = Math.max(high, point.average);
+  }
+  const goalWeight = Number.isFinite(goal?.weight) && typeof goal.startDate === "string" && goal.startDate <= through ? goal.weight : null;
+  const off = goalWeight === null ? Infinity : Math.max(0, low - goalWeight, goalWeight - high);
+  const withGoal = off <= Math.max(SPARK_MIN_SPAN, high - low);
+  if (withGoal) {
+    low = Math.min(low, goalWeight);
+    high = Math.max(high, goalWeight);
+  }
+  if (high - low < SPARK_MIN_SPAN) {
+    const middle = (low + high) / 2;
+    low = middle - SPARK_MIN_SPAN / 2;
+    high = middle + SPARK_MIN_SPAN / 2;
+  }
+
+  const { width, height } = SPARK_SIZE;
+  const left = SPARK_PAD.left;
+  const right = width - SPARK_PAD.right;
+  const ceiling = SPARK_PAD.top;
+  const floor = height - SPARK_PAD.bottom;
+  const x = day => left + (day - before) / (lastDay - before) * (right - left);
+  const y = kg => floor - (kg - low) / (high - low) * (floor - ceiling);
+
+  const pieces = [];
+  const points = [];
+  for (const part of lineParts(line)) {
+    if (part.points.length === 1) points.push({ thin: part.thin, cx: coord(x(part.points[0].day)), cy: coord(y(part.points[0].average)) });
+    else pieces.push({ thin: part.thin, d: part.points.map((point, i) => (i ? "L" : "M") + coord(x(point.day)) + " " + coord(y(point.average))).join(" ") });
+  }
+  const last = line.at(-1);
+  let goalLine = null;
+  let range = null;
+  if (withGoal) {
+    const x1 = coord(x(Math.max(before, dayOf(goal.startDate))));
+    goalLine = { x1, x2: coord(right), y: coord(y(goalWeight)) };
+    const band = goalRange(goal);
+    if (band) {
+      const bandTop = coord(Math.max(ceiling, y(band.high)));
+      range = { x: x1, y: bandTop, width: coord(right - x1), height: coord(Math.min(floor, y(band.low)) - bandTop) };
+    }
+  }
+  return {
+    viewBox: "0 0 " + width + " " + height,
+    pieces,
+    points,
+    end: { cx: coord(x(last.day)), cy: coord(y(last.average)) },
+    goal: goalLine,
+    range,
+    low,
+    high
+  };
+}
+
 // A date in a sentence about `on`, another date: "Nov 20", or "Nov 20, 2025"
 // in an earlier year.
 const dateBeside = (date, on) => prettyDate(date, date.slice(0, 4) === on.slice(0, 4) ? "short" : "full");
