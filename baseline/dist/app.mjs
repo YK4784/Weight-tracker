@@ -1,5 +1,5 @@
 import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalRateAllowed, goalRateLimit, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts } from "./model.mjs";
-import { BodyFatChart, TrendChart, rangeStart } from "./chart.mjs";
+import { BodyFatChart, TrendChart, rangeStart, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
@@ -9,7 +9,7 @@ import { AuthSetupError, startClerk } from "./auth.mjs";
 import { Outbox, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, progressView } from "./goal.mjs";
 import { dateCell, monthEntries, monthView, signedAmount, tableBodies, tablePage, weightCell } from "./log-views.mjs";
-import { printView } from "./print.mjs";
+import { printChartView, printView } from "./print.mjs";
 import { PUSH_PUBLIC_KEY } from "./config.mjs";
 
 const $ = id => document.getElementById(id);
@@ -890,6 +890,29 @@ function printBlock(title, ...children) {
   return block;
 }
 
+// The block with the chart of the 10-day average, drawn from printChartView in
+// print.mjs at its fixed size, in print-only classes so it's dark on white in
+// either theme. Its dates, and why its line is dashed, sit beside the heading.
+function printChart(view) {
+  const text = ({ x, y, text }, attributes = {}) => svg("text", { x, y, ...attributes }, text);
+  const chart = svg("svg", { class: "print-chart", viewBox: view.viewBox, role: "img", "aria-label": view.label });
+  for (const line of view.grid) chart.append(svg("line", { class: "print-grid", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }), text(line.label, { "text-anchor": "end" }));
+  for (const date of view.dates) {
+    if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
+    chart.append(text(date, { "text-anchor": "middle" }));
+  }
+  if (view.goal) chart.append(svg("line", { class: "print-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
+  for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "print-avg is-thin" : "print-avg", d: piece.d }));
+  for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "print-avg-single is-thin" : "print-avg-single", cx: point.cx, cy: point.cy, r: 2.5 }));
+  chart.append(svg("circle", { class: "print-end", cx: view.end.cx, cy: view.end.cy, r: 3.5 }), text(view.end.label, { class: "print-end-label" }));
+  if (view.goal) chart.append(text(view.goal.label, { class: "print-goal-label" }));
+  const figure = printElement("figure", "print-chart-figure");
+  figure.append(chart);
+  const block = printBlock(view.title, printElement("p", "print-note", view.caption), view.note && printElement("p", "print-note print-chart-key", view.note), figure);
+  block.classList.add("print-chart-block");
+  return block;
+}
+
 // Empties #print-summary, so the page prints as it is. Closing the log does
 // this too, so no copy of it stays on the page after signing out.
 function clearPrintSummary() {
@@ -915,6 +938,9 @@ function fillPrintSummary() {
     printElement("p", "print-hero" + (view.average.stale ? " is-stale" : ""), view.average.value),
     printElement("p", "print-detail", view.average.detail),
     printLine("print-trend", view.trend));
+
+  const chartView = printChartView(state, today);
+  const chart = chartView && printChart(chartView);
 
   const changes = printBlock("Figures",
     view.figuresNote && printElement("p", "print-detail", view.figuresNote),
@@ -946,7 +972,7 @@ function fillPrintSummary() {
   const monthly = printBlock("Last " + (view.months.length === 1 ? "month" : view.months.length + " months") + " with weigh-ins", months,
     view.unclear && printElement("p", "print-note", "~ marks a weekly trend that isn’t clear yet."));
 
-  section.replaceChildren(head, average, changes, ...goal ? [goal] : [], monthly);
+  section.replaceChildren(head, average, ...chart ? [chart] : [], changes, ...goal ? [goal] : [], monthly);
   document.documentElement.dataset.print = "summary";
   return true;
 }
