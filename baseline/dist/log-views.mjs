@@ -1,9 +1,10 @@
-// What the Log's three views show: the weight log table's rows, pages and
-// month headings, and the monthly and weekly summaries' periods and the gaps
-// between them. app.mjs works out the log's figures and writes the page
-// (showTable, showMonths, showWeeks); every decision and string comes from here. Nothing here reads
-// the page, storage or the app's state: each function is handed the unit,
-// today's date and the figures, so each branch is tested in Node.
+// What the Log's four views show: the weight log table's rows, pages and
+// month headings, and the monthly, weekly and yearly summaries' periods and
+// the gaps between them. app.mjs works out the log's figures and writes the
+// page (showTable, showMonths, showWeeks, showYears); every decision and
+// string comes from here. Nothing here reads the page, storage or the app's
+// state: each function is handed the unit, today's date and the figures, so
+// each branch is tested in Node.
 import { dateOf, dayOf, formatAmount, formatWeight, groupByMonth, prettyDate, weightParts } from "./model.mjs";
 import { UNCLEAR_MARK, count, escapeHtml, gapText, icon, monthName, rateSign } from "./words.mjs";
 
@@ -148,13 +149,15 @@ export function milestoneNote(indices, count, goal, unit) {
   return "Reached " + parts.join(steps.length > 1 ? ", and " : " and ") + ".";
 }
 
-// A month or week of a summary, as monthView and weekView give it. `trendLabel`
-// names the weekly trend's figure.
-function periodView(report, { unit, milestoneCount, goal }, { title, period, trendLabel }) {
+// A month, week or year of a summary, as monthView, weekView and yearView
+// give it. `trendLabel` names the weekly trend's figure, which is left out
+// without one. `partial` begins the detail of the period in progress, and
+// `dateNote` writes the date beside a figure.
+function periodView(report, { unit, milestoneCount, goal }, { title, period, trendLabel, partial = "Partial " + period, dateNote = date => prettyDate(date) }) {
   const count = !report.count ? "No weigh-ins" : report.count + (report.count === 1 ? " weigh-in" : " weigh-ins");
   const view = {
     title,
-    detail: (report.partial ? "Partial " + period + " · " : "") + count,
+    detail: (report.partial ? partial + " · " : "") + count,
     figures: [],
     note: report.milestones.length ? milestoneNote(report.milestones, milestoneCount, goal, unit) : ""
   };
@@ -164,11 +167,11 @@ function periodView(report, { unit, milestoneCount, goal }, { title, period, tre
     const weight = kg => formatWeight(kg, unit);
     view.figures = [
       // Each average shows the date of the weigh-in it's as of, unless that's the day it stands for.
-      item("Start average", weight(start.average), start.date === dateOf(dayOf(report.first) - 1) ? "" : prettyDate(start.date)),
-      item("End average", weight(end.average), end.date === report.through ? "" : prettyDate(end.date)),
+      item("Start average", weight(start.average), start.date === dateOf(dayOf(report.first) - 1) ? "" : dateNote(start.date)),
+      item("End average", weight(end.average), end.date === report.through ? "" : dateNote(end.date)),
       item("Change", change === null ? null : signedAmount(change, unit), "", "Not enough weigh-ins"),
-      item(trendLabel, rate && monthRate(rate, unit), "", "Not enough weigh-ins", Boolean(rate) && rate.state !== "moving"),
-      item("Lowest weigh-in", weight(low.weight), prettyDate(low.date))
+      ...trendLabel ? [item(trendLabel, rate && monthRate(rate, unit), "", "Not enough weigh-ins", Boolean(rate) && rate.state !== "moving")] : [],
+      item("Lowest weigh-in", weight(low.weight), dateNote(low.date))
     ];
   }
   return view;
@@ -253,3 +256,28 @@ export function weekEntries(reports, today) {
 // The weekly summary shows this many of its newest entries (weeks or gap
 // lines) until Show all is pressed.
 export const WEEK_ROWS = 12;
+
+// A year of the yearly summary (see yearlyReports in model.mjs), as monthView
+// gives a month, titled by its number, "2026". It has no weekly trend: one
+// fitted over the 21 days up to the year's last weigh-in says nothing about
+// the year. Its dates leave out the year, which the title gives, except for a
+// start average carried over from a weigh-in in the year before ("Dec 28, 2025").
+export function yearView(report, options) {
+  const dateNote = date => date.slice(0, 4) === report.year ? prettyDate(date) : prettyDate(date, "full");
+  return periodView(report, options, { title: report.year, period: "year", trendLabel: null, partial: "Year so far", dateNote });
+}
+
+// A run of years without weigh-ins, newest first, as one line: "No weigh-ins
+// in 2024.", "No weigh-ins in 2022–2024.", or for this year, "No weigh-ins
+// yet this year." or "No weigh-ins since 2023.". `before` is the year with
+// weigh-ins (or milestones) that came before them.
+export function yearGapText(run, before) {
+  if (run[0].partial) return run.length === 1 ? "No weigh-ins yet this year." : "No weigh-ins since " + before.year + ".";
+  return "No weigh-ins in " + (run.length === 1 ? run[0].year : run.at(-1).year + "–" + run[0].year) + ".";
+}
+
+// The yearly summary's list, newest year first, from yearlyReports, as
+// monthEntries lists months: { kind: "year", report } or { kind: "gap", text }.
+export function yearEntries(reports) {
+  return periodEntries(reports, "year", yearGapText);
+}

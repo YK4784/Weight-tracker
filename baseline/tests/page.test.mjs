@@ -182,9 +182,9 @@ test("every button's name for screen readers starts with the words it shows, so 
   assert.ok(checked >= 2);
   // The chart's ranges read "14D", with the rest for screen readers, as the unit buttons do.
   const ranges = [...section(page, "ranges").matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
-  assert.deepEqual(ranges.map(([, , content]) => shownText(content)), ["14D", "30D", "90D", "All"]);
+  assert.deepEqual(ranges.map(([, , content]) => shownText(content)), ["14D", "30D", "90D", "1Y", "All"]);
   for (const [, attributes] of ranges) assert.doesNotMatch(attributes, /aria-label/);
-  assert.deepEqual(ranges.map(([, , content]) => /<span class="sr-only">([^<]*)<\/span>/.exec(content)[1]), [" (last 14 days)", " (last 30 days)", " (last 90 days)", " dates"]);
+  assert.deepEqual(ranges.map(([, , content]) => /<span class="sr-only">([^<]*)<\/span>/.exec(content)[1]), [" (last 14 days)", " (last 30 days)", " (last 90 days)", " (last 12 months)", " dates"]);
 });
 
 test("hover styles apply only where there's a pointer that hovers, so a tap leaves no colour behind", async () => {

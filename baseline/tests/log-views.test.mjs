@@ -4,7 +4,8 @@ import test from "node:test";
 import { calculateRate, calculateTrend, dateOf, dayOf, formatAmount, formatWeight, monthlyReports, normalizeGoal, prettyDate } from "../dist/model.mjs";
 import { UNCLEAR_MARK, gapText, icon } from "../dist/words.mjs";
 import { WEEK_ROWS, WEEK_TREND_LABEL, dateSpan, weekEntries, weekGapText, weekName, weekView } from "../dist/log-views.mjs";
-import { weeklyReports } from "../dist/model.mjs";
+import { weeklyReports, yearlyReports } from "../dist/model.mjs";
+import { yearEntries, yearGapText, yearView } from "../dist/log-views.mjs";
 import { foldText, filterReadings, noteFilterStatus, noteFilterView, noteMatches } from "../dist/log-views.mjs";
 import { OVERVIEW_ROWS, PAGE_SIZE, dateCell, entryRows, milestoneNote, monthEntries, monthRate, monthView, rateCell, signedAmount, signedRateAmount, tableBodies, tablePage, weightCell } from "../dist/log-views.mjs";
 
@@ -404,6 +405,103 @@ test("weekEntries and weekView describe what weeklyReports finds in a real log, 
     assert.equal(second.figures[4].value, formatWeight(77.4, unit));
     assert.equal(second.figures[4].note, short("2026-11-15"));
   }
+});
+
+// The yearly summary.
+
+const year = (number, extra = {}) => ({
+  year: number, first: number + "-01-01", through: number + "-12-31", partial: false, count: 120,
+  start: { date: (Number(number) - 1) + "-12-31", average: 80 }, end: { date: number + "-12-31", average: 76.3 },
+  change: -3.7, rate: null, low: { date: number + "-11-02", weight: 75.8 },
+  milestones: [], ...extra
+});
+const emptyYear = (number, extra = {}) => year(number, { count: 0, start: null, end: null, change: null, low: null, ...extra });
+
+test("yearView gives a year's start, end, change and low in each unit, with no weekly trend", () => {
+  for (const unit of UNITS) {
+    const weight = kg => formatWeight(kg, unit);
+    assert.deepEqual(yearView(year("2025"), { unit }), {
+      title: "2025", detail: "120 weigh-ins", note: "",
+      figures: [
+        { label: "Start average", value: weight(80), note: "", missing: "", quiet: false },
+        { label: "End average", value: weight(76.3), note: "", missing: "", quiet: false },
+        { label: "Change", value: signedAmount(-3.7, unit), note: "", missing: "Not enough weigh-ins", quiet: false },
+        { label: "Lowest weigh-in", value: weight(75.8), note: "Nov 2", missing: "", quiet: false }
+      ]
+    });
+    // A trend in the report never shows.
+    const withRate = yearView(year("2025", { rate: { state: "moving", perWeek: -0.4 } }), { unit });
+    assert.deepEqual(withRate.figures.map(figure => figure.label), ["Start average", "End average", "Change", "Lowest weigh-in"]);
+    // A start carried over from the year before shows its year; dates in the year don't need it.
+    const asOf = yearView(year("2025", { start: { date: "2024-12-28", average: 80 }, end: { date: "2025-12-20", average: 76.3 } }), { unit });
+    assert.deepEqual(asOf.figures.slice(0, 2).map(figure => figure.note), ["Dec 28, 2024", "Dec 20"]);
+    // A log that starts partway through a year starts at its first weigh-in, in that year.
+    assert.equal(yearView(year("2024", { start: { date: "2024-06-15", average: 90 } }), { unit }).figures[0].note, "Jun 15");
+    const partial = yearView(year("2026", { partial: true, through: TODAY, count: 1, change: null, end: { date: "2026-11-20", average: 79.5 }, low: { date: "2026-11-20", weight: 79.4 } }), { unit });
+    assert.deepEqual([partial.title, partial.detail, partial.figures[1].note, partial.figures[2].value], ["2026", "Year so far · 1 weigh-in", "Nov 20", null]);
+    // Milestones, with or without weigh-ins.
+    assert.equal(yearView(year("2025", { milestones: [1, 2, 3] }), { unit, milestoneCount: 4, goal: 70 }).note, "Reached milestones 1 to 3 of 4.");
+    assert.deepEqual(yearView(emptyYear("2025", { milestones: [4] }), { unit, milestoneCount: 4, goal: 70 }), { title: "2025", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
+  }
+});
+
+test("yearEntries lists years with weigh-ins or milestones, and each run of years without either as one gap", () => {
+  const now = year("2026", { partial: true, through: TODAY });
+  const y2025 = emptyYear("2025");
+  const y2024 = year("2024");
+  const y2023 = emptyYear("2023");
+  const y2022 = emptyYear("2022");
+  const y2021 = emptyYear("2021");
+  const y2020 = emptyYear("2020", { milestones: [1] });
+  const y2019 = year("2019");
+  assert.deepEqual(yearEntries([now, y2025, y2024, y2023, y2022, y2021, y2020, y2019]), [
+    { kind: "year", report: now },
+    { kind: "gap", text: "No weigh-ins in 2025." },
+    { kind: "year", report: y2024 },
+    { kind: "gap", text: "No weigh-ins in 2021–2023." },
+    { kind: "year", report: y2020 },
+    { kind: "year", report: y2019 }
+  ]);
+  assert.equal(yearGapText([y2023, y2022], y2021), "No weigh-ins in 2022–2023.");
+  // This year without weigh-ins yet, alone or with the years before it.
+  const empty = emptyYear("2026", { partial: true, through: TODAY });
+  assert.deepEqual(yearEntries([empty, y2024]), [{ kind: "gap", text: "No weigh-ins yet this year." }, { kind: "year", report: y2024 }]);
+  assert.deepEqual(yearEntries([empty, y2025, y2024])[0], { kind: "gap", text: "No weigh-ins since 2024." });
+  assert.deepEqual(yearEntries([]), []);
+});
+
+test("yearEntries and yearView describe what yearlyReports finds in a real log, in each unit", () => {
+  // Daily from 1 Sep to 31 Dec 2023, then from 24 Dec 2024 to 10 Jan 2025, and one weigh-in today.
+  const entries = [
+    ...Array.from({ length: 122 }, (_, index) => ({ date: shiftDays("2023-09-01", index), weight: 90 - index * 0.05 })),
+    ...Array.from({ length: 18 }, (_, index) => ({ date: shiftDays("2024-12-24", index), weight: 84 - index * 0.1 })),
+    { date: TODAY, weight: 80 }
+  ];
+  const goal = normalizeGoal({ weight: 80, startWeight: 90, startDate: "2023-09-01", milestones: 4 });
+  for (const unit of UNITS) {
+    const reports = yearlyReports(entries, TODAY, unit, goal);
+    const listed = yearEntries(reports);
+    const views = listed.map(entry => entry.kind === "year" ? yearView(entry.report, { unit, milestoneCount: 4, goal: 80 }) : entry.text);
+    assert.deepEqual(views.map(view => view.title ?? view), ["2026", "2025", "2024", "2023"], "2024's last week has weigh-ins");
+    const [now, y2025, y2024, y2023] = views;
+    assert.equal(now.detail, "Year so far · 1 weigh-in");
+    assert.equal(now.figures[0].note, "Dec 1", "no average reaches 31 Dec 2025, so this year starts at its weigh-in");
+    assert.equal(y2025.figures[0].note, "", "2025 starts with the average on 31 Dec 2024");
+    assert.equal(y2025.figures[1].note, "Jan 10");
+    assert.equal(y2024.figures[0].note, "", "2023's weigh-ins run to 31 Dec, so 2024 starts with that day's average, across the months without weigh-ins");
+    assert.equal(y2024.figures[1].note, "", "and ends on its last day");
+    assert.equal(y2023.figures[0].note, "Sep 1");
+    assert.ok(views.every(view => typeof view === "string" || view.figures.every(figure => !/trend/i.test(figure.label))));
+    assert.equal(y2023.figures.at(-1).value, formatWeight(entries[121].weight, unit));
+    assert.equal(y2023.figures[2].value, signedAmount(reports[3].change, unit));
+    // 2023 ends with the average past 85, and today's weigh-in takes it to the goal.
+    assert.deepEqual(reports.map(report => report.milestones), [[3, 4], [], [], [1, 2]]);
+    assert.equal(now.note, "Reached milestone 3 of 4 and your goal of " + formatWeight(80, unit) + ".");
+    assert.equal(y2023.note, "Reached milestones 1 and 2 of 4.");
+  }
+  // With 2024 left out, the years between collapse into a gap line.
+  const listed = yearEntries(yearlyReports(entries.filter(entry => !entry.date.startsWith("2024")), TODAY));
+  assert.deepEqual(listed.map(entry => entry.text ?? entry.report.year), ["2026", "2025", "No weigh-ins in 2024.", "2023"]);
 });
 
 // Finding notes on the Log's Entries tab.

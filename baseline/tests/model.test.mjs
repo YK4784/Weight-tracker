@@ -5,7 +5,7 @@ import { PREFERENCE_KEYS, QUEUEABLE_OPS, applyOp, applyOps, normalizePreferences
 import { CONSENT_VERSION, hasConsent, normalizeConsent, roundWeight } from "../dist/model.mjs";
 import { FORECAST_CHART_MAX_DAYS, NOISE_CORRELATION, RATE_INTERVAL_ERRORS, RATE_STEADY_BAND, weeklyTrendWords, forecastReach, forecastTrend, formatRange, spokenRange, tQuantile } from "../dist/model.mjs";
 import { asOfDate, rateAsOf } from "../dist/model.mjs";
-import { weekOf, weeklyReports } from "../dist/model.mjs";
+import { weekOf, weeklyReports, yearlyReports } from "../dist/model.mjs";
 import { readFileSync } from "node:fs";
 import { SEEDED_GOAL, SEEDED_TODAY, seededLog } from "./seeded-log.mjs";
 
@@ -1236,6 +1236,102 @@ test("with a goal, a week lists the milestones its average first reached, even a
       assert.equal(weekOf(day.date), week, "milestone " + index);
     }
   }
+});
+
+// Yearly reports. `span` gives a weigh-in each day from `from` through `to`.
+const span = (from, to, weight) => Array.from({ length: dayOf(to) - dayOf(from) + 1 }, (_, i) => ({ date: dateOf(dayOf(from) + i), weight: weight(i) }));
+
+test("each year runs January to December from the average on 31 December before it, newest first", () => {
+  // Daily from Saturday 15 Jun 2024, partway through a leap year, to Thursday 3 Dec 2026.
+  const log = span("2024-06-15", "2026-12-03", i => 90 - i / 100);
+  const today = "2026-12-03";
+  const reports = yearlyReports(log, today);
+  assert.deepEqual(reports.map(report => [report.year, report.first, report.through, report.partial, report.count]), [
+    ["2026", "2026-01-01", today, true, 337],
+    ["2025", "2025-01-01", "2025-12-31", false, 365],
+    ["2024", "2024-01-01", "2024-12-31", false, 200]
+  ]);
+  const [current, last, first] = reports;
+  const trend = calculateTrend(log, today);
+  const averageOn = date => trend.days.find(point => point.date === date).average;
+  assert.deepEqual(first.start, { date: "2024-06-15", average: 90 }, "a log that starts partway through a year starts at its first weigh-in");
+  assert.deepEqual(last.start, { date: "2024-12-31", average: averageOn("2024-12-31") }, "later years start on 31 December before");
+  assert.deepEqual(current.start, last.end, "each year picks up where the one before ended");
+  assert.deepEqual(last.start, first.end);
+  assert.deepEqual(current.end, { date: today, average: averageOn(today) }, "the year in progress runs through today");
+  for (const report of reports) {
+    assert.equal(report.change, fromTenths(toTenths(report.end.average, "kg") - toTenths(report.start.average, "kg"), "kg"), report.year + " to 0.1 kg");
+    assert.equal(report.rate, null, "a year has no weekly trend");
+    assert.deepEqual(report.low, report.year === "2026" ? { date: today, weight: log.at(-1).weight } : { date: report.through, weight: log.find(entry => entry.date === report.through).weight }, "the lowest is the last of a falling log");
+    assert.deepEqual(report.milestones, []);
+  }
+  assert.equal(reports.reduce((sum, report) => sum + report.change, 0).toFixed(1), (current.end.average - first.start.average).toFixed(1), "the changes add up");
+  // A whole leap year has 366 days, 29 February among them.
+  const leap = yearlyReports(span("2024-01-01", "2024-12-31", () => 80), "2025-01-01");
+  assert.deepEqual(leap.map(report => [report.year, report.count, report.through]), [["2025", 0, "2025-01-01"], ["2024", 366, "2024-12-31"]]);
+  assert.deepEqual(leap[1].start, { date: "2024-01-01", average: 80 });
+  assert.equal(leap[1].change, 0);
+});
+
+test("a year without weigh-ins has no figures, and a year's start reaches back to 31 December only while the average does", () => {
+  const log = [
+    ...span("2021-12-20", "2021-12-28", i => 100 - i / 10),
+    { date: "2022-01-03", weight: 99 }, { date: "2022-02-01", weight: 98 },
+    ...span("2025-12-01", "2025-12-05", () => 90),
+    { date: "2026-02-01", weight: 89 }
+  ];
+  const reports = yearlyReports(log, "2027-03-01");
+  assert.deepEqual(reports.map(report => [report.year, report.count, report.partial]), [
+    ["2027", 0, true], ["2026", 1, false], ["2025", 5, false], ["2024", 0, false], ["2023", 0, false], ["2022", 2, false], ["2021", 9, false]
+  ]);
+  const [now, y2026, y2025, y2024, , y2022] = reports;
+  for (const empty of [now, y2024]) {
+    assert.deepEqual([empty.start, empty.end, empty.change, empty.rate, empty.low, empty.milestones], [null, null, null, null, null, []], empty.year);
+  }
+  assert.equal(now.through, "2027-03-01");
+  assert.deepEqual(y2022.start, { date: "2021-12-28", average: calculateTrend(log, "2021-12-28").current.average }, "the average on 31 Dec 2021 is as of 28 Dec, 3 days before");
+  assert.deepEqual(y2026.start, { date: "2026-02-01", average: 89 }, "5 Dec 2025's average no longer reaches 31 Dec, so 2026 starts at its first weigh-in");
+  assert.equal(y2026.change, null, "its start and end are the same weigh-in");
+  assert.deepEqual(y2025.start, { date: "2025-12-01", average: 90 }, "after years without weigh-ins, a year starts at its first");
+  // Weigh-ins after today are left out, as are logs with none before it.
+  assert.deepEqual(yearlyReports([...log, { date: "2027-03-02", weight: 50 }], "2027-03-01"), reports);
+  assert.deepEqual(yearlyReports([], "2026-12-03"), []);
+  assert.deepEqual(yearlyReports([{ date: "2026-12-04", weight: 50 }], "2026-12-03"), []);
+  // 1 January starts a new partial year.
+  assert.deepEqual(yearlyReports(log.slice(0, 9), "2022-01-01").map(report => [report.year, report.partial, report.through, report.count]), [["2022", true, "2022-01-01", 0], ["2021", false, "2021-12-31", 9]]);
+});
+
+test("a year's lowest weigh-in goes to the most recent of a tie, and its change is to 0.1 of the unit", () => {
+  const log = [
+    { date: "2025-03-01", weight: 80 }, { date: "2025-05-01", weight: 77.5 }, { date: "2025-08-01", weight: 79 },
+    { date: "2025-10-01", weight: 77.5 }, { date: "2025-12-30", weight: 78 }
+  ];
+  const [year] = yearlyReports(log, "2025-12-31");
+  assert.deepEqual(year.low, { date: "2025-10-01", weight: 77.5 });
+  // 70.04 and 69.96 both show as 70.0 kg, but 154.4 and 154.2 lb.
+  const close = [{ date: "2025-12-31", weight: 70.04 }, { date: "2026-01-01", weight: 69.88 }];
+  const [kg] = yearlyReports(close, "2026-01-01");
+  const [lb] = yearlyReports(close, "2026-01-01", "lb");
+  const [st] = yearlyReports(close, "2026-01-01", "st");
+  assert.equal(kg.change, 0);
+  assert.equal(formatAmount(lb.change, "lb"), "0.2 lb");
+  assert.deepEqual(st, lb, "stones round to 0.1 lb, as pounds do");
+});
+
+test("with a goal, a year lists the milestones its average first reached", () => {
+  // Down 6 kg a year from 1 Mar 2024, to 3 Dec 2026.
+  const log = span("2024-03-01", "2026-12-03", i => 90 - i * 6 / 365);
+  const goal = normalizeGoal({ weight: 75, startWeight: 90, startDate: "2024-03-01", milestones: 5 });
+  const reports = yearlyReports(log, "2026-12-03", "kg", goal);
+  const trend = calculateTrend(log, "2026-12-03");
+  const expected = {};
+  for (let index = 1; index <= 5; index++) {
+    const day = trend.days.find(point => Math.round(point.average * 10) <= (90 - index * 3) * 10);
+    if (day) (expected[day.date.slice(0, 4)] ??= []).push(index);
+  }
+  assert.ok(Object.keys(expected).length >= 3, "milestones in each of the three years");
+  for (const report of reports) assert.deepEqual(report.milestones, expected[report.year] ?? [], report.year);
+  assert.deepEqual(yearlyReports(log, "2026-12-03").flatMap(report => report.milestones), [], "none without a goal");
 });
 
 test("monthly changes use the averages as shown, and the low goes to the most recent tie", () => {

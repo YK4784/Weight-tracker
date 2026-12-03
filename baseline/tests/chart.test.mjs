@@ -118,6 +118,9 @@ test("a range starts as far back as it goes, but not before the first average", 
   assert.equal(rangeStart(trend, "14", today), end - 13);
   assert.equal(rangeStart(trend, "30", today), end - 29);
   assert.equal(rangeStart(trend, "90", today), end - 50, "the log is shorter than the range");
+  assert.equal(rangeStart({ days: [{ day: end - 800 }, { day: end }] }, "365", today), end - 364, "1Y shows the last 365 days, today among them");
+  assert.equal(dateOf(rangeStart({ days: [{ day: end - 800 }] }, "365", today)), "2025-11-25");
+  assert.equal(rangeStart(trend, "365", today), end - 50, "but not before the first average");
   assert.equal(rangeStart(trend, "all", today), end - 50);
   assert.equal(rangeStart({ days: [] }, "30", today), end, "an empty log");
   assert.equal(dateOf(rangeStart(trend, "14", today)), "2026-11-11");
