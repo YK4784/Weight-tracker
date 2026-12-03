@@ -46,6 +46,13 @@ export const schema = [
       EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE %s', widen.tab, widen.col, widen.type);
     END LOOP;
   END $$`,
+  // What happens once the goal is reached (see GOAL_STAY_CHOICES in
+  // model.mjs), and the range for "around" in kg to 0.01. Both null for a goal
+  // saved before the choice existed, and for no goal. The range's CHECK is the
+  // storage bound; set-goal in ops.mjs checks the 0.2 to 5 kg a goal can have.
+  `ALTER TABLE profiles
+    ADD COLUMN IF NOT EXISTS goal_stay text CHECK (goal_stay IN ('at', 'around', 'beyond')),
+    ADD COLUMN IF NOT EXISTS goal_stay_range_kg numeric(4, 2) CHECK (goal_stay_range_kg > 0 AND goal_stay_range_kg <= 10)`,
   // An optional note on a weigh-in (see cleanNote in model.mjs). No note is
   // null, never "". char_length counts characters, as noteLength does.
   `ALTER TABLE weigh_ins

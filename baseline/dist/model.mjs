@@ -224,11 +224,38 @@ export const GOAL_STORED_MAX_RATE = 5;
 // and how many milestones to split the distance into. Returns null if invalid.
 export const GOAL_MIN_RATE = .001;
 
-export function normalizeGoal(value) {
+// What happens once the goal is reached (`stay`): stay at it ("at"), stay
+// within `stayRange` kg of it ("around"), or stay past it in the goal's own
+// direction ("beyond": below a loss goal, above a gain goal). A goal whose
+// start is its target has no direction, so it can't have "beyond". Null is
+// no choice, which every goal saved before the choice existed has.
+export const GOAL_STAY_CHOICES = ["at", "around", "beyond"];
+// The range for "around", in kg, as stored (to 0.01 kg).
+export const GOAL_STAY_MIN_RANGE = .2;
+export const GOAL_STAY_MAX_RANGE = 5;
+// The range "around" starts with: 1.0 kg, or 2 lb for pounds and for stones.
+export const GOAL_STAY_DEFAULT_RANGE = { kg: 1, lb: .91, st: .91 };
+
+// A range for "around" rounded as stored, or null if it isn't one that can be.
+// The server and the importer check the same.
+export function goalStayRange(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const range = roundWeight(value);
+  return range >= GOAL_STAY_MIN_RANGE && range <= GOAL_STAY_MAX_RANGE ? range : null;
+}
+
+// Whether a goal from `startWeight` to `weight` (both in kg) has a direction
+// for "beyond": its weights, as stored, differ.
+export const goalHasDirection = (weight, startWeight) => roundWeight(weight) !== roundWeight(startWeight);
+
+export function normalizeGoal(value, unit = "kg") {
   if (!validWeight(value?.weight) || !validWeight(value.startWeight) || !validDate(value.startDate)) return null;
   const rate = positive(value.rate) && value.rate >= GOAL_MIN_RATE && value.rate <= GOAL_STORED_MAX_RATE ? roundRate(value.rate) : null;
   const milestones = Number.isInteger(value.milestones) && value.milestones >= 1 && value.milestones <= GOAL_MAX_MILESTONES ? value.milestones : GOAL_MILESTONES;
-  return { weight: roundWeight(value.weight), startDate: value.startDate, startWeight: roundWeight(value.startWeight), rate, milestones };
+  let stay = GOAL_STAY_CHOICES.includes(value.stay) ? value.stay : null;
+  if (stay === "beyond" && !goalHasDirection(value.weight, value.startWeight)) stay = null;
+  const stayRange = stay !== "around" ? null : goalStayRange(value.stayRange) ?? GOAL_STAY_DEFAULT_RANGE[unit] ?? GOAL_STAY_DEFAULT_RANGE.kg;
+  return { weight: roundWeight(value.weight), startDate: value.startDate, startWeight: roundWeight(value.startWeight), rate, milestones, stay, stayRange };
 }
 
 // Above about 1.5 kg a week, the risk of gallstones climbs steeply (Weinsier
@@ -418,8 +445,8 @@ export function normalizeState(value) {
   const height = positive(value?.height) && value.height >= .1 && value.height <= 400 ? value.height : null;
   // Which of the body fat formulas applies. Null until the first waist is logged.
   const sex = SEXES.includes(value?.sex) ? value.sex : null;
-  const goal = normalizeGoal(value?.goal);
   const units = normalizeUnits(value?.units);
+  const goal = normalizeGoal(value?.goal, units.weight);
   const reminder = normalizeReminder(value?.reminder);
   const preferences = normalizePreferences(value?.preferences);
   // Agreeing to the policy saves no data, so it doesn't start the log.
@@ -753,7 +780,7 @@ export function inverseOf(change, before) {
     case "clear-goal": {
       const goal = before?.goal;
       if (!goal || goal.rate !== null && !goalRateAllowed(goal.rate, goal.startWeight)) return null;
-      return { op: "set-goal", goal: { weight: goal.weight, startDate: goal.startDate, startWeight: goal.startWeight, rate: goal.rate, milestones: goal.milestones } };
+      return { op: "set-goal", goal: { weight: goal.weight, startDate: goal.startDate, startWeight: goal.startWeight, rate: goal.rate, milestones: goal.milestones, stay: goal.stay, stayRange: goal.stayRange } };
     }
     default:
       return null;

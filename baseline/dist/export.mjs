@@ -41,7 +41,8 @@ export function weighInsCsv(state, unit = "kg") {
 }
 
 // Everything in the log, as Baseline stores it, in metric units: the units
-// shown, what the overview shows, height, the body fat formula, the goal, the
+// shown, what the overview shows, height, the body fat formula, the goal with
+// what happens once it's reached, the
 // reminder's hour and time zone, the weigh-ins with their notes and where each
 // came from (`source`, null for one typed in Baseline), the waist
 // measurements, and which version of the health data policy the account agreed
@@ -54,7 +55,12 @@ export function exportJson(state, now = new Date()) {
     startDate: log.goal.startDate,
     startWeightKg: log.goal.startWeight,
     rateKgPerWeek: log.goal.rate,
-    milestones: log.goal.milestones
+    milestones: log.goal.milestones,
+    // What happens once the goal is reached: "at", "around" (within
+    // `stayRangeKg` of it) or "beyond" (below a loss goal, above a gain goal),
+    // or null for no choice (see normalizeGoal in model.mjs).
+    stay: log.goal.stay,
+    stayRangeKg: log.goal.stayRange
   };
   return JSON.stringify({
     format: EXPORT_FORMAT,

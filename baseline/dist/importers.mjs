@@ -10,7 +10,7 @@
 // the app's own help pages, or open-source code that writes it. Files from
 // other apps, such as Withings and MacroFactor, go through the generic CSV
 // reader, whose header names cover the usual ones.
-import { GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE, KG_PER_LB, NOTE_MAX_LENGTH, SEXES, WAIST_MAX, WAIST_MIN, cleanNote, goalRateAllowed, noteLength, roundHeight, roundRate, roundWaist, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
+import { GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STAY_CHOICES, GOAL_STORED_MAX_RATE, KG_PER_LB, NOTE_MAX_LENGTH, SEXES, WAIST_MAX, WAIST_MIN, cleanNote, goalHasDirection, goalRateAllowed, goalStayRange, noteLength, roundHeight, roundRate, roundWaist, roundWeight, shortNote, validDate, validSource } from "./model.mjs";
 
 // A file Baseline can't read, with a message for the user.
 export class ImportError extends Error {
@@ -259,16 +259,26 @@ const inRange = (value, min, max) => typeof value === "number" && Number.isFinit
 // latest day, which resolveImport checks against today. A goal saved before
 // the cap on its target rate (see goalRateAllowed in model.mjs) comes back
 // without its rate, with `rateLeftOut` set to that rate, so the server takes
-// it. Null if the goal can't be saved.
+// it. What happens once the goal is reached (`stay` and `stayRangeKg`) is
+// checked as set-goal checks it too, and an export made before the choice
+// existed, without them, comes back with none. Null if the goal can't be saved.
 function exportedGoal(goal) {
   if (!inRange(goal?.weightKg, .1, 2000) || !inRange(goal.startWeightKg, .1, 2000) || !validDate(goal.startDate)) return null;
   if (!Number.isInteger(goal.milestones) || goal.milestones < 1 || goal.milestones > GOAL_MAX_MILESTONES) return null;
   const rate = goal.rateKgPerWeek ?? null;
   if (rate !== null && !inRange(rate, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE)) return null;
+  const stay = goal.stay ?? null;
+  const range = goal.stayRangeKg ?? null;
+  if (stay !== null && !GOAL_STAY_CHOICES.includes(stay)) return null;
+  if (stay === "beyond" && !goalHasDirection(goal.weightKg, goal.startWeightKg)) return null;
+  if (range !== null && (stay !== "around" || goalStayRange(range) === null)) return null;
   const startWeight = roundWeight(goal.startWeightKg);
   const allowed = rate === null || goalRateAllowed(rate, startWeight);
   return {
-    goal: { weight: roundWeight(goal.weightKg), startDate: goal.startDate, startWeight, rate: allowed && rate !== null ? roundRate(rate) : null, milestones: goal.milestones },
+    goal: {
+      weight: roundWeight(goal.weightKg), startDate: goal.startDate, startWeight, rate: allowed && rate !== null ? roundRate(rate) : null, milestones: goal.milestones,
+      stay, stayRange: range === null ? null : goalStayRange(range)
+    },
     rateLeftOut: allowed ? null : roundRate(rate)
   };
 }

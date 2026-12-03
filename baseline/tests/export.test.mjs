@@ -103,6 +103,16 @@ test("an empty log gives only the header", () => {
   assert.equal(weighInsCsv(null), "\uFEFFdate,weight_kg,weight,note,average_10d_kg\r\n");
 });
 
+test("the JSON export's goal says what happens once it's reached", () => {
+  const goalOf = extra => JSON.parse(exportJson({ ...log(), goal: { ...log().goal, ...extra } })).goal;
+  assert.deepEqual(goalOf({ stay: "around", stayRange: .91 }),
+    { weightKg: 75, startDate: "2026-11-01", startWeightKg: 84.91, rateKgPerWeek: .5, milestones: 10, stay: "around", stayRangeKg: .91 });
+  assert.deepEqual([goalOf({ stay: "at" }).stay, goalOf({ stay: "at" }).stayRangeKg], ["at", null]);
+  assert.deepEqual([goalOf({ stay: "beyond" }).stay, goalOf({ stay: "beyond" }).stayRangeKg], ["beyond", null]);
+  // "around" without a range exports the default for the log's units (pounds here).
+  assert.equal(goalOf({ stay: "around" }).stayRangeKg, .91);
+});
+
 test("the JSON export holds the whole log, in metric units, under a named format", () => {
   const data = JSON.parse(exportJson(log(), new Date("2026-11-23T09:41:00Z")));
   assert.deepEqual(data, {
@@ -113,7 +123,7 @@ test("the JSON export holds the whole log, in metric units, under a named format
     preferences: { showBmi: false, showBodyFat: true },
     heightCm: 178.5,
     sex: "female",
-    goal: { weightKg: 75, startDate: "2026-11-01", startWeightKg: 84.91, rateKgPerWeek: .5, milestones: 10 },
+    goal: { weightKg: 75, startDate: "2026-11-01", startWeightKg: 84.91, rateKgPerWeek: .5, milestones: 10, stay: null, stayRangeKg: null },
     reminder: { hour: 8, timeZone: "Europe/London" },
     consent: { version: "2026-11-23", agreedAt: "2026-11-23T08:00:00Z" },
     entries: [

@@ -1,4 +1,4 @@
-import { CONSENT_VERSION, GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE, HEIGHT_UNITS, NOTE_MAX_LENGTH, SEXES, WAIST_MAX, WAIST_MIN, WEIGHT_UNITS, cleanNote, dateOf, dayOf, goalRateAllowed, noteLength, normalizeState, preferencesChange, roundHeight, roundRate, roundWaist, roundWeight, validDate, validSource, validTimeZone } from "../baseline/dist/model.mjs";
+import { CONSENT_VERSION, GOAL_MAX_MILESTONES, GOAL_MIN_RATE, GOAL_STAY_CHOICES, GOAL_STORED_MAX_RATE, HEIGHT_UNITS, NOTE_MAX_LENGTH, SEXES, WAIST_MAX, WAIST_MIN, WEIGHT_UNITS, cleanNote, dateOf, dayOf, goalHasDirection, goalRateAllowed, goalStayRange, noteLength, normalizeState, preferencesChange, roundHeight, roundRate, roundWaist, roundWeight, validDate, validSource, validTimeZone } from "../baseline/dist/model.mjs";
 import { parseSubscription } from "./push.mjs";
 
 export const MAX_IMPORT_ENTRIES = 20_000;
@@ -120,16 +120,25 @@ export function parseOp(body, now = new Date()) {
       return validDate(body.date) ? { op: body.op, date: body.date } : null;
     // A new or edited goal's target rate can be no faster than the cap for its
     // start weight (see maxGoalRate in model.mjs). Goals stored before the cap
-    // keep their rate until they are saved again.
+    // keep their rate until they are saved again. `stay`, what happens once the
+    // goal is reached (see GOAL_STAY_CHOICES), is optional, and a range goes
+    // only with "around". set-goal sets the whole goal, so a goal sent without
+    // `stay`, as an app from before the choice sends it, stores none.
     case "set-goal": {
       const goal = body.goal;
+      const stay = goal?.stay ?? null;
+      const range = goal?.stayRange ?? null;
       const valid = inRange(goal?.weight, 0.1, 2000) && inRange(goal.startWeight, 0.1, 2000)
         && validDate(goal.startDate) && goal.startDate <= latest
         && (goal.rate == null || inRange(goal.rate, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE) && goalRateAllowed(goal.rate, roundWeight(goal.startWeight)))
-        && Number.isInteger(goal.milestones) && goal.milestones >= 1 && goal.milestones <= GOAL_MAX_MILESTONES;
+        && Number.isInteger(goal.milestones) && goal.milestones >= 1 && goal.milestones <= GOAL_MAX_MILESTONES
+        && (stay === null || GOAL_STAY_CHOICES.includes(stay))
+        && (stay !== "beyond" || goalHasDirection(goal.weight, goal.startWeight))
+        && (range === null || stay === "around" && goalStayRange(range) !== null);
       return valid ? { op: body.op, goal: {
         weight: roundWeight(goal.weight), startDate: goal.startDate, startWeight: roundWeight(goal.startWeight),
-        rate: goal.rate == null ? null : roundRate(goal.rate), milestones: goal.milestones
+        rate: goal.rate == null ? null : roundRate(goal.rate), milestones: goal.milestones,
+        stay, stayRange: range === null ? null : goalStayRange(range)
       } } : null;
     }
     // The units the app shows. Weights are always stored in kg and heights in cm.

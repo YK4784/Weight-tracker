@@ -266,7 +266,7 @@ test("a height or goal the log already has is kept, and only what it lacks is re
   const restore = resolve(await exported({ height: 178, goal, entries: [] })).restore;
   const own = { weight: 70, startDate: "2026-10-01", startWeight: 80, rate: null, milestones: 5 };
   assert.deepEqual(restoreChanges(restore, normalizeState({ height: 165, goal: own })), []);
-  assert.deepEqual(restoreChanges(restore, normalizeState({ height: 165 })), [{ op: "set-goal", goal }]);
+  assert.deepEqual(restoreChanges(restore, normalizeState({ height: 165 })), [{ op: "set-goal", goal: { ...goal, stay: null, stayRange: null } }]);
   assert.deepEqual(restoreChanges(restore, normalizeState({ goal: own })), [{ op: "set-height", height: 178 }]);
   assert.deepEqual(restoreChanges(null, normalizeState({})), []);
 });
@@ -276,11 +276,11 @@ test("a goal whose target rate is over today's cap is restored without it, which
   const goal = { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 };
   assert.equal(parseOp({ op: "set-goal", goal }, NOW), null, "the server turns the goal down as it is");
   const file = await exported({ goal, entries: [] });
-  assert.deepEqual(file.restore, { heightCm: null, goal: { ...goal, rate: null }, goalRateLeftOut: 1.5, waists: [], sex: null });
+  assert.deepEqual(file.restore, { heightCm: null, goal: { ...goal, rate: null, stay: null, stayRange: null }, goalRateLeftOut: 1.5, waists: [], sex: null });
   const result = resolve(file);
   assert.equal(result.restore.goalRateLeftOut, 1.5);
   const empty = normalizeState({ started: true });
-  assert.deepEqual(restoreInto(empty, restoreChanges(result.restore, empty)).goal, { ...goal, rate: null });
+  assert.deepEqual(restoreInto(empty, restoreChanges(result.restore, empty)).goal, { ...goal, rate: null, stay: null, stayRange: null });
 });
 
 test("a height or goal the server would turn down is left out with a warning, and the weigh-ins still import", async () => {
@@ -315,6 +315,47 @@ test("a height or goal the server would turn down is left out with a warning, an
   assert.equal(onlyLater.restore, null);
   // Today's goal is fine.
   assert.equal(resolve(await read({ goal: { ...goal, startDate: TODAY } })).restore.goal.startDate, TODAY);
+});
+
+test("Baseline's JSON export restores what happens once the goal is reached, and an older export without it restores none", async () => {
+  const empty = normalizeState({ started: true });
+  const goal = { weight: 75.25, startDate: "2026-11-01", startWeight: 84.91, rate: .456, milestones: 7 };
+  for (const stay of [{ stay: "at", stayRange: null }, { stay: "around", stayRange: 1.37 }, { stay: "beyond", stayRange: null }]) {
+    const log = normalizeState({ started: true, goal: { ...goal, ...stay }, entries: [{ date: "2026-11-01", weight: 84.91 }] });
+    const file = await exported(log);
+    assert.deepEqual(file.restore.goal, { ...goal, ...stay }, stay.stay);
+    const changes = restoreChanges(resolve(file).restore, empty);
+    assert.deepEqual(changes, [{ op: "set-goal", goal: { ...goal, ...stay } }], stay.stay);
+    // The server takes the change as it is.
+    assert.deepEqual(parseOp(JSON.parse(JSON.stringify(changes[0])), NOW), changes[0], stay.stay);
+    assert.deepEqual(restoreInto(empty, changes).goal, { ...goal, ...stay }, stay.stay);
+  }
+  // An export made before the choice has neither field.
+  const older = { weightKg: 75, startDate: "2026-11-01", startWeightKg: 85, rateKgPerWeek: .5, milestones: 10 };
+  const file = await readImportFiles([new File([JSON.stringify({ format: "baseline-export", version: 1, entries: [{ date: "2026-11-02", weightKg: 84.5, note: null, source: null }], goal: older })], "x.json")]);
+  assert.deepEqual(file.warnings, []);
+  assert.deepEqual(file.restore.goal, { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: .5, milestones: 10, stay: null, stayRange: null });
+  assert.equal(restoreInto(empty, restoreChanges(resolve(file).restore, empty)).goal.stay, null);
+});
+
+test("an after-goal choice the server would turn down leaves the goal out with a warning", async () => {
+  const goal = { weightKg: 75, startDate: "2026-11-01", startWeightKg: 85, rateKgPerWeek: .5, milestones: 10 };
+  const read = async fields => readImportFiles([new File([JSON.stringify({ format: "baseline-export", version: 1, entries: [{ date: "2026-11-02", weightKg: 84.5, note: null, source: null }], ...fields })], "x.json")]);
+  for (const wrong of [
+    { stay: "below" }, { stay: "" }, { stay: 1 }, { stay: "around", stayRangeKg: .19 }, { stay: "around", stayRangeKg: 5.01 }, { stay: "around", stayRangeKg: "1" },
+    { stay: "at", stayRangeKg: 1 }, { stayRangeKg: 1 }, { stay: "beyond", weightKg: 85 }
+  ]) {
+    const file = await read({ heightCm: 178, goal: { ...goal, ...wrong } });
+    assert.equal(file.restore.goal, null, JSON.stringify(wrong));
+    assert.deepEqual(file.warnings, ["The file’s goal isn’t one Baseline can save, so it isn’t restored."], JSON.stringify(wrong));
+    assert.equal(parseOp({ op: "set-goal", goal: { weight: goal.weightKg, startDate: goal.startDate, startWeight: goal.startWeightKg, milestones: 10, stay: null, stayRange: null,
+      ...wrong.weightKg && { weight: wrong.weightKg }, ...("stay" in wrong) && { stay: wrong.stay }, ...("stayRangeKg" in wrong) && { stayRange: wrong.stayRangeKg } } }, NOW), null, "the server turns it down too: " + JSON.stringify(wrong));
+  }
+  // "around" without a range is restored, and the app fills the default range.
+  const around = await read({ goal: { ...goal, stay: "around", stayRangeKg: null } });
+  assert.equal(around.restore.goal.stay, "around");
+  assert.equal(around.restore.goal.stayRange, null);
+  assert.equal(normalizeState({ goal: around.restore.goal }).goal.stayRange, 1);
 });
 
 test("two Baseline exports chosen together restore no height, goal or waists, and say to import one", async () => {
