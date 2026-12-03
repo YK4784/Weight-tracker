@@ -170,6 +170,20 @@ for (const theme of THEMES) {
           await expectNoSideScroll(page);
         });
 
+        // The monthly summary's small charts, with a goal to stay around set
+        // partway through November, so December's and November's show the
+        // goal's line and band.
+        test("the monthly summary's small charts with a goal's range", async ({ page, store }) => {
+          store.seed(USER_ID, { ...seededLog(30), goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          await open(page, { theme, width, hash: "#monthly-summary" });
+          await expect(page.locator("#months")).toBeVisible();
+          await expect(page.locator('#month-list svg.month-spark[aria-hidden="true"]')).toHaveCount(2);
+          await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(2);
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         // The log's Entries tab with notes, so the controls to find them show:
         // with a search that finds some, and with one that finds none and offers Clear.
         test("the log with its notes filtered", async ({ page, store }) => {

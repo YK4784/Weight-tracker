@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
-import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
+import { SPARK_MIN_SPAN, SPARK_SIZE, calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, sparklineView, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
+import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
 
@@ -329,4 +329,190 @@ test("a forecast range that prints as one weight is that weight, as in formatRan
   const words = forecastWording(forecast, first, "kg");
   assert.equal(words.label, "80.0");
   assert.equal(words.figure, "80.0 kg");
+});
+
+// The monthly summary's small charts (sparklineView). Each is checked against
+// the month's report from monthlyReports, as showMonths in app.mjs pairs them,
+// and read back into days and kg through the plot's edges.
+const SPARK_TODAY = "2026-11-20";
+const SPARK_PLOT = { left: 3, right: SPARK_SIZE.width - 5, ceiling: 5, floor: SPARK_SIZE.height - 5 };
+const datesFrom = (first, last) => Array.from({ length: dayOf(last) - dayOf(first) + 1 }, (_, i) => dateOf(dayOf(first) + i));
+const weighIns = (dates, weightOn = () => 80) => dates.map((date, i) => ({ date, weight: Math.round(weightOn(i) * 100) / 100, note: null }));
+
+// The month `month` ("2026-11") of `entries` on `today`: its report and chart.
+function sparkFor(entries, month, goal = null, { today = SPARK_TODAY, unit = "kg" } = {}) {
+  const report = monthlyReports(entries, today, unit, goal).find(item => item.month === month);
+  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, goal });
+  return { report, view };
+}
+// Where `date` sits across a month's chart: its days run from the day before
+// `first` through `through`.
+const sparkX = (report, date) => SPARK_PLOT.left + (dayOf(date) - dayOf(report.first) + 1) / (dayOf(report.through) - dayOf(report.first) + 1) * (SPARK_PLOT.right - SPARK_PLOT.left);
+const sparkKg = (view, y) => view.low + (SPARK_PLOT.floor - y) / (SPARK_PLOT.floor - SPARK_PLOT.ceiling) * (view.high - view.low);
+const coordOf = value => Math.round(value * 100) / 100;
+const pathPoints = d => [...d.matchAll(/[ML](-?[\d.]+) (-?[\d.]+)/g)].map(match => [Number(match[1]), Number(match[2])]);
+const near = (actual, expected, tolerance, message) => assert.ok(Math.abs(actual - expected) <= tolerance, (message ?? "") + ": " + actual + " is not within " + tolerance + " of " + expected);
+// The line's pieces and one-day runs, left to right, as [thin, points, first x, last x].
+const sparkParts = view => [...view.pieces.map(piece => {
+  const points = pathPoints(piece.d);
+  return [piece.thin, points.length, points[0][0], points.at(-1)[0]];
+}), ...view.points.map(point => [point.thin, 1, point.cx, point.cx])].sort((a, b) => a[2] - b[2]);
+
+test("a month without a weigh-in, or with one day to draw, has no small chart", () => {
+  // September 1–10, then one weigh-in on November 5: October has none, and
+  // November has no average carried in from October 31.
+  const entries = weighIns([...datesFrom("2026-09-01", "2026-09-10"), "2026-11-05"]);
+  assert.equal(sparkFor(entries, "2026-10").report.count, 0);
+  assert.equal(sparkFor(entries, "2026-10").view, null);
+  assert.equal(sparkFor(entries, "2026-11").view, null, "one weigh-in and nothing carried in");
+  assert.notEqual(sparkFor(entries, "2026-09").view, null);
+  // A first weigh-in on October 31 is one day in October. November carries
+  // its average in but has no weigh-in of its own.
+  const late = weighIns(["2026-10-31"]);
+  assert.equal(sparkFor(late, "2026-10").view, null);
+  assert.equal(sparkFor(late, "2026-11").view, null);
+  // With a weigh-in on November 1 too, November draws from October 31 to it.
+  const two = sparkFor(weighIns(["2026-10-31", "2026-11-01"]), "2026-11");
+  assert.deepEqual(sparkParts(two.view).map(([thin, points]) => [thin, points]), [[true, 2]]);
+  assert.equal(sparklineView([], { first: "2026-11-01", through: SPARK_TODAY }), null);
+});
+
+test("a month's line starts from the average carried in, and ends with a dot on its last weigh-in", () => {
+  // Daily from October 1 through November 12, losing 0.2 kg a day, so the
+  // scale is November's own averages.
+  const entries = weighIns(datesFrom("2026-10-01", "2026-11-12"), i => 84 - i * 0.2);
+  const { report, view } = sparkFor(entries, "2026-11");
+  assert.equal(report.start.date, "2026-10-31");
+  assert.equal(report.end.date, "2026-11-12");
+  assert.equal(view.viewBox, "0 0 " + SPARK_SIZE.width + " " + SPARK_SIZE.height);
+  const line = view.pieces.flatMap(piece => pathPoints(piece.d));
+  const [x0, y0] = line[0];
+  near(x0, SPARK_PLOT.left, 0.01, "it starts at the left edge, the day before the 1st");
+  near(sparkKg(view, y0), report.start.average, 0.001, "at the card's start");
+  // The days after the last weigh-in, which hold its average, aren't drawn.
+  near(line.at(-1)[0], sparkX(report, "2026-11-12"), 0.01, "it ends on the last weigh-in");
+  assert.deepEqual([view.end.cx, view.end.cy], line.at(-1));
+  near(sparkKg(view, view.end.cy), report.end.average, 0.001, "at the card's end");
+  assert.ok(Math.max(...line.map(([x]) => x)) < SPARK_PLOT.right - 10, "the month runs on to today");
+  // A falling month falls: each day lower (larger y) than the one before.
+  for (let i = 1; i < line.length; i++) assert.ok(line[i][1] > line[i - 1][1]);
+  assert.equal(view.low, Math.min(...calculateTrend(entries, SPARK_TODAY).days.filter(p => p.day >= dayOf("2026-10-31") && p.day <= dayOf("2026-11-12")).map(p => p.average)));
+
+  // A log that starts partway through a month starts at its first weigh-in.
+  const late = sparkFor(weighIns(datesFrom("2026-10-10", "2026-10-31"), i => 84 - i * 0.1), "2026-10");
+  assert.equal(late.report.start.date, "2026-10-10");
+  const first = pathPoints(late.view.pieces[0].d)[0];
+  near(first[0], sparkX(late.report, "2026-10-10"), 0.01);
+  near(sparkKg(late.view, first[1]), late.report.start.average, 0.001);
+  // A whole past month runs to its last day, where its last weigh-in is.
+  near(late.view.end.cx, SPARK_PLOT.right, 0.01);
+});
+
+test("a month's line is dashed and broken as lineParts says", () => {
+  // September 1–4 and 8, then September 25–30: thin while the average rests on
+  // fewer than 4 weigh-ins, thin while it holds September 8's, broken once
+  // that is 10 days old, then thin again until a new run has 4.
+  const entries = weighIns([...datesFrom("2026-09-01", "2026-09-04"), "2026-09-08", ...datesFrom("2026-09-25", "2026-09-30")]);
+  const { report, view } = sparkFor(entries, "2026-09", null, { today: "2026-10-20" });
+  const shown = calculateTrend(entries, "2026-10-20").days.filter(point => point.day >= dayOf("2026-08-31") && point.day <= dayOf("2026-09-30"));
+  const expected = lineParts(shown).map(part => [part.thin, part.points.length, coordOf(sparkX(report, part.points[0].date)), coordOf(sparkX(report, part.points.at(-1).date))]);
+  const actual = sparkParts(view);
+  assert.deepEqual(actual.map(([thin, points]) => [thin, points]), expected.map(([thin, points]) => [thin, points]));
+  for (let i = 0; i < expected.length; i++) {
+    near(actual[i][2], expected[i][2], 0.01);
+    near(actual[i][3], expected[i][3], 0.01);
+  }
+  // Each piece's first day, read back from where it starts.
+  const firstDate = ([, , x]) => dateOf(Math.round(dayOf("2026-08-31") + (x - SPARK_PLOT.left) / (SPARK_PLOT.right - SPARK_PLOT.left) * 30));
+  assert.deepEqual(actual.map(part => [part[0], firstDate(part)]), [[true, "2026-09-01"], [false, "2026-09-04"], [true, "2026-09-08"], [true, "2026-09-25"], [false, "2026-09-28"]]);
+  // The break: the held line ends on the 17th, and the next run starts on the 25th.
+  near(actual[2][3], sparkX(report, "2026-09-17"), 0.01);
+});
+test("a month that barely moves is drawn on a scale at least 1.5 kg tall, around its averages", () => {
+  assert.equal(SPARK_MIN_SPAN, 1.5);
+  const flat = sparkFor(weighIns(datesFrom("2026-10-01", "2026-11-15")), "2026-11").view;
+  assert.equal(flat.high - flat.low, SPARK_MIN_SPAN);
+  assert.equal(flat.low, 80 - SPARK_MIN_SPAN / 2);
+  const middle = (SPARK_PLOT.ceiling + SPARK_PLOT.floor) / 2;
+  for (const [, y] of flat.pieces.flatMap(piece => pathPoints(piece.d))) near(y, middle, 0.01);
+  // Half a kilo of movement is a third of the height, not all of it.
+  const small = sparkFor(weighIns(datesFrom("2026-10-01", "2026-11-15"), i => 80 - (i > 30 ? 0.5 : 0)), "2026-11").view;
+  assert.equal(small.high - small.low, SPARK_MIN_SPAN);
+  const ys = small.pieces.flatMap(piece => pathPoints(piece.d)).map(([, y]) => y);
+  assert.ok(Math.max(...ys) - Math.min(...ys) < (SPARK_PLOT.floor - SPARK_PLOT.ceiling) / 2);
+  // A month that moves more fills its height.
+  const big = sparkFor(weighIns(datesFrom("2026-10-01", "2026-11-15"), i => 84 - i * 0.2), "2026-11").view;
+  assert.ok(big.high - big.low > SPARK_MIN_SPAN);
+  const bigYs = big.pieces.flatMap(piece => pathPoints(piece.d)).map(([, y]) => y);
+  near(Math.min(...bigYs), SPARK_PLOT.ceiling, 0.01);
+  near(Math.max(...bigYs), SPARK_PLOT.floor, 0.01);
+});
+
+test("a month's goal line starts with the goal, and is left out before it and when it's far off", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const goal = (weight, startDate, extra = {}) => normalizeGoal({ weight, startDate, startWeight: 82, rate: null, milestones: 4, ...extra }, "kg");
+  // A goal set on November 10 is drawn from the 10th in November, and not in October.
+  const mid = sparkFor(entries, "2026-11", goal(79, "2026-11-10"));
+  near(mid.view.goal.x1, sparkX(mid.report, "2026-11-10"), 0.01);
+  near(mid.view.goal.x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(mid.view, mid.view.goal.y), 79, 0.001);
+  assert.ok(mid.view.low <= 79 && mid.view.high >= 80, "the scale takes the goal in");
+  assert.equal(mid.view.high - mid.view.low, SPARK_MIN_SPAN);
+  assert.equal(sparkFor(entries, "2026-10", goal(79, "2026-11-10")).view.goal, null, "a month before the goal's start");
+  assert.equal(sparkFor(entries, "2026-10", goal(79, "2026-11-10")).view.low, 80 - SPARK_MIN_SPAN / 2, "and its scale leaves it out");
+  // A goal set on the month's last day counts; one set later doesn't.
+  assert.notEqual(sparkFor(entries, "2026-10", goal(79, "2026-10-31")).view.goal, null);
+  // A goal set before the month runs across it from the left edge.
+  near(sparkFor(entries, "2026-10", goal(79, "2026-09-05")).view.goal.x1, SPARK_PLOT.left, 0.01);
+  // A flat month's goal shows within 1.5 kg of it, and not beyond.
+  assert.notEqual(sparkFor(entries, "2026-10", goal(78.5, "2026-09-05")).view.goal, null);
+  assert.notEqual(sparkFor(entries, "2026-10", goal(81.5, "2026-09-05")).view.goal, null);
+  for (const far of [78.4, 81.6, 70]) {
+    const { view } = sparkFor(entries, "2026-10", goal(far, "2026-09-05"));
+    assert.equal(view.goal, null, String(far));
+    assert.equal(view.range, null);
+    assert.equal(view.low, 80 - SPARK_MIN_SPAN / 2, "a far goal leaves the scale alone");
+  }
+  // A month that moves 3 kg shows a goal up to 3 kg past its lowest average.
+  const falling = weighIns(datesFrom("2026-09-01", "2026-10-31"), i => 86 - i * 0.1);
+  const { view: moving } = sparkFor(falling, "2026-10", null, { today: "2026-10-31" });
+  const spread = moving.high - moving.low;
+  assert.ok(spread > 2.5 && spread < 3.5, String(spread));
+  const lowest = moving.low;
+  assert.notEqual(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread + 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goal, null);
+  assert.equal(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread - 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goal, null);
+  assert.equal(sparkFor(entries, "2026-10", null).view.goal, null);
+});
+
+test("a goal to stay around adds its band, cut to the plot, and other goals add none", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const goal = extra => normalizeGoal({ weight: 79.5, startDate: "2026-11-10", startWeight: 82, rate: null, milestones: 4, ...extra }, "kg");
+  // 79.5 kg ± 0.3 kg sits inside a scale from 79 to 80.5.
+  const narrow = sparkFor(entries, "2026-11", goal({ stay: "around", stayRange: 0.3 }));
+  assert.equal(narrow.view.range.x, narrow.view.goal.x1);
+  near(narrow.view.range.x + narrow.view.range.width, SPARK_PLOT.right, 0.01);
+  near(sparkKg(narrow.view, narrow.view.range.y), 79.8, 0.001);
+  near(sparkKg(narrow.view, narrow.view.range.y + narrow.view.range.height), 79.2, 0.001);
+  // ± 3 kg is taller than the plot, so it's cut to it.
+  const wide = sparkFor(entries, "2026-11", goal({ stay: "around", stayRange: 3 })).view;
+  assert.equal(wide.range.y, SPARK_PLOT.ceiling);
+  near(wide.range.y + wide.range.height, SPARK_PLOT.floor, 0.01);
+  assert.equal(wide.high - wide.low, SPARK_MIN_SPAN, "the band doesn't stretch the scale");
+  for (const stay of ["at", "beyond", null]) {
+    const { view } = sparkFor(entries, "2026-11", goal({ stay }));
+    assert.notEqual(view.goal, null, String(stay));
+    assert.equal(view.range, null, String(stay));
+  }
+  // Before the goal's start, no band either.
+  assert.equal(sparkFor(entries, "2026-10", goal({ stay: "around", stayRange: 0.3 })).view.range, null);
+});
+
+test("a month's small chart is the same in kg, pounds and stones", () => {
+  const entries = weighIns(datesFrom("2026-08-20", "2026-11-12"), i => 86 - i * 0.06 + (i % 3) * 0.2);
+  const goal = normalizeGoal({ weight: 81, startDate: "2026-10-12", startWeight: 85, rate: null, milestones: 4, stay: "around", stayRange: 0.5 }, "kg");
+  for (const month of ["2026-08", "2026-09", "2026-10", "2026-11"]) {
+    const kg = sparkFor(entries, month, goal).view;
+    assert.notEqual(kg, null);
+    for (const unit of ["lb", "st"]) assert.deepEqual(sparkFor(entries, month, goal, { unit }).view, kg, month + " in " + unit);
+  }
 });
