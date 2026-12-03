@@ -277,6 +277,9 @@ test("the overview's recent entries are never filtered, and signing out clears t
   await expect(page.locator("#sign-in")).toBeVisible();
   await expect(page.locator("#note-search")).toHaveValue("");
   await expect(page.locator("#notes-only")).not.toBeChecked();
+  // The status line, which quoted the search, goes too.
+  await expect(status(page)).toHaveText("");
+  await expect(page.locator("#note-filter")).toBeHidden();
   await page.evaluate(() => window.__fakeClerkSignIn());
   await openLog(page);
   await expect(page.locator("#note-filter")).toBeVisible();

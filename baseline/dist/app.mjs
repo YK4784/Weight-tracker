@@ -1466,8 +1466,11 @@ function closeLog({ keepOutbox = false } = {}) {
   clearPrintSummary();
   // The summaries' figures leave the page with the log.
   for (const id of ["month-list", "week-list"]) $(id).replaceChildren();
-  // So does the search in its notes.
+  // So does the search in its notes, with its status line, which quotes it.
   setNoteFilter({ notesOnly: false, query: "" });
+  $("note-filter-status").textContent = "";
+  $("note-filter-clear").hidden = true;
+  $("note-filter").hidden = true;
   try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
 }
 
