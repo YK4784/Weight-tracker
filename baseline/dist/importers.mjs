@@ -1063,10 +1063,11 @@ export function pastGoalRestore(restore, log) {
 }
 
 // The sentence for the past goals pastGoalRestore leaves out for overlapping
-// the log's goals, or null for none.
+// the log's goals, the goal the import restores or one another in the file,
+// or null for none.
 export function overlapWarning(overlapping) {
   const count = overlapping.length;
-  return count ? plural(count, "past goal") + " in the file would overlap your goals, so " + (count === 1 ? "it isn’t" : "they aren’t") + " restored." : null;
+  return count ? plural(count, "past goal") + " in the file would overlap " + (count === 1 ? "another goal, so it isn’t" : "other goals, so they aren’t") + " restored." : null;
 }
 
 // The past goals as merge-past-goals sends them (see server/ops.mjs).

@@ -148,7 +148,7 @@ for (const theme of THEMES) {
           await expect(page.locator("#import-restores li").nth(5)).toHaveText("Keeps 1 past goal your log already has.");
           // The reminder, and the past goal that would overlap the log's.
           await expect(page.locator("#import-warnings li")).toHaveCount(2);
-          await expect(page.locator("#import-warnings li").nth(1)).toHaveText(/would overlap your goals/);
+          await expect(page.locator("#import-warnings li").nth(1)).toHaveText(/would overlap another goal/);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);

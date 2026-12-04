@@ -923,8 +923,8 @@ test("past goals the log has are kept, and ones that would break the order of it
   assert.deepEqual(pastGoalRestore({ pastGoals: [PAST_A, single, PAST_B] }, normalizeState({})).fresh, [PAST_A, single, PAST_B]);
   assert.deepEqual(pastGoalRestore(null, normalizeState({})), { fresh: [], kept: [], overlapping: [] });
   assert.equal(overlapWarning([]), null);
-  assert.equal(overlapWarning([PAST_A]), "1 past goal in the file would overlap your goals, so it isn’t restored.");
-  assert.equal(overlapWarning([PAST_A, PAST_B]), "2 past goals in the file would overlap your goals, so they aren’t restored.");
+  assert.equal(overlapWarning([PAST_A]), "1 past goal in the file would overlap another goal, so it isn’t restored.");
+  assert.equal(overlapWarning([PAST_A, PAST_B]), "2 past goals in the file would overlap other goals, so they aren’t restored.");
   // What the app sends is just the stored fields.
   assert.deepEqual(pastGoalImport([{ ...PAST_A, extra: 1 }]), [PAST_A]);
   assert.ok(MAX_MERGE_PAST_GOALS >= 1);

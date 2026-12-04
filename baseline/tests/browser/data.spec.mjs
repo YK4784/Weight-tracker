@@ -1041,7 +1041,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     await choose(page, editedExport(raw => { raw.pastGoals = [fast, overlapsMine, mine, overlapsGoal, later].map(exported); }));
     await expect(page.locator("#import-warnings li")).toHaveText([
       "1 past goal ends after today, so it isn’t restored.",
-      "2 past goals in the file would overlap your goals, so they aren’t restored."
+      "2 past goals in the file would overlap other goals, so they aren’t restored."
     ]);
     await expect(restoreLines(page)).toHaveText([
       "Keeps your goal. The file’s isn’t imported.",
@@ -1065,7 +1065,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     store.seed(USER_ID, { started: true, consent, units });
     const overlapsGoal = { id: "goal-late", weight: 81, startDate: day(-30), startWeight: 83, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(-10) };
     await choose(page, editedExport(raw => { raw.pastGoals.push(exported(overlapsGoal)); }));
-    await expect(page.locator("#import-warnings li")).toHaveText(["1 past goal in the file would overlap your goals, so it isn’t restored."]);
+    await expect(page.locator("#import-warnings li")).toHaveText(["1 past goal in the file would overlap another goal, so it isn’t restored."]);
     await expect(restoreLines(page)).toHaveText([
       "Restores your goal: 78.0 kg, started " + prettyDate(day(-20)) + ".",
       "Restores 2 past goals, the latest 84.0 kg, ended " + prettyDate(second.endDate) + "."
@@ -1077,6 +1077,81 @@ test.describe("restoring past goals from Baseline's own export", () => {
     const log = await stored(store);
     expect(log.pastGoals).toEqual([first, second]);
     expect(log.goal).toEqual(backup.goal);
+    await expectClean(page, problems);
+  });
+
+  test("a past goals part that fails can be tried again, and the goal the import restored isn't made twice", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    let refuse = true;
+    await page.route("**/api/log", route => {
+      if (refuse && route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "merge-past-goals") {
+        refuse = false;
+        return route.fulfill({ status: 500, body: "{}" });
+      }
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-submit")).toHaveText("Try again");
+    // The panel says what's in already: the weigh-ins, and the goal.
+    await expect(page.locator("#import-status")).toContainText("151 of 151 weigh-ins are in your log, and Recent imports can undo them. Your goal is restored.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    expect((await stored(store)).pastGoals).toEqual([]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 2 past goals.");
+    expect((await stored(store)).pastGoals).toEqual([first, second]);
+    expect(merges(changes)).toEqual(["merge-import", "set-goal", "merge-past-goals"]);
+    expect(problems.errors).toEqual([]);
+  });
+
+  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.route("**/api/log", route => {
+      if (route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "merge-past-goals") return route.fulfill({ status: 500, body: "{}" });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-submit")).toHaveText("Try again");
+    await page.locator("#import-list [data-undo-import]").click();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 151 weigh-ins this import added? Weigh-ins you’ve edited since will stay. Your goal stays.");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#toast")).toContainText("Import undone. 151 weigh-ins removed. Your goal stays.");
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-recent")).toBeHidden();
+    const log = await stored(store);
+    expect([log.entries, log.pastGoals, log.goal]).toEqual([[], [], backup.goal]);
+    expect(problems.errors).toEqual([]);
+  });
+
+  test("past goals the server leaves out are counted in the result line", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    // As if the second past goal's ID were another account's: only the first reaches the store.
+    await page.route("**/api/log", route => {
+      const body = route.request().method() === "POST" && JSON.parse(route.request().postData());
+      if (body?.op === "merge-past-goals") return route.fallback({ postData: JSON.stringify({ ...body, pastGoals: body.pastGoals.slice(0, 1) }) });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 1 past goal. " +
+      "1 past goal couldn’t be restored, as it overlaps a goal saved since or belongs to another account.");
+    expect((await stored(store)).pastGoals).toEqual([first]);
+    await expectClean(page, problems);
+  });
+
+
+  test("counts of a thousand or more keep their \"and\"", async ({ page, store, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    const many = Array.from({ length: 1000 }, (_, index) => day(index - 999));
+    const log = normalizeState({ ...backup, entries: many.map(date => ({ date, weight: 85 })), waists: many.map(date => ({ date, waist: 90 })) });
+    await choose(page, exportOf(log));
+    await expect(page.locator("#import-submit")).toHaveText("Import 1,000 weigh-ins, 1,000 waist measurements and 2 past goals");
+    // The last count has a comma of its own.
+    await choose(page, exportOf({ ...log, pastGoals: [] }));
+    await expect(page.locator("#import-submit")).toHaveText("Import 1,000 weigh-ins and 1,000 waist measurements");
     await expectClean(page, problems);
   });
 });

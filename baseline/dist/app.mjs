@@ -2334,6 +2334,7 @@ function showYourData() {
 // waits on this device (see merge-import, merge-waists, merge-past-goals and
 // undo-import in server/ops.mjs).
 const MERGE_PART = 5000; // MAX_MERGE_ENTRIES and MAX_MERGE_WAISTS in server/ops.mjs.
+const PAST_GOAL_PART = 200; // MAX_MERGE_PAST_GOALS in server/ops.mjs.
 const IMPORT_EXAMPLES = 3; // Weigh-ins shown from each group in the preview.
 // The import on screen, or null: { names, stage, progress, error, file,
 // answers, resolved, key, send }. `stage` is "reading", "error", "preview",
@@ -2574,8 +2575,8 @@ function showImportPreview(resolved, preview, log) {
   listOf("import-warnings", overlap ? [...resolved.warnings, overlap] : resolved.warnings);
 }
 
-// "a, b and c".
-const listed = items => items.join(", ").replace(/, ([^,]*)$/, " and $1");
+// "a, b and c". An item may hold a comma itself, as in "1,200 weigh-ins".
+const listed = items => items.length > 1 ? items.slice(0, -1).join(", ") + " and " + items.at(-1) : items.join("");
 
 // "height", "goal", "height and goal", or with "waist measurements" when
 // `waists` is more than 0 and "past goals" when `pastGoals` is, for what
@@ -2673,7 +2674,7 @@ async function sendImport() {
     job.send = {
       batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length,
       waistParts: importLib.waistImportParts(waists.fresh, waists.sex, MERGE_PART), waistNext: 0, waistTotal: waists.fresh.length,
-      pastGoalTotal: pastGoals, pastGoalsSent: false, restored: null,
+      pastGoalTotal: pastGoals, pastGoalParts: null, pastGoalNext: 0, pastGoalsSent: 0, restored: null,
       restore: resolved.restore, shown: { resolved, preview, log: state }
     };
   }
@@ -2697,7 +2698,8 @@ async function sendImport() {
         showState();
         return false;
       }
-      const sofar = send.sent ? " " + send.sent.toLocaleString("en-US") + " of " + count(send.total, "weigh-in") + " are in your log, and Recent imports can undo them." : "";
+      const sofar = (send.sent ? " " + send.sent.toLocaleString("en-US") + " of " + count(send.total, "weigh-in") + " are in your log, and Recent imports can undo them." : "") +
+        (send.restored?.restores.length ? " Your " + restoredWords(send.restored.restores) + (send.restored.restores.length > 1 ? " are" : " is") + " restored." : "");
       Object.assign(job, { stage: "failed", error: (turnedDown(failure) ? "Baseline didn’t accept part of this file." : failure instanceof Unreachable ? "Couldn’t reach Baseline. Check your connection and try again." : "Couldn’t import. Try again.") + sofar });
       showImport();
       return false;
@@ -2749,17 +2751,24 @@ async function sendImport() {
       let kept = false;
       return changeState(change, null, () => { kept = true; }).then(() => { if (kept) restores.push(change); });
     }));
-    if (session !== current || importing !== job) return;
+    if (session !== current) return;
     restores.sort((a, b) => wanted.indexOf(a) - wanted.indexOf(b));
     send.restored = { wanted, restores };
+    // For the undo question to say they stay, even if a later part fails.
+    if (restores.length) importRestores.set(send.batch, restores);
+    if (importing !== job) return;
   }
   // The past goals go last, after a goal the import restores, so they land
-  // in order with it, and only those the log, as it is now, doesn't have and
-  // that don't overlap its goals (see pastGoalRestore).
-  if (!send.pastGoalsSent) {
-    const fresh = importLib.pastGoalRestore(send.restore, state).fresh;
-    if (fresh.length && !await sendPart({ op: "merge-past-goals", batch: send.batch, source: send.source, pastGoals: importLib.pastGoalImport(fresh) })) return;
-    send.pastGoalsSent = true;
+  // in order with it, in parts of PAST_GOAL_PART, and only those the log, as
+  // it is now, doesn't have and that don't overlap its goals (see
+  // pastGoalRestore).
+  send.pastGoalParts ??= importLib.pastGoalImport(importLib.pastGoalRestore(send.restore, state).fresh).reduce((parts, item, index) =>
+    (index % PAST_GOAL_PART ? parts.at(-1).push(item) : parts.push([item]), parts), []);
+  while (send.pastGoalNext < send.pastGoalParts.length) {
+    const part = send.pastGoalParts[send.pastGoalNext];
+    if (!await sendPart({ op: "merge-past-goals", batch: send.batch, source: send.source, pastGoals: part })) return;
+    send.pastGoalNext++;
+    send.pastGoalsSent += part.length;
     showState();
   }
   importing = null;
@@ -2767,16 +2776,18 @@ async function sendImport() {
   const batch = saved.imports.find(item => item.id === send.batch);
   const added = importedWords(batch?.count ?? 0, batch?.waists ?? 0);
   const pastGoals = batch?.pastGoals ?? 0;
-  if ((added || pastGoals) && restores.length) importRestores.set(send.batch, restores);
   const restoredItems = [...restores.map(change => change.op === "set-height" ? "height" : "goal"), ...pastGoals ? [count(pastGoals, "past goal")] : []];
   const restored = restoredItems.length ? "your " + listed(restoredItems) : "";
   const unsaved = wanted.filter(change => !restores.includes(change));
-  const failed = unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "";
+  // A past goal the server left out: one saved since the preview overlaps
+  // it, or its ID is another account's, from importing the same export there.
+  const skipped = Math.max(0, send.pastGoalsSent - pastGoals);
+  const failed = (unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "") +
+    (skipped ? " " + count(skipped, "past goal") + " couldn’t be restored, as " + (skipped === 1 ? "it overlaps a goal saved since or belongs to another account." : "they overlap goals saved since or belong to another account.") : "");
   if (added) importResult = "Imported " + added + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + "." + failed;
   else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + "." + failed;
   else if (failed) importResult = "Nothing was imported." + failed;
   else if (send.total || send.waistTotal) importResult = "Nothing was imported. Every date was already in your log.";
-  else if (send.pastGoalTotal) importResult = "Nothing was imported. Your log already has the file’s past goals, or goals that overlap them.";
   else importResult = "Nothing was imported. Your log already has " + importLib.restoreChanges(send.restore, {}).map(change => change.op === "set-height" ? "a height" : "a goal").join(" and ") + ".";
   showImport();
   $("import-choose").focus({ preventScroll: true });
@@ -2820,6 +2831,9 @@ async function undoImport(batch) {
     return;
   }
   importResult = null;
+  // An import that failed partway can't go on once undone: Try again would
+  // start the batch again without what the undo removed.
+  if (importing?.send?.batch === batch && importing.stage === "failed") importing = null;
   receive(result.log);
   showState();
   const removed = importedWords(result.removed ?? 0, result.removedWaists ?? 0, result.removedPastGoals ?? 0);
