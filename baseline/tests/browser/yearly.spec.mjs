@@ -1,12 +1,12 @@
 import { FORECAST_CHART_MAX_DAYS, calculateTrend, dateOf, dayOf, forecastReach, forecastTrend, formatAmount, goalProgress, normalizeState, prettyDate, weightParts, yearlyReports } from "../../dist/model.mjs";
 import { yearEntries } from "../../dist/log-views.mjs";
-import { rangeStart } from "../../dist/chart.mjs";
+import { rangeStart, sparklineView } from "../../dist/chart.mjs";
 import { logCacheKeyFor } from "../../dist/account.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
 // The Log's yearly summary (#yearly-summary): calendar years, newest first,
-// each with its start, end, change, low and milestones, and the runs of years
-// without weigh-ins on one line. Then the chart's 1Y range. Every expected
+// each with its start, end, change, low, milestones and small chart of its
+// 10-day average, and the runs of years without weigh-ins on one line. Then the chart's 1Y range. Every expected
 // figure is worked out here in Node with model.mjs, as app.mjs works it out
 // (see showYears and drawChart), and is checked as numbers.
 
@@ -40,8 +40,28 @@ const signed = (kg, unit) => (kg < 0 ? "−" : kg > 0 ? "+" : "") + formatAmount
 function yearItems(log, unit = log.units.weight) {
   const { entries, goal } = normalizeState(log);
   const reports = yearlyReports(entries, TODAY, unit, goal);
-  const progress = goalProgress(goal, calculateTrend(entries, TODAY).current?.average, unit);
-  return yearEntries(reports).map(entry => entry.kind === "gap" ? { gapText: entry.text } : yearShown(entry.report, unit, progress));
+  const trend = calculateTrend(entries, TODAY);
+  const progress = goalProgress(goal, trend.current?.average, unit);
+  return yearEntries(reports).map(entry => entry.kind === "gap" ? { gapText: entry.text } : {
+    ...yearShown(entry.report, unit, progress),
+    spark: sparkShown(entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal }) : null)
+  });
+}
+
+// A year's small chart as the page draws it from `view` (see sparklineView
+// in chart.mjs, and sparkline in app.mjs), or null for none.
+function sparkShown(view) {
+  if (!view) return null;
+  return {
+    hidden: "true",
+    focusable: "false",
+    viewBox: view.viewBox,
+    pieces: view.pieces.map(piece => [piece.thin, piece.d]),
+    points: view.points.map(point => [point.thin, point.cx, point.cy]),
+    end: [view.end.cx, view.end.cy],
+    goal: view.goal && [view.goal.x1, view.goal.x2, view.goal.y, view.goal.y],
+    range: view.range && [view.range.x, view.range.y, view.range.width, view.range.height]
+  };
 }
 
 function yearShown(report, unit, progress) {
@@ -78,8 +98,20 @@ function milestonesShown(indices, count) {
 function readYears(page) {
   return page.locator("#year-list").evaluate((list, source) => {
     const numbersIn = text => text.match(new RegExp(source, "g")) ?? [];
+    const numbers = (node, names) => names.map(name => Number(node.getAttribute(name)));
+    const spark = chart => chart && {
+      hidden: chart.getAttribute("aria-hidden"),
+      focusable: chart.getAttribute("focusable"),
+      viewBox: chart.getAttribute("viewBox"),
+      pieces: [...chart.querySelectorAll("path.spark-avg")].map(path => [path.classList.contains("is-thin"), path.getAttribute("d")]),
+      points: [...chart.querySelectorAll("circle.spark-single")].map(dot => [dot.classList.contains("is-thin"), ...numbers(dot, ["cx", "cy"])]),
+      end: numbers(chart.querySelector("circle.spark-end"), ["cx", "cy"]),
+      goal: chart.querySelector("line.spark-goal") && numbers(chart.querySelector("line.spark-goal"), ["x1", "x2", "y1", "y2"]),
+      range: chart.querySelector("rect.spark-goal-range") && numbers(chart.querySelector("rect.spark-goal-range"), ["x", "y", "width", "height"])
+    };
     return [...list.children].map(item => {
-      if (item.classList.contains("month-gap")) return { gapText: item.textContent };
+      // A gap line has no chart.
+      if (item.classList.contains("month-gap")) return item.querySelector("svg") ? { gapText: item.textContent, charts: item.querySelectorAll("svg").length } : { gapText: item.textContent };
       const detail = item.querySelector(".month-detail").textContent;
       const note = item.querySelector(".month-note");
       const figures = item.querySelector(".month-figures");
@@ -97,7 +129,9 @@ function readYears(page) {
             missing: empty ? value.querySelector(".sr-only").textContent : null
           };
         }),
-        milestones: note && { numbers: numbersIn(note.textContent.replace(/your goal of .*/, "")), goal: note.textContent.includes("your goal of ") }
+        milestones: note && { numbers: numbersIn(note.textContent.replace(/your goal of .*/, "")), goal: note.textContent.includes("your goal of ") },
+        // The small chart sits in the head, under the dates, and is the card's only one.
+        spark: item.querySelectorAll("svg").length > 1 ? "more than one chart" : spark(item.querySelector(".month-head > svg.month-spark"))
       };
     });
   }, NUMBERS.source);
@@ -204,6 +238,8 @@ test("changing the weight unit redraws the yearly summary in it", async ({ page,
     await page.goto("/#yearly-summary");
     await expect(page.locator("#years")).toBeVisible();
     await expectYears(page, yearItems(YEARS_LOG, unit));
+    // The small charts keep their shape, the same paths, in every unit.
+    expect(yearItems(YEARS_LOG, unit).map(item => item.spark)).toEqual(yearItems(YEARS_LOG, "kg").map(item => item.spark));
   }
 });
 
@@ -211,11 +247,13 @@ test("signing out empties the yearly summary, so no figures stay on the page", a
   store.seed(USER_ID, YEARS_LOG);
   await page.goto("/#yearly-summary");
   await expect(page.locator("#year-list > li")).toHaveCount(4);
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
   await page.goto("/#settings");
   await expect(page.locator("#settings-view")).toBeVisible();
   await page.locator("#sign-out").click();
   await expect(page.locator("#sign-in")).toBeVisible();
   await expect(page.locator("#year-list > li")).toHaveCount(0);
+  await expect(page.locator("#year-list svg")).toHaveCount(0);
 });
 
 test("signing out still clears this device's copy of the log when the page is an older one without the yearly list", async ({ page, store }) => {
@@ -231,6 +269,73 @@ test("signing out still clears this device's copy of the log when the page is an
   await page.locator("#sign-out").click();
   await expect(page.locator("#sign-in")).toBeVisible();
   expect(await cached()).toBe(null);
+});
+
+// YEARS_LOG with a goal to stay around 84 kg from 1 June 2026, and one
+// weigh-in in 2022, a year with one day to draw.
+const AROUND_LOG = logOf([{ date: "2022-06-01", weight: 93 }, ...YEARS_LOG.entries], { goal: { weight: 84, startDate: "2026-06-01", startWeight: 88, rate: null, milestones: 4, stay: "around", stayRange: 1 } });
+
+test("each year with two days to draw has a small chart of its average, with the goal's line once it has started and when it's near", async ({ page, store }) => {
+  const items = yearItems(YEARS_LOG);
+  // 2026, 2025 and 2023 have a chart, and the line for 2024 has none. The
+  // goal (80 kg from March 2023) is near enough to draw in 2026 and 2025, as
+  // the average nears it, and too far below 2023's averages.
+  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), Boolean(item.spark?.goal), Boolean(item.spark?.range)])).toEqual([[true, true, false], [true, true, false], "gap", [true, false, false]]);
+  // A whole past year runs to its right edge on December 31, and the year so
+  // far runs through today, so its weigh-in today is at the right edge too.
+  expect(items[1].spark.end[0]).toBe(175);
+  expect(items[0].spark.end[0]).toBe(175);
+  // 2025 starts at its first weigh-in, 10 January, so its line starts there and not at the left edge.
+  expect(Number(items[1].spark.pieces[0][1].match(/^M([\d.]+)/)[1])).toBeGreaterThan(3 + 4);
+  // 2023's every-other-day line is dashed until its average rests on 4 weigh-ins.
+  expect(items[3].spark.pieces.map(([thin]) => thin)).toEqual([true, false]);
+  store.seed(USER_ID, YEARS_LOG);
+  await page.goto("/#yearly-summary");
+  await expect(page.locator("#years")).toBeVisible();
+  await expectYears(page, items);
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
+  await expect(page.locator('#year-list svg.month-spark:not([aria-hidden="true"])')).toHaveCount(0);
+  await expect(page.locator("#year-list li.month-gap svg")).toHaveCount(0);
+  await expect(page.locator("#year-list .spark-goal")).toHaveCount(2);
+  await expect(page.locator("#years-note")).toContainText("small chart");
+  await expectNoSideScroll(page);
+  // At the narrowest phone width, nothing scrolls sideways either.
+  await page.setViewportSize({ width: 360, height: 780 });
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
+  await expectNoSideScroll(page);
+});
+
+test("a goal set partway through a year draws from that day with its band, not in the years before, and a year with one day to draw has no chart", async ({ page, store }) => {
+  const items = yearItems(AROUND_LOG);
+  expect(items.map(item => item.heading ?? "gap")).toEqual(["2026", "2025", "gap", "2023", "2022"]);
+  // 2026 has the goal's line and band from June 1; 2025 ended before it.
+  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), Boolean(item.spark?.goal), Boolean(item.spark?.range)])).toEqual([[true, true, true], [true, false, false], "gap", [true, false, false], [false, false, false]]);
+  expect(items[0].spark.goal[0]).toBeGreaterThan(3 + (175 - 3) * 0.4);
+  expect(items[0].spark.range[0]).toBe(items[0].spark.goal[0]);
+  expect(items[4].count).toEqual(["1"]);
+  store.seed(USER_ID, AROUND_LOG);
+  await page.goto("/#yearly-summary");
+  await expect(page.locator("#years")).toBeVisible();
+  await expectYears(page, items);
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
+  await expect(page.locator("#year-list .spark-goal")).toHaveCount(1);
+  await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(1);
+  // A goal to stay at it has its line and no band.
+  const at = { ...AROUND_LOG, goal: { ...AROUND_LOG.goal, stay: "at" } };
+  store.seed(USER_ID, at);
+  await page.reload();
+  await expect(page.locator("#years")).toBeVisible();
+  await expectYears(page, yearItems(at));
+  await expect(page.locator("#year-list .spark-goal")).toHaveCount(1);
+  await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(0);
+  // Without a goal, no year has a goal line.
+  const none = { ...AROUND_LOG, goal: null };
+  store.seed(USER_ID, none);
+  await page.reload();
+  await expect(page.locator("#years")).toBeVisible();
+  await expectYears(page, yearItems(none));
+  await expect(page.locator("#year-list .spark-goal")).toHaveCount(0);
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
 });
 
 test("the chart's 1Y range shows the last 365 days through today, with dates that don't overlap and the forecast capped", async ({ page, store }) => {
