@@ -3633,7 +3633,10 @@ $("confirm-delete").addEventListener("click", () => {
   $("edit-dialog").close();
   deleteWithUndo({ op: "delete-weight", date }, "Weigh-in deleted.", "Weigh-in restored.", () => rowButton($("entry-table"), "data-edit", date));
 });
+// The close event comes a moment after the dialog closes, so a dialog opened
+// again at once, as with Escape and then Enter on a pencil, is left as it is.
 $("edit-dialog").addEventListener("close", () => {
+  if ($("edit-dialog").open) return;
   editingDate = null;
   closeCheck("edit");
 });
