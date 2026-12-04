@@ -179,22 +179,25 @@ function firstFrom(points, day) {
   return low;
 }
 
-// The small chart on each card of the monthly summary, in the user units of a
-// fixed viewBox, which the page scales to the card.
+// The small chart on each card of the monthly and the yearly summary, in the
+// user units of a fixed viewBox, which the page scales to the card.
 export const SPARK_SIZE = { width: 180, height: 44 };
-// The least a card's scale spans, in kg, so a month that barely moves draws
-// flat rather than steep. It's the same weight in every unit.
+// The least a card's scale spans, in kg, so a month or a year that barely
+// moves draws flat rather than steep. It's the same weight in every unit.
 export const SPARK_MIN_SPAN = 1.5;
 // Room around the plot for the line's ends and the end dot.
 const SPARK_PAD = { top: 5, right: 5, bottom: 5, left: 3 };
 
-// What a month's card draws: the 10-day average across the month, from `days`
-// (calculateTrend's, in order of day, through today or later) and the month's
-// `first` and `through` dates (see monthlyReports in model.mjs). Null when
-// there's no line to draw: no weigh-in in the month, or fewer than 2 days to plot.
-// - Across: the day before `first`, where the month's start average stands,
-//   through `through` (today for the month in progress), so late starts and
-//   gaps sit where they fell.
+// What a month's or a year's card draws: the 10-day average across the
+// period, from `days` (calculateTrend's, in order of day, through today or
+// later) and the period's `first` and `through` dates (see monthlyReports and
+// yearlyReports in model.mjs). The rest says "month", and a year's chart is
+// drawn the same way, a day to every point: a year's 366 or so points are
+// light enough to draw whole. Null when there's no line to draw: no weigh-in
+// in the month, or fewer than 2 days to plot.
+// - Across: the day before `first`, where the month's start average stands
+//   (31 December before a year), through `through` (today for the month or
+//   year in progress), so late starts and gaps sit where they fell.
 // - The line starts from the average carried in from the month before when
 //   there is one, as the card's `start` does, and ends on the month's last
 //   weigh-in, the card's `end`, with a dot. It breaks and dashes as lineParts

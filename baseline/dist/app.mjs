@@ -800,9 +800,9 @@ function showWaistRows() {
 }
 
 // A month, week or year of the monthly, weekly or yearly summary, from its
-// view (see monthView, weekView and yearView in log-views.mjs). A month's card
-// can have a small chart of its average under its dates (`spark`, see
-// sparklineView in chart.mjs), or null for none.
+// view (see monthView, weekView and yearView in log-views.mjs). A month's or a
+// year's card can have a small chart of its average under its dates (`spark`,
+// see sparklineView in chart.mjs), or null for none. A week's has none.
 function periodItem(view, spark = null) {
   const item = document.createElement("li");
   item.className = "month";
@@ -834,8 +834,8 @@ function periodItem(view, spark = null) {
   return item;
 }
 
-// A month's small chart of its 10-day average, drawn from sparklineView in
-// chart.mjs. It's hidden from screen readers: the card's figures say every
+// A month's or a year's small chart of its 10-day average, drawn from
+// sparklineView in chart.mjs. It's hidden from screen readers: the card's figures say every
 // number it shows.
 function sparkline(view) {
   const chart = svg("svg", { class: "month-spark", viewBox: view.viewBox, "aria-hidden": "true", focusable: "false" });
@@ -899,12 +899,17 @@ function showWeeks() {
 }
 
 // Newest year first, as the monthly summary lists months (see yearEntries in
-// log-views.mjs). Years are few, so all of them show.
+// log-views.mjs). Years are few, so all of them show. Each year's small chart
+// reads the days of today's trend, as each month's does.
 function showYears() {
   const reports = yearlyReports(state.entries, today, unit(), state.goal);
-  $("year-list").replaceChildren(...yearEntries(reports).map(entry => entry.kind === "year"
-    ? periodItem(yearView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
-    : gapItem(entry.text)));
+  $("year-list").replaceChildren(...yearEntries(reports).map(entry => {
+    if (entry.kind === "year") {
+      const view = yearView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+    }
+    return gapItem(entry.text);
+  }));
   $("year-list").hidden = !reports.length;
   $("years-empty").hidden = reports.length > 0;
   $("years-note").hidden = !reports.length;
