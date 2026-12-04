@@ -2,6 +2,9 @@ import { calculateTrend, dateOf, dayOf, formatAmount, goalProgress, normalizeSta
 import { WEEK_ROWS, weekEntries, weekName } from "../../dist/log-views.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
+// The milestones a report lists. These logs have one goal, so they're all its.
+const indicesOf = report => report.milestones.flatMap(group => group.indices);
+
 // The Log's weekly summary (#weekly-summary): Monday-to-Sunday weeks, newest
 // first, each with its figures, the runs of weeks without weigh-ins, the
 // milestones reached, and Show all past the newest WEEK_ROWS entries. Every
@@ -51,7 +54,7 @@ function weekShown(report, unit, progress) {
     count: [String(report.count)],
     partial: report.partial,
     figures: null,
-    milestones: report.milestones.length ? milestonesShown(report.milestones, progress.milestones.length) : null
+    milestones: report.milestones.length ? milestonesShown(indicesOf(report), progress.milestones.length) : null
   };
   if (report.count) {
     const { start, end, change, rate, low } = report;
@@ -141,7 +144,7 @@ test("#weekly-summary opens the Log on Weekly summary, newest week first, the ne
   expect(items.slice(1).every(item => item.gapText || !item.partial)).toBe(true);
   // The goal's milestones, and the goal, land in the weeks the average first reached them.
   const { entries, goal } = normalizeState(WEEKS_LOG);
-  expect(weeklyReports(entries, TODAY, "kg", goal).flatMap(report => report.milestones).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(weeklyReports(entries, TODAY, "kg", goal).flatMap(indicesOf).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
   expect(items.filter(item => item.milestones?.goal)).toHaveLength(1);
   store.seed(USER_ID, WEEKS_LOG);
   await page.goto("/#weekly-summary");

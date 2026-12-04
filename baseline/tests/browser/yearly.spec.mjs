@@ -4,6 +4,9 @@ import { rangeStart, sparklineView } from "../../dist/chart.mjs";
 import { logCacheKeyFor } from "../../dist/account.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
+// The milestones a report lists. These logs have one goal, so they're all its.
+const indicesOf = report => report.milestones.flatMap(group => group.indices);
+
 // The Log's yearly summary (#yearly-summary): calendar years, newest first,
 // each with its start, end, change, low, milestones and small chart of its
 // 10-day average, and the runs of years without weigh-ins on one line. Then the chart's 1Y range. Every expected
@@ -72,7 +75,7 @@ function yearShown(report, unit, progress) {
     count: [String(report.count)],
     partial: report.partial,
     figures: null,
-    milestones: report.milestones.length ? milestonesShown(report.milestones, progress.milestones.length) : null
+    milestones: report.milestones.length ? milestonesShown(indicesOf(report), progress.milestones.length) : null
   };
   if (report.count) {
     const { start, end, change, low } = report;

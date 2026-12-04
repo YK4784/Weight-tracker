@@ -153,13 +153,14 @@ export function milestoneNote(indices, count, goal, unit) {
 // give it. `trendLabel` names the weekly trend's figure, which is left out
 // without one. `partial` begins the detail of the period in progress, and
 // `dateNote` writes the date beside a figure.
-function periodView(report, { unit, milestoneCount, goal }, { title, period, trendLabel, partial = "Partial " + period, dateNote = date => prettyDate(date) }) {
+function periodView(report, { unit }, { title, period, trendLabel, partial = "Partial " + period, dateNote = date => prettyDate(date) }) {
   const count = !report.count ? "No weigh-ins" : report.count + (report.count === 1 ? " weigh-in" : " weigh-ins");
   const view = {
     title,
     detail: (report.partial ? partial + " · " : "") + count,
     figures: [],
-    note: report.milestones.length ? milestoneNote(report.milestones, milestoneCount, goal, unit) : ""
+    // One note for each goal that had milestones in the period, oldest goal first.
+    note: report.milestones.map(group => milestoneNote(group.indices, group.count, group.goal, unit)).join(" ")
   };
   if (report.count) {
     const { start, end, change, rate, low } = report;
@@ -179,9 +180,9 @@ function periodView(report, { unit, milestoneCount, goal }, { title, period, tre
 
 // A month of the monthly summary (see monthlyReports in model.mjs): its
 // `title` and `detail` beside it, its `figures` for app.mjs's figure() and
-// the milestone `note`, or "" without milestones. `milestoneCount` and `goal`
-// (in kg) come from the goal's progress, and are only read for a month that
-// reached a milestone. A figure's `value` is null when it's missing, a string,
+// the milestone `note`, or "" without milestones. The note names each goal
+// that was the goal when its milestones were reached, so a month before a new
+// goal still says it reached the old one. A figure's `value` is null when it's missing, a string,
 // or { unclear: true, text } for a trend that isn't clear yet. Months without
 // weigh-ins have no figures.
 export function monthView(report, options) {

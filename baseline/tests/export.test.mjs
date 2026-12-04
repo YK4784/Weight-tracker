@@ -9,6 +9,11 @@ const ENDPOINT = "https://fcm.googleapis.com/fcm/send/device-secret-123";
 const log = () => normalizeState({
   started: true, consent: { version: "2026-11-23", at: "2026-11-23T08:00:00Z" }, height: 178.5, sex: "female", units: { weight: "lb", height: "ft" }, preferences: { showBmi: false },
   goal: { weight: 75, startDate: "2026-11-01", startWeight: 84.91, rate: .5, milestones: 10 },
+  // Listed newest first, as no reply has them, to show the export puts them oldest first.
+  pastGoals: [
+    { id: "goal-b", weight: 80, startDate: "2026-09-01", startWeight: 84, rate: 2.2, milestones: 4, stay: "around", stayRange: 1.5, endDate: "2026-11-01" },
+    { id: "goal-a", weight: 84, startDate: "2026-06-01", startWeight: 88, rate: null, milestones: 10, stay: null, stayRange: null, endDate: "2026-09-01" }
+  ],
   reminder: { hour: 8, timeZone: "Europe/London", devices: [ENDPOINT] },
   entries: [
     { date: "2026-11-03", weight: 84.4, note: "says \"hi\", then 🙂 left" },
@@ -124,6 +129,11 @@ test("the JSON export holds the whole log, in metric units, under a named format
     heightCm: 178.5,
     sex: "female",
     goal: { weightKg: 75, startDate: "2026-11-01", startWeightKg: 84.91, rateKgPerWeek: .5, milestones: 10, stay: null, stayRangeKg: null },
+    // A past goal keeps its rate even above the cap on a new goal's.
+    pastGoals: [
+      { id: "goal-a", weightKg: 84, startDate: "2026-06-01", startWeightKg: 88, rateKgPerWeek: null, milestones: 10, stay: null, stayRangeKg: null, endDate: "2026-09-01" },
+      { id: "goal-b", weightKg: 80, startDate: "2026-09-01", startWeightKg: 84, rateKgPerWeek: 2.2, milestones: 4, stay: "around", stayRangeKg: 1.5, endDate: "2026-11-01" }
+    ],
     reminder: { hour: 8, timeZone: "Europe/London" },
     consent: { version: "2026-11-23", agreedAt: "2026-11-23T08:00:00Z" },
     entries: [
@@ -149,7 +159,7 @@ test("an empty log exports with empty lists and nulls", () => {
   const data = JSON.parse(exportJson(normalizeState({}), new Date("2026-11-23T00:00:00Z")));
   assert.deepEqual(data, {
     format: "baseline-export", version: 1, exportedAt: "2026-11-23T00:00:00.000Z",
-    units: { weight: "kg", height: "cm" }, preferences: { showBmi: true, showBodyFat: true }, heightCm: null, sex: null, goal: null, reminder: null, consent: null, entries: [], waists: []
+    units: { weight: "kg", height: "cm" }, preferences: { showBmi: true, showBodyFat: true }, heightCm: null, sex: null, goal: null, pastGoals: [], reminder: null, consent: null, entries: [], waists: []
   });
 });
 
@@ -171,4 +181,13 @@ test("the JSON export reads back with the same waist measurements and body fat f
   assert.deepEqual(result.restore.waists, exportedLog.waists);
   assert.equal(result.restore.sex, "female");
   assert.deepEqual(waistRestore(result.restore, normalizeState({})), { fresh: exportedLog.waists, kept: [], sex: "female" });
+});
+
+test("an export with past goals still imports as an older one does, without them", async () => {
+  const { readJson, resolveImport } = await import("../dist/importers.mjs");
+  const now = new Date("2026-11-23T09:41:00Z");
+  const options = { today: "2026-11-23", timeZone: "UTC" };
+  const withHistory = resolveImport(readJson(exportJson(log(), now), "a.json"), options);
+  const older = resolveImport(readJson(exportJson({ ...log(), pastGoals: [] }, now).replace('  "pastGoals": [],\n', ""), "b.json"), options);
+  assert.deepEqual(withHistory, older);
 });

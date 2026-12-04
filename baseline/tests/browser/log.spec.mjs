@@ -2,6 +2,9 @@ import { calculateRate, calculateTrend, dateOf, dayOf, formatAmount, goalProgres
 import { sparklineView } from "../../dist/chart.mjs";
 import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
 
+// The milestones a report lists. These logs have one goal, so they're all its.
+const indicesOf = report => report.milestones.flatMap(group => group.indices);
+
 // The Log page's two views: the weight log table (#weight-log), with its pages,
 // month headings, weekly trends and notes, and the "Recent entries" on the
 // overview that share its code; and the monthly summary (#monthly-summary),
@@ -204,7 +207,7 @@ function monthShown(report, unit, progress) {
     count: [String(report.count)],
     partial: report.partial,
     figures: null,
-    note: report.milestones.length ? milestoneNumbers(report.milestones, progress, unit) : null
+    note: report.milestones.length ? milestoneNumbers(indicesOf(report), progress, unit) : null
   };
   if (report.count) {
     const { start, end, change, rate, low } = report;

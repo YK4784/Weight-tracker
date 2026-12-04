@@ -195,6 +195,9 @@ test("milestoneNote names the milestones a month reached, and the goal when it's
   assert.equal(milestoneNote([1, 2], 2, 70, "st"), "Reached milestone 1 of 2 and your goal of 11 st 0.3 lb.");
 });
 
+// Milestones as a report lists them: those of a goal of 70 kg in 4 milestones.
+const of70 = (...indices) => [{ goal: 70, count: 4, indices }];
+
 // A month as monthlyReports gives it, for November 2026 through `through`.
 const report = (extra = {}) => ({
   month: "2026-11", first: "2026-11-01", through: "2026-11-30", partial: false, count: 12,
@@ -249,14 +252,16 @@ test("monthView marks a missing change and trend, and a trend that's steady or n
 
 test("monthView adds the milestone note, and a month without weigh-ins has only that", () => {
   for (const unit of UNITS) {
-    const reached = monthView(report({ milestones: [2, 3] }), { unit, milestoneCount: 4, goal: 70 });
+    const reached = monthView(report({ milestones: of70(2, 3) }), { unit });
     assert.equal(reached.note, "Reached milestones 2 and 3 of 4.");
     assert.equal(reached.figures.length, 5);
-    const quiet = monthView(report({ count: 0, start: null, end: null, change: null, rate: null, low: null, milestones: [4] }), { unit, milestoneCount: 4, goal: 70 });
+    const quiet = monthView(report({ count: 0, start: null, end: null, change: null, rate: null, low: null, milestones: of70(4) }), { unit });
     assert.deepEqual(quiet, { title: "November 2026", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
+    // A month with milestones of a past goal and of the next one names each, oldest first.
+    const both = monthView(report({ milestones: [{ goal: 80, count: 5, indices: [4, 5] }, { goal: 70, count: 10, indices: [1] }] }), { unit });
+    assert.equal(both.note, "Reached milestone 4 of 5 and your goal of " + formatWeight(80, unit) + ". Reached milestone 1 of 10.");
   }
-  // Without milestones, the goal's figures aren't needed.
-  assert.equal(monthView(report(), { unit: "kg", milestoneCount: undefined, goal: undefined }).note, "");
+  assert.equal(monthView(report(), { unit: "kg" }).note, "");
 });
 
 const empty = (month, extra = {}) => report({ month, first: month + "-01", count: 0, start: null, end: null, change: null, rate: null, low: null, ...extra });
@@ -267,7 +272,7 @@ test("monthEntries lists months with weigh-ins or milestones, and each run of mo
   const oct = empty("2026-10");
   const sep = report({ month: "2026-09", first: "2026-09-01" });
   const aug = empty("2026-08");
-  const jul = empty("2026-07", { milestones: [1] });
+  const jul = empty("2026-07", { milestones: of70(1) });
   const jun = report({ month: "2026-06", first: "2026-06-01" });
   const reports = [dec, nov, oct, sep, aug, jul, jun];
   assert.deepEqual(monthEntries(reports), [
@@ -298,10 +303,10 @@ test("monthEntries and monthView describe what monthlyReports finds in a real lo
   const goal = normalizeGoal({ weight: 74, startWeight: 80, startDate: "2026-08-10", rate: 0.5 });
   const reports = monthlyReports(entries, TODAY, "kg", goal);
   const listed = monthEntries(reports);
-  assert.deepEqual(listed.map(entry => entry.kind === "month" ? monthView(entry.report, { unit: "kg", milestoneCount: 6, goal: 74 }).title : entry.text), [
+  assert.deepEqual(listed.map(entry => entry.kind === "month" ? monthView(entry.report, { unit: "kg" }).title : entry.text), [
     "No weigh-ins yet in December 2026.", "November 2026", "No weigh-ins in September and October 2026.", "August 2026"
   ]);
-  const november = monthView(listed[1].report, { unit: "kg", milestoneCount: 6, goal: 74 });
+  const november = monthView(listed[1].report, { unit: "kg" });
   assert.equal(november.detail, "10 weigh-ins");
   assert.deepEqual(november.figures.map(figure => figure.label), ["Start average", "End average", "Change", "Weekly trend", "Lowest weigh-in"]);
   assert.equal(november.figures[4].value, formatWeight(74.2, "kg"));
@@ -351,8 +356,8 @@ test("weekView gives a week's dates, weigh-ins and figures, with the trend label
     assert.deepEqual(weekView(week("2026-11-16", { rate: { state: "steady", perWeek: 0 } }), { today: TODAY, unit }).figures[3], { label: WEEK_TREND_LABEL, value: "Steady", note: "", missing: "Not enough weigh-ins", quiet: true });
     assert.deepEqual(weekView(week("2026-11-16", { rate: { state: "unclear", perWeek: -0.2 } }), { today: TODAY, unit }).figures[3].value, { unclear: true, text: signedRateAmount(-0.2, unit) });
     // Milestones, with or without weigh-ins.
-    assert.equal(weekView(week("2026-11-16", { milestones: [2] }), { today: TODAY, unit, milestoneCount: 4, goal: 70 }).note, "Reached milestone 2 of 4.");
-    assert.deepEqual(weekView(emptyWeek("2026-11-16", { milestones: [4] }), { today: TODAY, unit, milestoneCount: 4, goal: 70 }), { title: "Nov 16–22", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
+    assert.equal(weekView(week("2026-11-16", { milestones: of70(2) }), { today: TODAY, unit }).note, "Reached milestone 2 of 4.");
+    assert.deepEqual(weekView(emptyWeek("2026-11-16", { milestones: of70(4) }), { today: TODAY, unit }), { title: "Nov 16–22", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
   }
   assert.equal(weekView(week("2025-12-29"), { today: TODAY, unit: "kg" }).title, "Dec 29, 2025 – Jan 4, 2026");
 });
@@ -364,7 +369,7 @@ test("weekEntries lists weeks with weigh-ins or milestones, and each run of week
   const w9 = emptyWeek("2026-11-09");
   const w2 = emptyWeek("2026-11-02");
   const oct26 = emptyWeek("2026-10-26");
-  const oct19 = emptyWeek("2026-10-19", { milestones: [1] });
+  const oct19 = emptyWeek("2026-10-19", { milestones: of70(1) });
   const oct12 = week("2026-10-12");
   assert.deepEqual(weekEntries([now, w23, w16, w9, w2, oct26, oct19, oct12], TODAY), [
     { kind: "week", report: now },
@@ -392,7 +397,7 @@ test("weekEntries and weekView describe what weeklyReports finds in a real log, 
   const goal = normalizeGoal({ weight: 76, startWeight: 80, startDate: "2026-11-02", rate: 0.5 });
   for (const unit of UNITS) {
     const listed = weekEntries(weeklyReports(entries, TODAY, unit, goal), TODAY);
-    const views = listed.map(entry => entry.kind === "week" ? weekView(entry.report, { today: TODAY, unit, milestoneCount: 4, goal: 76 }) : entry.text);
+    const views = listed.map(entry => entry.kind === "week" ? weekView(entry.report, { today: TODAY, unit }) : entry.text);
     assert.deepEqual(views.map(view => view.title ?? view), ["Nov 30 – Dec 6", "No weigh-ins for 2 weeks, Nov 16–29.", "Nov 9–15", "Nov 2–8"]);
     const [current, , second, first] = views;
     assert.equal(current.detail, "Partial week · 1 weigh-in");
@@ -440,8 +445,8 @@ test("yearView gives a year's start, end, change and low in each unit, with no w
     const partial = yearView(year("2026", { partial: true, through: TODAY, count: 1, change: null, end: { date: "2026-11-20", average: 79.5 }, low: { date: "2026-11-20", weight: 79.4 } }), { unit });
     assert.deepEqual([partial.title, partial.detail, partial.figures[1].note, partial.figures[2].value], ["2026", "Year so far · 1 weigh-in", "Nov 20", null]);
     // Milestones, with or without weigh-ins.
-    assert.equal(yearView(year("2025", { milestones: [1, 2, 3] }), { unit, milestoneCount: 4, goal: 70 }).note, "Reached milestones 1 to 3 of 4.");
-    assert.deepEqual(yearView(emptyYear("2025", { milestones: [4] }), { unit, milestoneCount: 4, goal: 70 }), { title: "2025", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
+    assert.equal(yearView(year("2025", { milestones: of70(1, 2, 3) }), { unit }).note, "Reached milestones 1 to 3 of 4.");
+    assert.deepEqual(yearView(emptyYear("2025", { milestones: of70(4) }), { unit }), { title: "2025", detail: "No weigh-ins", figures: [], note: "Reached your goal of " + formatWeight(70, unit) + "." });
   }
 });
 
@@ -452,7 +457,7 @@ test("yearEntries lists years with weigh-ins or milestones, and each run of year
   const y2023 = emptyYear("2023");
   const y2022 = emptyYear("2022");
   const y2021 = emptyYear("2021");
-  const y2020 = emptyYear("2020", { milestones: [1] });
+  const y2020 = emptyYear("2020", { milestones: of70(1) });
   const y2019 = year("2019");
   assert.deepEqual(yearEntries([now, y2025, y2024, y2023, y2022, y2021, y2020, y2019]), [
     { kind: "year", report: now },
@@ -481,7 +486,7 @@ test("yearEntries and yearView describe what yearlyReports finds in a real log, 
   for (const unit of UNITS) {
     const reports = yearlyReports(entries, TODAY, unit, goal);
     const listed = yearEntries(reports);
-    const views = listed.map(entry => entry.kind === "year" ? yearView(entry.report, { unit, milestoneCount: 4, goal: 80 }) : entry.text);
+    const views = listed.map(entry => entry.kind === "year" ? yearView(entry.report, { unit }) : entry.text);
     assert.deepEqual(views.map(view => view.title ?? view), ["2026", "2025", "2024", "2023"], "2024's last week has weigh-ins");
     const [now, y2025, y2024, y2023] = views;
     assert.equal(now.detail, "Year so far · 1 weigh-in");
@@ -495,7 +500,7 @@ test("yearEntries and yearView describe what yearlyReports finds in a real log, 
     assert.equal(y2023.figures.at(-1).value, formatWeight(entries[121].weight, unit));
     assert.equal(y2023.figures[2].value, signedAmount(reports[3].change, unit));
     // 2023 ends with the average past 85, and today's weigh-in takes it to the goal.
-    assert.deepEqual(reports.map(report => report.milestones), [[3, 4], [], [], [1, 2]]);
+    assert.deepEqual(reports.map(report => report.milestones.flatMap(group => group.indices)), [[3, 4], [], [], [1, 2]]);
     assert.equal(now.note, "Reached milestone 3 of 4 and your goal of " + formatWeight(80, unit) + ".");
     assert.equal(y2023.note, "Reached milestones 1 and 2 of 4.");
   }
