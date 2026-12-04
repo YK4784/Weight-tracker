@@ -98,6 +98,8 @@ export function changeName(change) {
     case "delete-waist": return "the deletion of the waist measurement" + day;
     case "set-goal": return "your goal";
     case "clear-goal": return "the removal of your goal";
+    case "replace-goal": return "your new goal";
+    case "restore-goal": return "the return of your previous goal";
     case "set-height": return "your height";
     case "set-units": return "your choice of units";
     case "set-preferences": return "your choice of what the overview shows";

@@ -542,7 +542,7 @@
       <section class="settings-section" aria-labelledby="stored-title">
         <div class="section-head"><h2 id="stored-title">What Baseline stores</h2></div>
         <dl class="data-list">
-          <div class="data-row"><dt>Your log</dt><dd>Weigh-ins and their notes, waist measurements and the body fat formula you chose, your height and goal, your units and what the overview shows, and your reminder time and time zone. For weigh-ins you import, which app they came from, and when you imported them. In Baseline’s database at Neon, in the United States, until you delete it.</dd></div>
+          <div class="data-row"><dt>Your log</dt><dd>Weigh-ins and their notes, waist measurements and the body fat formula you chose, your height, your goal and the goals you started new ones after, your units and what the overview shows, and your reminder time and time zone. For weigh-ins you import, which app they came from, and when you imported them. In Baseline’s database at Neon, in the United States, until you delete it.</dd></div>
           <div class="data-row"><dt>Files you import</dt><dd>Read on your device. Only the weigh-ins in them, with their dates and notes, are sent to Baseline. The file itself never is.</dd></div>
           <div class="data-row"><dt>Reminder devices</dt><dd>A push address for each device you turn reminders on from, in the same database, until you turn reminders off.</dd></div>
           <div class="data-row"><dt>Your agreement</dt><dd>Which version of the health data policy you agreed to, and when, in the same database.</dd></div>
@@ -671,6 +671,7 @@
   <dialog id="goal-dialog" aria-labelledby="goal-title">
     <div class="dialog-heading"><h2 id="goal-title">Set a goal</h2><button class="icon-button" data-close type="button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button></div>
     <p class="dialog-detail" id="goal-detail">Progress is measured with your 10-day average, so one heavy or light day doesn’t move it much.</p>
+    <p class="goal-mode" id="goal-mode" hidden><span id="goal-mode-note">Your current goal is kept in your history.</span> <button class="quiet-button" type="button" id="goal-mode-switch">Start a new goal</button></p>
     <form id="goal-form">
       <label class="field-label" for="goal-weight">Goal weight</label>
       <div class="split-field">
@@ -715,7 +716,7 @@
         <div class="input-frame"><input id="goal-stay-range" name="stay-range" type="number" inputmode="decimal" placeholder="1.0" min="0.2" max="5" step="0.1" aria-describedby="goal-stay-range-unit" disabled><span class="input-unit" id="goal-stay-range-unit">kg</span></div>
       </div>
       <p class="goal-preview" id="goal-preview" aria-live="polite"></p>
-      <div class="dialog-actions edit-actions"><button class="danger-link" type="button" id="clear-goal">Remove goal</button><button class="button primary" type="submit">Save goal</button></div>
+      <div class="dialog-actions edit-actions"><button class="danger-link" type="button" id="clear-goal">Remove goal</button><button class="button primary" type="submit" id="save-goal">Save goal</button></div>
     </form>
     <div id="goal-confirm" hidden><p class="dialog-detail" id="goal-confirm-text">Remove your goal? Your weigh-ins stay.</p><div class="dialog-actions"><button class="button secondary" type="button" id="keep-goal">Keep goal</button><button class="button danger" type="button" id="confirm-clear-goal">Remove goal</button></div></div>
   </dialog>

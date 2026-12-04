@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalsOf, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, sparklineView, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -62,6 +62,7 @@ let waistAutoFill = true; // The waist dialog shows the measurement on its date 
 let deletingWaist = null; // The date of the waist measurement waiting for the user to confirm its deletion.
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
 let startWeightFrom = "average"; // Where the goal dialog's start weight came from: "average", "saved" or "typed".
+let startingGoal = false; // Whether the goal dialog starts a new goal, keeping the one there is in the history.
 let range = "30";
 // Whether the chart shows the trend forecast. It starts hidden on every visit,
 // until Show forecast is pressed.
@@ -859,10 +860,10 @@ function unclearValue(text) {
 // (see monthEntries in log-views.mjs). Each month's small chart reads the
 // days of today's trend, worked out once in render.
 function showMonths() {
-  const reports = monthlyReports(state.entries, today, unit(), state.goal);
+  const reports = monthlyReports(state.entries, today, unit(), goalsOf(state));
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
     if (entry.kind === "month") {
-      const view = monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+      const view = monthView(entry.report, { unit: unit() });
       return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
     }
     return gapItem(entry.text);
@@ -883,11 +884,11 @@ function gapItem(text) {
 // Newest week first, as the monthly summary lists months, showing the newest
 // WEEK_ROWS entries until Show all (see weekEntries in log-views.mjs).
 function showWeeks() {
-  const reports = weeklyReports(state.entries, today, unit(), state.goal);
+  const reports = weeklyReports(state.entries, today, unit(), goalsOf(state));
   const entries = weekEntries(reports, today);
   const shown = allWeeks ? entries : entries.slice(0, WEEK_ROWS);
   $("week-list").replaceChildren(...shown.map(entry => entry.kind === "week"
-    ? periodItem(weekView(entry.report, { today, unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
+    ? periodItem(weekView(entry.report, { today, unit: unit() }))
     : gapItem(entry.text)));
   $("week-list").hidden = !reports.length;
   $("weeks-empty").hidden = reports.length > 0;
@@ -902,10 +903,10 @@ function showWeeks() {
 // log-views.mjs). Years are few, so all of them show. Each year's small chart
 // reads the days of today's trend, as each month's does.
 function showYears() {
-  const reports = yearlyReports(state.entries, today, unit(), state.goal);
+  const reports = yearlyReports(state.entries, today, unit(), goalsOf(state));
   $("year-list").replaceChildren(...yearEntries(reports).map(entry => {
     if (entry.kind === "year") {
-      const view = yearView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
+      const view = yearView(entry.report, { unit: unit() });
       return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
     }
     return gapItem(entry.text);
@@ -1932,11 +1933,22 @@ function openProfile() {
   $("profile-height").focus();
 }
 
-function openGoal(focusId = "goal-weight") {
-  const goal = state.goal;
-  $("goal-title").textContent = goal ? "Edit your goal" : "Set a goal";
+// The goal dialog edits the goal there is, or sets one. With `starting`, and a
+// goal, it starts a new goal instead, as setting one does: from today, at the
+// 10-day average, with no target. The goal there is goes into the history
+// (see replace-goal in server/store.mjs), so it starts no earlier than that
+// goal did.
+function openGoal(focusId = "goal-weight", starting = false) {
+  startingGoal = starting && Boolean(state.goal);
+  const goal = startingGoal ? null : state.goal;
+  $("goal-title").textContent = startingGoal ? "Start a new goal" : goal ? "Edit your goal" : "Set a goal";
+  $("goal-mode-note").hidden = !startingGoal;
+  $("goal-mode-switch").textContent = startingGoal ? "Edit your current goal instead" : "Start a new goal";
+  $("save-goal").textContent = startingGoal ? "Start goal" : "Save goal";
   writeWeight("goal-weight", goal?.weight);
   $("goal-start-date").max = today;
+  if (startingGoal) $("goal-start-date").min = state.goal.startDate;
+  else $("goal-start-date").removeAttribute("min");
   $("goal-start-date").value = goal?.startDate ?? today;
   writeRate(goal?.rate);
   $("goal-milestones").value = goal?.milestones ?? GOAL_MILESTONES;
@@ -1952,13 +1964,19 @@ function openGoal(focusId = "goal-weight") {
   showGoalForm();
   showStartHint();
   updateGoalForm();
-  $("goal-dialog").showModal();
+  if (!$("goal-dialog").open) $("goal-dialog").showModal();
   $(focusId).focus();
 }
+
+// What the goal dialog's fields fall back on, and keep where they show it
+// unchanged: the goal being edited, or none for a new one.
+const goalBase = () => startingGoal ? null : state.goal;
 
 // The goal dialog shows its form, or asks before removing the goal.
 function showGoalForm(confirming = false) {
   $("goal-detail").hidden = confirming;
+  // Starting a new goal, or going back to editing, needs a goal to keep.
+  $("goal-mode").hidden = confirming || !state.goal;
   $("goal-form").hidden = confirming;
   $("goal-confirm").hidden = !confirming;
 }
@@ -1979,7 +1997,7 @@ function showStartHint() {
 }
 
 function readGoal() {
-  const saved = state.goal;
+  const saved = goalBase();
   return normalizeGoal({
     weight: readWeight("goal-weight", saved?.weight),
     startDate: $("goal-start-date").value,
@@ -1996,7 +2014,7 @@ function readGoal() {
 // loss goal, a rate above 1% of the start weight a week brings a note.
 function checkRate() {
   const input = $("goal-rate");
-  const saved = state.goal;
+  const saved = goalBase();
   const start = roundWeight(readWeight("goal-start-weight", saved?.startWeight));
   const target = roundWeight(readWeight("goal-weight", saved?.weight));
   const rate = readRate(saved?.rate);
@@ -3104,9 +3122,9 @@ function saveWeighIn({ date, weight, note }, kept = null, offer = null) {
 // long it stays if not OFFER_DURATION.
 const offered = offer => offer ? { action: offer, duration: offer.duration ?? OFFER_DURATION } : undefined;
 
-// Deletes a weigh-in or a waist measurement, or removes the goal, at once, as
-// any change is made (see changeState). The message that says it's done, or
-// that it's saved on this device, offers Undo for UNDO_DURATION. Undo makes
+// Deletes a weigh-in or a waist measurement, removes the goal or starts a new
+// one, at once, as any change is made (see changeState). The message that
+// says it's done, or that it's saved on this device, offers Undo for UNDO_DURATION. Undo makes
 // the change that puts back what was there, built from the log on screen just
 // before (see inverseOf in model.mjs). It's sent like any other change, so it
 // works however far the deletion has got, offline included. Deleting the whole
@@ -3389,9 +3407,24 @@ $("goal-form").addEventListener("submit", event => {
   syncDay();
   const goal = readGoal();
   if (!goal || goal.startDate > today) return;
+  const current = state.goal;
+  if (startingGoal && (!current || goal.startDate < current.startDate)) return;
   // Dialogs close at once. If the save fails, "Try again" sends exactly what was typed.
   $("goal-dialog").close();
-  changeState({ op: "set-goal", goal }, () => notify("Goal saved."));
+  if (!startingGoal) {
+    changeState({ op: "set-goal", goal }, () => notify("Goal saved."));
+    return;
+  }
+  // The goal there is ends the day the new one starts, and keeps a milestone
+  // reached that day. Undo puts it back as it was.
+  const change = { op: "replace-goal", archiveId: newId(), endedOn: goal.startDate, goal };
+  deleteWithUndo(change, "New goal started.", "Previous goal restored.", () => firstShown(goalControls()));
+});
+// Switches the goal dialog between editing the goal and starting a new one.
+// Starting one goes to its empty target; going back stays on the switch.
+$("goal-mode-switch").addEventListener("click", () => {
+  const starting = !startingGoal;
+  openGoal(starting ? "goal-weight" : "goal-mode-switch", starting);
 });
 // Removing the goal asks first, in the dialog, as deleting a weigh-in does,
 // then offers Undo. A goal saved before the cap on the target rate can't be
