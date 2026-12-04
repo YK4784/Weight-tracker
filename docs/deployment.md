@@ -88,11 +88,14 @@ Each Clerk instance has its own user IDs, and every row in the database is keyed
    UPDATE weigh_ins w SET user_id = m.new_id FROM moves m WHERE w.user_id = m.old_id;
    UPDATE waist_measurements w SET user_id = m.new_id FROM moves m WHERE w.user_id = m.old_id;
    UPDATE push_subscriptions s SET user_id = m.new_id FROM moves m WHERE s.user_id = m.old_id;
+   -- Past goals keep their ids, so each stays the snapshot it was.
+   UPDATE past_goals g SET user_id = m.new_id FROM moves m WHERE g.user_id = m.old_id;
 
    -- Should be 0: no row left under a development ID.
    SELECT count(*) AS left_behind FROM (
      SELECT user_id FROM profiles UNION ALL SELECT user_id FROM weigh_ins
      UNION ALL SELECT user_id FROM waist_measurements UNION ALL SELECT user_id FROM push_subscriptions
+     UNION ALL SELECT user_id FROM past_goals
    ) AS t WHERE user_id IN (SELECT old_id FROM moves);
 
    COMMIT;
