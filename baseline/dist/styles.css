@@ -643,6 +643,8 @@ dialog::backdrop { background: rgb(253 253 247 / 60%); -webkit-backdrop-filter: 
 dialog h2 { font-size: 1.25rem; font-weight: 600; letter-spacing: -.02em; }
 .dialog-heading .icon-button { margin-right: -8px; }
 .dialog-detail { margin: 8px 0 20px; color: var(--ink-2); }
+/* "Start a new goal" in the goal dialog, a quiet line under its detail. */
+.goal-mode { margin: -8px 0 20px; color: var(--ink-2); text-wrap: pretty; }
 .dialog-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 24px; }
 .edit-actions { justify-content: space-between; }
 .danger-link { color: var(--danger); font-weight: 600; }

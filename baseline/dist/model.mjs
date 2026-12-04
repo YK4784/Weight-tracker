@@ -258,6 +258,29 @@ export function normalizeGoal(value, unit = "kg") {
   return { weight: roundWeight(value.weight), startDate: value.startDate, startWeight: roundWeight(value.startWeight), rate, milestones, stay, stayRange };
 }
 
+// The goals an account has moved on from with "Start a new goal" (see
+// replace-goal in server/store.mjs), oldest first: each a goal as
+// normalizeGoal has it, with the `id` the app made for it and `endDate`, the
+// last day it was the goal (inclusive). What each reached is worked out from
+// the weigh-ins, never stored. Invalid ones, and an id twice, are left out.
+export function normalizePastGoals(value, unit = "kg") {
+  const ids = new Set();
+  const goals = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    const goal = normalizeGoal(item, unit);
+    const id = item?.id;
+    if (!goal || typeof id !== "string" || !id || id.length > 64 || ids.has(id) || !validDate(item.endDate) || item.endDate < goal.startDate) continue;
+    ids.add(id);
+    goals.push({ id, ...goal, endDate: item.endDate });
+  }
+  return goals.sort((a, b) => a.endDate.localeCompare(b.endDate));
+}
+
+// Every goal of a log, oldest first: its past goals, then the goal it has now,
+// which has no end date. Summaries credit each goal's milestones within its own
+// dates (see periodReports).
+export const goalsOf = log => [...(log?.pastGoals ?? []), ...(log?.goal ? [log.goal] : [])];
+
 // Above about 1.5 kg a week, the risk of gallstones climbs steeply (Weinsier
 // 1995, https://pubmed.ncbi.nlm.nih.gov/7847427/). So the fastest target rate
 // a new goal can have is the lower of GOAL_RATE_CAP and GOAL_RATE_CAP_SHARE of
@@ -447,12 +470,13 @@ export function normalizeState(value) {
   const sex = SEXES.includes(value?.sex) ? value.sex : null;
   const units = normalizeUnits(value?.units);
   const goal = normalizeGoal(value?.goal, units.weight);
+  const pastGoals = normalizePastGoals(value?.pastGoals, units.weight);
   const reminder = normalizeReminder(value?.reminder);
   const preferences = normalizePreferences(value?.preferences);
   // Agreeing to the policy saves no data, so it doesn't start the log.
   const consent = normalizeConsent(value?.consent);
   const imports = normalizeImports(value?.imports);
-  return { version: 1, started: Boolean(value?.started || entries.length || height || goal || waists.length), consent, height, sex, goal, units, preferences, reminder, entries, waists, imports };
+  return { version: 1, started: Boolean(value?.started || entries.length || height || goal || pastGoals.length || waists.length), consent, height, sex, goal, pastGoals, units, preferences, reminder, entries, waists, imports };
 }
 
 // Adds or replaces the waist measurement on `date`, and sets which body fat
@@ -470,7 +494,7 @@ export function saveWaist(state, date, waist, sex) {
 const CHANGE_TARGETS = {
   "save-weight": "weigh-in", "update-weight": "weigh-in", "delete-weight": "weigh-in",
   "save-waist": "waist", "delete-waist": "waist",
-  "set-goal": "goal", "clear-goal": "goal",
+  "set-goal": "goal", "clear-goal": "goal", "replace-goal": "goal", "restore-goal": "goal",
   "set-reminder": "reminder", "clear-reminder": "reminder",
   "set-height": "height", "set-units": "units", "consent": "consent"
 };
@@ -693,7 +717,7 @@ export function weighInQuestion(check, weight, unit, today) {
 // subscription, so they aren't among them. Agreeing to the health data policy
 // can wait too, and goes ahead of the changes it allows (see agree in app.mjs).
 // So can skipping the first-run screen ("start"), which only starts the log.
-export const QUEUEABLE_OPS = ["save-weight", "update-weight", "delete-weight", "set-height", "save-waist", "delete-waist", "set-goal", "clear-goal", "set-units", "set-preferences", "consent", "start"];
+export const QUEUEABLE_OPS = ["save-weight", "update-weight", "delete-weight", "set-height", "save-waist", "delete-waist", "set-goal", "clear-goal", "replace-goal", "restore-goal", "set-units", "set-preferences", "consent", "start"];
 
 // Applies a change the app sends (see server/ops.mjs) to a normalized log, as
 // server/store.mjs does on the server, so the screen can show changes that
@@ -719,6 +743,24 @@ export function applyOp(state, change) {
       return normalizeState({ ...state, started: true, goal: change.goal });
     case "clear-goal":
       return normalizeState({ ...state, goal: null });
+    // "Start a new goal": the goal now joins the past goals, ending on
+    // `endedOn`, and the new one takes its place. As on the server, there must
+    // be a goal that started by then, and the same change sent again, once
+    // its past goal is kept, changes nothing.
+    case "replace-goal": {
+      if (!normalizeGoal(change.goal) || !validDate(change.endedOn) || change.goal.startDate < change.endedOn) throw new Error("Enter a valid goal.");
+      if (state.pastGoals.some(item => item.id === change.archiveId)) return state;
+      const current = state.goal;
+      if (!current || current.startDate > change.endedOn) throw new Error("There’s no goal to keep.");
+      return normalizeState({ ...state, started: true, goal: change.goal, pastGoals: [...state.pastGoals, { id: change.archiveId, ...current, endDate: change.endedOn }] });
+    }
+    // The past goal becomes the goal again, as it was kept. Without it, nothing changes.
+    case "restore-goal": {
+      const past = state.pastGoals.find(item => item.id === change.id);
+      if (!past) return state;
+      const { id, endDate, ...goal } = past;
+      return normalizeState({ ...state, started: true, goal, pastGoals: state.pastGoals.filter(item => item !== past) });
+    }
     case "set-units":
       if (!WEIGHT_UNITS.includes(change.units?.weight) || !HEIGHT_UNITS.includes(change.units.height)) throw new Error("Choose valid units.");
       return normalizeState({ ...state, started: true, units: change.units });
@@ -766,9 +808,12 @@ export function applyOps(state, changes) {
 // closed tab like any change. Null for any other change, when there was
 // nothing to delete, or when the server would turn the inverse down: a goal
 // saved before the cap on the target rate (see goalRateAllowed) can't be set
-// again as it was.
+// again as it was. Starting a new goal is undone by restoring the goal it
+// kept, exactly as it was, whatever its rate.
 export function inverseOf(change, before) {
   switch (change?.op) {
+    case "replace-goal":
+      return before?.goal ? { op: "restore-goal", id: change.archiveId } : null;
     case "delete-weight": {
       const entry = before?.entries.find(item => item.date === change.date);
       return entry ? { op: "save-weight", date: entry.date, weight: entry.weight, note: entry.note ?? null } : null;
@@ -1303,21 +1348,26 @@ function monthAfter(month) {
   return dateOf(dayOf(lastOfMonth(month)) + 1).slice(0, 7);
 }
 
-// The day the 10-day average, as shown, first reached each milestone of `goal`,
-// counting from the goal's start date, as a Map from milestone index to day.
-// The average changes only on days with a weigh-in (see calculateTrend), so
-// that's always a weigh-in's day. Each milestone is listed once, even if the
-// average later moved back past it.
-function milestoneDays(trend, goal, unit) {
-  const days = new Map();
-  if (!goal) return days;
-  const from = dayOf(goal.startDate);
-  let reached = 0;
-  for (const point of trend.days) {
-    if (point.day < from) continue;
-    const { completed } = goalProgress(goal, point.average, unit);
-    for (; reached < completed; reached++) days.set(reached + 1, point.day);
-  }
+// The day the 10-day average, as shown, first reached each milestone of each
+// of `goals` (see goalsOf), as { goal, index, day }, where `goal` is the
+// goal's place in `goals`. Each goal counts from its start date through its
+// `endDate`, inclusive, so a goal reached on the day the next one starts keeps
+// it. The goal the log has now has no end. The average changes only on days
+// with a weigh-in (see calculateTrend), so that's always a weigh-in's day.
+// Each milestone is listed once, even if the average later moved back past it.
+function milestoneDays(trend, goals, unit) {
+  const days = [];
+  goals.forEach((goal, place) => {
+    const from = dayOf(goal.startDate);
+    const to = goal.endDate ? dayOf(goal.endDate) : Infinity;
+    let reached = 0;
+    for (const point of trend.days) {
+      if (point.day < from) continue;
+      if (point.day > to) break;
+      const { completed } = goalProgress(goal, point.average, unit);
+      for (; reached < completed; reached++) days.push({ goal: place, index: reached + 1, day: point.day });
+    }
+  });
   return days;
 }
 
@@ -1326,13 +1376,21 @@ function milestoneDays(trend, goal, unit) {
 // whole calendar days: `startOf(date)` is the first day of the period `date`
 // falls in, `after(first)` the first day of the next one, and `key(first)` the
 // period's name, set as the report's `name` property. Without `withRate`,
-// `rate` stays null. See monthlyReports for the rest.
-function periodReports(entries, today, unit, goal, { name, key, startOf, after, withRate = true }) {
+// `rate` stays null. `goals` are the log's goals, oldest first (see goalsOf);
+// a single goal, or null, also does. See monthlyReports for the rest.
+function periodReports(entries, today, unit, goals, { name, key, startOf, after, withRate = true }) {
   const logged = entries.filter(entry => entry.date <= today);
   if (!logged.length) return [];
   const trend = calculateTrend(logged, today);
   const byDay = new Map(trend.days.map(point => [point.day, point]));
-  const reachedOn = [...milestoneDays(trend, goal, unit)];
+  const list = Array.isArray(goals) ? goals : goals ? [goals] : [];
+  const plans = list.map(goal => goalProgress(goal, null, unit));
+  const reachedOn = milestoneDays(trend, list, unit);
+  // The milestones reached from `firstDay` to `lastDay`, by goal, oldest goal first.
+  const reachedIn = (firstDay, lastDay) => plans.map((plan, place) => ({
+    goal: plan.goal, count: plan.milestones.length,
+    indices: reachedOn.filter(item => item.goal === place && item.day >= firstDay && item.day <= lastDay).map(item => item.index)
+  })).filter(group => group.indices.length);
   const shown = point => ({ date: point.asOf, average: point.average });
   const reports = [];
   const todayDay = dayOf(today);
@@ -1346,7 +1404,7 @@ function periodReports(entries, today, unit, goal, { name, key, startOf, after, 
     const report = {
       [name]: key(first), first, through: dateOf(lastDay), partial: dayOf(end) - 1 >= todayDay, count: weighIns.length,
       start: null, end: null, change: null, rate: null, low: null,
-      milestones: reachedOn.filter(([, day]) => day >= firstDay && day <= lastDay).map(([index]) => index)
+      milestones: reachedIn(firstDay, lastDay)
     };
     reports.push(report);
     if (!weighIns.length) continue;
@@ -1377,11 +1435,14 @@ function periodReports(entries, today, unit, goal, { name, key, startOf, after, 
 //   from different weigh-ins.
 // - `rate` is calculateRate on the month's last weigh-in.
 // - `low` is the month's lowest weigh-in. A tie goes to the most recent.
-// - `milestones` lists, with a goal, the milestones the average first reached
-//   that month (see milestoneDays).
+// - `milestones` lists, by goal, oldest goal first, the milestones the
+//   average first reached that month (see milestoneDays), each goal's as
+//   { goal, count, indices }: its target in kg, as shown in `unit`, how many
+//   milestones it has, and the ones reached. Empty without any.
 // A month without weigh-ins has a `count` of 0 and no figures or milestones.
-export function monthlyReports(entries, today, unit = "kg", goal = null) {
-  return periodReports(entries, today, unit, goal, {
+// `goals` are the log's goals, oldest first (see goalsOf).
+export function monthlyReports(entries, today, unit = "kg", goals = []) {
+  return periodReports(entries, today, unit, goals, {
     name: "month",
     key: first => first.slice(0, 7),
     startOf: date => date.slice(0, 7) + "-01",
@@ -1400,8 +1461,8 @@ export function weekOf(date) {
 // today's, newest first, by the same rules as monthlyReports, with `week`, its
 // Monday, in place of `month`. A week starts with the 10-day average on the
 // Sunday before, and the week in progress is `partial` and runs through today.
-export function weeklyReports(entries, today, unit = "kg", goal = null) {
-  return periodReports(entries, today, unit, goal, {
+export function weeklyReports(entries, today, unit = "kg", goals = []) {
+  return periodReports(entries, today, unit, goals, {
     name: "week",
     key: first => first,
     startOf: weekOf,
@@ -1415,8 +1476,8 @@ export function weeklyReports(entries, today, unit = "kg", goal = null) {
 // before it, and the year in progress is `partial` and runs through today.
 // `rate` is always null: a trend fitted over the 21 days up to a year's last
 // weigh-in says nothing about the year.
-export function yearlyReports(entries, today, unit = "kg", goal = null) {
-  return periodReports(entries, today, unit, goal, {
+export function yearlyReports(entries, today, unit = "kg", goals = []) {
+  return periodReports(entries, today, unit, goals, {
     name: "year",
     key: first => first.slice(0, 4),
     startOf: date => date.slice(0, 4) + "-01-01",

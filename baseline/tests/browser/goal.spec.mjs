@@ -1,6 +1,6 @@
 import { yDomain } from "../../dist/chart.mjs";
 import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, spokenWeight, toTenths, weightParts } from "../../dist/model.mjs";
-import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
+import { TODAY, USER_ID, expect, outbox, seededLog, test, violations } from "./fixtures.mjs";
 
 // The goal: setting it in the goal dialog, its progress under the average, the
 // cap on its target rate, the forecast of when it's reached, the note about
@@ -879,4 +879,208 @@ test.describe("the goal's range on the chart", () => {
       expect(keys[0]).not.toBe(keys[1]);
     });
   }
+});
+
+test.describe("starting a new goal", () => {
+  // 150 days down from 95 to 80 kg. The goal, from the first day, to 88 kg,
+  // was reached in the summer, so earlier summaries say so.
+  const log = logOf(MOVING, { days: 150 });
+  const old = { weight: 88, startDate: dateBefore(150), startWeight: 95, rate: 2.5, milestones: 2, stay: "at", stayRange: null };
+  const { entries } = normalizeState(log);
+  const reachedOn = goalReachedOn(old, calculateTrend(entries, TODAY).readings);
+  // A month or year that also reached the first milestone says "… and your goal of 88.0 kg."
+  const reachedNote = "your goal of " + formatWeight(88, "kg") + ".";
+  const card = (page, list, title) => page.locator(list + " > li.month").filter({ has: page.locator("h3", { hasText: title }) });
+  const monthTitle = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(reachedOn + "T00:00:00Z"));
+  const replaces = changes => changes.filter(change => change.op === "replace-goal");
+
+  // Opens the goal dialog from the overview and switches it to a new goal.
+  async function startNew(page) {
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await expect(page.locator("#goal-title")).toHaveText("Edit your goal");
+    await expect(page.locator("#goal-mode-note")).toBeHidden();
+    await page.locator("#goal-mode-switch").click();
+    await expect(page.locator("#goal-title")).toHaveText("Start a new goal");
+  }
+
+  test("keeps the reached goal in the history, so the summaries and the printout still say it was reached", async ({ page, store, changes }) => {
+    expect(reachedOn > dateBefore(150) && reachedOn < dateBefore(30)).toBe(true);
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    // A new goal from today, at today's average, with no target yet.
+    const average = calculateTrend(entries, TODAY).current.average;
+    await expect(page.locator("#goal-mode-note")).toBeVisible();
+    await expect(page.locator("#goal-start-date")).toHaveValue(TODAY);
+    await expect(page.locator("#goal-start-date")).toHaveAttribute("min", old.startDate);
+    await expect(page.locator("#goal-start-weight")).toHaveValue(figures(average)[0]);
+    await expect(page.locator("#goal-weight")).toHaveValue("");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    await expect(page.locator("#clear-goal")).toBeHidden();
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(page.locator("#toast")).toContainText("New goal started.");
+
+    await expect.poll(() => replaces(changes).length).toBe(1);
+    const [change] = replaces(changes);
+    expect(change.endedOn).toBe(TODAY);
+    expect(change.goal).toMatchObject({ weight: 76, startDate: TODAY, startWeight: Number(figures(average)[0]) });
+    expect(setGoals(changes)).toEqual([]);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.pastGoals).toEqual([{ id: change.archiveId, ...old, endDate: TODAY }]);
+    expect(stored.goal).toEqual(normalizeGoal(change.goal));
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+
+    // The month, week and year the old goal was reached still say so.
+    await page.goto("/#monthly-summary");
+    await expect(card(page, "#month-list", monthTitle).locator(".month-note")).toContainText(reachedNote);
+    await page.goto("/#yearly-summary");
+    await expect(card(page, "#year-list", TODAY.slice(0, 4)).locator(".month-note")).toContainText(reachedNote);
+    await page.goto("/#weekly-summary");
+    await expect(page.locator("#week-list .month-note").filter({ hasText: reachedNote })).toHaveCount(1);
+
+    // So does the printout's month.
+    await page.addInitScript(() => { window.print = () => {}; });
+    await page.goto("/#monthly-summary");
+    await page.locator("#print-months").click();
+    await expect(page.locator("#print-summary")).toContainText(reachedNote);
+  });
+
+  test("editing a goal saves it in place and keeps no history", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: { ...old, rate: 0.5 } });
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await page.locator("#goal-mode-switch").click();
+    // Going back to editing restores the goal's own fields, and focus stays on the switch.
+    await page.locator("#goal-mode-switch").click();
+    await expect(page.locator("#goal-mode-switch")).toBeFocused();
+    await expect(page.locator("#goal-title")).toHaveText("Edit your goal");
+    await expect(page.locator("#goal-weight")).toHaveValue("88.0");
+    await expect(page.locator("#goal-start-date")).toHaveValue(old.startDate);
+    await expect(page.locator("#goal-start-date")).not.toHaveAttribute("min");
+    await expect(page.locator("#clear-goal")).toBeVisible();
+    await page.locator("#goal-weight").fill("87");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(replaces(changes)).toEqual([]);
+    expect((await store.run(USER_ID)).log.pastGoals).toEqual([]);
+    expect((await store.run(USER_ID)).log.goal.weight).toBe(87);
+  });
+
+  test("Undo brings back the old goal exactly, its old rate included, and empties the history", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(async () => (await store.run(USER_ID)).log.pastGoals.length).toBe(1);
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("Previous goal restored.");
+    await expect.poll(() => changes.filter(change => change.op === "restore-goal").length).toBe(1);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.goal).toEqual(old);
+    expect(stored.pastGoals).toEqual([]);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    await page.reload();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+  });
+
+  test("offline, starting a new goal and Undo wait on the device, survive a reload, and sync in order", async ({ page, store, sent, problems, network }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await network.offline();
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+    await expect.poll(async () => (await outbox(page)).map(item => item.change.op)).toEqual(["replace-goal"]);
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    await expect.poll(async () => (await outbox(page)).map(item => item.change.op)).toEqual(["replace-goal", "restore-goal"]);
+    await page.reload();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    expect(sent.filter(op => op !== "consent")).toEqual([]);
+    await network.online();
+    await expect.poll(() => outbox(page)).toEqual([]);
+    expect(sent.filter(op => op !== "consent")).toEqual(["replace-goal", "restore-goal"]);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.goal).toEqual(old);
+    expect(stored.pastGoals).toEqual([]);
+    // Failing to reach the server offline is logged, and expected here.
+    problems.consoleErrors.splice(0, Infinity, ...problems.consoleErrors.filter(text => !/^Unreachable:/.test(text)));
+  });
+
+  test("a goal removed on another device meanwhile stays removed, and the message says no new goal was started", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    // Another device removes the goal while this one still shows it.
+    store.seed(USER_ID, { ...log, goal: null });
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(() => replaces(changes).length).toBe(1);
+    await expect(page.locator("#toast")).toContainText("Your goal changed on another device");
+    await expect(page.locator("#toast-actions").getByRole("button", { name: "Undo" })).toHaveCount(0);
+    const stored = (await store.run(USER_ID)).log;
+    expect([stored.goal, stored.pastGoals]).toEqual([null, []]);
+    await expect(page.locator("#goal-label")).toHaveText("Set");
+  });
+
+  test("Undo after the past goal went elsewhere says so and changes nothing", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(async () => (await store.run(USER_ID)).log.pastGoals.length).toBe(1);
+    // Another device deletes the history, as Delete my data would, and keeps the new goal.
+    const { goal } = (await store.run(USER_ID)).log;
+    store.seed(USER_ID, { ...log, goal, pastGoals: [] });
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("no longer in your history");
+    await expect.poll(() => changes.filter(change => change.op === "restore-goal").length).toBe(1);
+    expect((await store.run(USER_ID)).log.goal).toEqual(goal);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+  });
+
+  test("editing a goal that followed another keeps its start no earlier than the other ended", async ({ page, store, changes }) => {
+    const past = { id: "goal-a", ...old, endDate: dateBefore(20) };
+    store.seed(USER_ID, { ...log, goal: { weight: 78, startDate: dateBefore(20), startWeight: 82, rate: null, milestones: 4 }, pastGoals: [past] });
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-start-date")).toHaveAttribute("min", dateBefore(20));
+    await page.locator("#goal-start-date").fill(dateBefore(21));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await page.locator("#goal-start-date").fill(dateBefore(20));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).map(change => change.goal.startDate)).toEqual([dateBefore(20)]);
+  });
+
+  test("the switch and the form are reachable by keyboard, and a new goal can't start before the old one", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: { ...old, startDate: dateBefore(10), startWeight: 81 } });
+    await openOverview(page);
+    await page.locator("#goal-label").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    // The switch comes before the form, so Shift+Tab from the first field reaches it.
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator("#goal-mode-switch")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-title")).toHaveText("Start a new goal");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    await page.keyboard.type("76");
+    await page.locator("#goal-start-date").fill(dateBefore(11));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    expect(replaces(changes)).toEqual([]);
+    await page.locator("#goal-start-date").fill(dateBefore(10));
+    await page.locator("#save-goal").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => replaces(changes).map(change => change.endedOn)).toEqual([dateBefore(10)]);
+  });
 });

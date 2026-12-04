@@ -8,7 +8,7 @@
 // Node. printChartView does the same for its chart of the 10-day average. The
 // report leaves out individual weigh-ins, notes, waist measurements, the
 // overview's forecast and anything about the account or the device.
-import { KG_PER_LB, RATE_MIN_ENTRIES, RATE_MIN_SPAN, THIN_COUNT, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, dayOf, formatWeight, goalProgress, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
+import { KG_PER_LB, RATE_MIN_ENTRIES, RATE_MIN_SPAN, THIN_COUNT, WINDOW_DAYS, averageChanges, bmi, bodyFatHistory, calculateTrend, dayOf, formatWeight, goalProgress, goalsOf, logStatus, monthlyReports, oneDecimal, overallRate, prettyDate, rateAsOf, recentRange, weeklyTrendShown, weeklyTrendWords } from "./model.mjs";
 import { STONE_STEPS, calendarTicks, coord, goalRange, goalRangeWords, lineLabel, lineParts, maxTicksFor, separateLabel, stoneTick, textWidth, yDomain } from "./chart.mjs";
 import { forecastView, holdingOf, progressView } from "./goal.mjs";
 import { monthView, signedAmount } from "./log-views.mjs";
@@ -100,8 +100,8 @@ export function printView(log, today) {
   view.goal = log.goal ? goalPart(log.goal, progress, { unit, today, since, lapsed, weeklyRate, current, lastDate, pending, holding }) : null;
 
   // The last months with weigh-ins, as the monthly summary shows them.
-  view.months = monthlyReports(log.entries, today, unit, log.goal).filter(report => report.count).slice(0, PRINT_MONTHS)
-    .map(report => monthView(report, { unit, milestoneCount: progress?.milestones.length, goal: progress?.goal }));
+  view.months = monthlyReports(log.entries, today, unit, goalsOf(log)).filter(report => report.count).slice(0, PRINT_MONTHS)
+    .map(report => monthView(report, { unit }));
   view.unclear = view.months.some(month => month.figures.some(item => item.value?.unclear));
   return view;
 }

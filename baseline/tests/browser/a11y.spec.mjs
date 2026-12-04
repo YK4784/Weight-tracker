@@ -256,6 +256,29 @@ for (const theme of THEMES) {
       }]
     ];
 
+    // The goal dialog with a goal, editing it and starting a new one, at
+    // every width: the switch between them fits beside the detail.
+    for (const width of WIDTHS) {
+      test(width + " px: the goal dialog editing a goal and starting a new one", async ({ page, store }) => {
+        store.seed(USER_ID, { ...seededLog(30), goal: { weight: 75, startDate: "2026-11-14", startWeight: 81.5, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+        await open(page, { theme, width, hash: "#overview" });
+        await page.locator("#goal-label").click();
+        await expect(page.locator("#goal-dialog")).toHaveAttribute("open", "");
+        await expect(page.locator("#goal-mode-switch")).toBeVisible();
+        await expectTheme(page, theme);
+        // Nor does the dialog itself scroll sideways.
+        const dialogFits = () => page.locator("#goal-dialog").evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth);
+        expect(await scan(page)).toEqual([]);
+        await expectNoSideScroll(page);
+        expect(await dialogFits()).toBe(true);
+        await page.locator("#goal-mode-switch").click();
+        await expect(page.locator("#goal-mode-note")).toBeVisible();
+        expect(await scan(page)).toEqual([]);
+        await expectNoSideScroll(page);
+        expect(await dialogFits()).toBe(true);
+      });
+    }
+
     for (const width of DIALOG_WIDTHS) {
       test.describe(width + " px", () => {
         for (const [name, dialog, hash, openDialog] of DIALOGS) {

@@ -277,7 +277,7 @@ test("the months are the last six with weigh-ins, newest first, as the monthly s
     const view = printView(log, TODAY);
     assert.equal(PRINT_MONTHS, 6);
     assert.equal(view.months.length, 6);
-    assert.deepEqual(view.months, reports.slice(0, 6).map(report => monthView(report, { unit, milestoneCount: progress.milestones.length, goal: progress.goal })));
+    assert.deepEqual(view.months, reports.slice(0, 6).map(report => monthView(report, { unit })));
     // October had no weigh-ins, so it's skipped, and the sixth month back is June.
     assert.deepEqual(view.months.map(month => month.title), ["December 2026", "November 2026", "September 2026", "August 2026", "July 2026", "June 2026"]);
     assert.equal(view.months[0].detail.startsWith("Partial month · "), true);
@@ -500,4 +500,14 @@ test("there's nothing to chart without weigh-ins through today, or with only one
   assert.ok(apart);
   assert.equal(apart.points.length, 1);
   assert.deepEqual(apart.pieces.map(piece => piece.thin), [true]);
+});
+
+test("the months keep the milestones of a goal that came before the one there is now", () => {
+  const past = { id: "goal-a", weight: 95, startDate: before(200), startWeight: 100, rate: null, milestones: 2, stay: null, stayRange: null, endDate: before(140) };
+  const log = normalizeState({ ...LONG, goal: { weight: 85, startDate: before(140), startWeight: 94, rate: null, milestones: 3 }, pastGoals: [past] });
+  const view = printView(log, TODAY);
+  assert.deepEqual(view.months, monthlyReports(log.entries, TODAY, "kg", [...log.pastGoals, log.goal]).filter(report => report.count).slice(0, PRINT_MONTHS).map(report => monthView(report, { unit: "kg" })));
+  assert.ok(view.months.some(month => month.note.includes("your goal of " + formatWeight(95, "kg"))), "the past goal was reached in a month printed");
+  // Without the past goal, as before it was kept, that note is gone.
+  assert.ok(!printView({ ...log, pastGoals: [] }, TODAY).months.some(month => month.note.includes(formatWeight(95, "kg"))));
 });
