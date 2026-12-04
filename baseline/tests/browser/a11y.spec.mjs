@@ -184,6 +184,20 @@ for (const theme of THEMES) {
           await expectNoSideScroll(page);
         });
 
+        // The yearly summary's small charts: 400 days of weigh-ins cover 2025
+        // and 2026, and a goal to stay around set in November 2026 shows its
+        // line and band on 2026's chart only.
+        test("the yearly summary's small charts with a goal's range", async ({ page, store }) => {
+          store.seed(USER_ID, { ...seededLog(400), goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          await open(page, { theme, width, hash: "#yearly-summary" });
+          await expect(page.locator("#years")).toBeVisible();
+          await expect(page.locator('#year-list svg.month-spark[aria-hidden="true"]')).toHaveCount(2);
+          await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(1);
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         // The log's Entries tab with notes, so the controls to find them show:
         // with a search that finds some, and with one that finds none and offers Clear.
         test("the log with its notes filtered", async ({ page, store }) => {

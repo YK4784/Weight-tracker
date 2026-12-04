@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SPARK_MIN_SPAN, SPARK_SIZE, calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, sparklineView, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
-import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts } from "../dist/model.mjs";
+import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts, yearlyReports } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
 
@@ -514,5 +514,155 @@ test("a month's small chart is the same in kg, pounds and stones", () => {
     const kg = sparkFor(entries, month, goal).view;
     assert.notEqual(kg, null);
     for (const unit of ["lb", "st"]) assert.deepEqual(sparkFor(entries, month, goal, { unit }).view, kg, month + " in " + unit);
+  }
+});
+
+// The yearly summary's small charts: the same sparklineView over a year's
+// `first` and `through` from yearlyReports, as showYears in app.mjs pairs them.
+function yearSparkFor(entries, year, goal = null, { today = SPARK_TODAY, unit = "kg" } = {}) {
+  const report = yearlyReports(entries, today, unit, goal).find(item => item.year === year);
+  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, goal });
+  return { report, view };
+}
+const yearGoal = (weight, startDate, extra = {}) => normalizeGoal({ weight, startDate, startWeight: 90, rate: null, milestones: 4, ...extra }, "kg");
+
+test("a whole past year runs from December 31 before it through December 31, from the average carried over to a dot on its last weigh-in", () => {
+  // Daily from 1 December 2024 through 31 December 2025, losing 0.01 kg a day.
+  const entries = weighIns(datesFrom("2024-12-01", "2025-12-31"), i => 88 - i * 0.01);
+  const { report, view } = yearSparkFor(entries, "2025");
+  assert.equal(report.first, "2025-01-01");
+  assert.equal(report.through, "2025-12-31");
+  assert.equal(report.start.date, "2024-12-31", "carried over from the year before");
+  const line = view.pieces.flatMap(piece => pathPoints(piece.d));
+  near(line[0][0], SPARK_PLOT.left, 0.01, "it starts at the left edge, December 31 before the year");
+  near(sparkKg(view, line[0][1]), report.start.average, 0.001, "at the card's start");
+  near(view.end.cx, SPARK_PLOT.right, 0.01, "it ends at the right edge, on December 31");
+  assert.deepEqual([view.end.cx, view.end.cy], line.at(-1));
+  near(sparkKg(view, view.end.cy), report.end.average, 0.001, "at the card's end");
+  // Every day of the year and the day before it is a point: 366 in 2025.
+  assert.equal(line.length, 366);
+  assert.equal(view.points.length, 0);
+  assert.ok(view.pieces.every(piece => !piece.thin), "a daily log carried over is never thin");
+  for (let i = 1; i < line.length; i++) assert.ok(line[i][0] > line[i - 1][0] && line[i][1] > line[i - 1][1], "falling left to right at " + i);
+  // Its scale is the year's own: 3.65 kg of loss fills the height.
+  near(view.high - view.low, 3.65, 0.02);
+  near(Math.min(...line.map(([, y]) => y)), SPARK_PLOT.ceiling, 0.01);
+  near(Math.max(...line.map(([, y]) => y)), SPARK_PLOT.floor, 0.01);
+});
+
+test("the year so far runs through today, and ends on its last weigh-in", () => {
+  // Every other day from 1 March 2026 through 12 November, then nothing up to today, November 20.
+  const entries = weighIns(datesFrom("2026-03-01", "2026-11-12").filter((_, i) => i % 2 === 0), i => 84 - i * 0.02);
+  const { report, view } = yearSparkFor(entries, "2026");
+  assert.equal(report.partial, true);
+  assert.equal(report.through, SPARK_TODAY);
+  assert.equal(report.start.date, "2026-03-01", "a log that starts partway through the year starts at its first weigh-in");
+  const last = entries.at(-1).date;
+  const line = view.pieces.flatMap(piece => pathPoints(piece.d));
+  near(line[0][0], sparkX(report, "2026-03-01"), 0.01, "a late start sits where it fell");
+  near(sparkKg(view, line[0][1]), report.start.average, 0.001);
+  near(view.end.cx, sparkX(report, last), 0.01, "it ends on the last weigh-in, short of today");
+  assert.ok(view.end.cx < SPARK_PLOT.right - 1);
+  near(sparkKg(view, view.end.cy), report.end.average, 0.001);
+  assert.equal(report.end.date, last);
+});
+
+test("a year without a weigh-in, or with one day to draw, has no small chart", () => {
+  // 2024 has none, and 2025's one weigh-in on 20 March has nothing carried in.
+  const entries = weighIns([...datesFrom("2023-06-01", "2023-06-30"), "2025-03-20"]);
+  assert.equal(yearSparkFor(entries, "2024").report.count, 0);
+  assert.equal(yearSparkFor(entries, "2024").view, null);
+  assert.equal(yearSparkFor(entries, "2025").view, null);
+  assert.notEqual(yearSparkFor(entries, "2023").view, null);
+  // A first weigh-in on December 31 is one day in its year.
+  assert.equal(yearSparkFor(weighIns(["2025-12-31"]), "2025").view, null);
+  // With a weigh-in on January 1 too, the next year draws from December 31 to it.
+  const two = yearSparkFor(weighIns(["2025-12-31", "2026-01-01"]), "2026").view;
+  assert.deepEqual(sparkParts(two).map(([thin, points]) => [thin, points]), [[true, 2]]);
+});
+
+test("a year's line is dashed and broken as lineParts says, as on the monthly charts", () => {
+  // Daily from 1 January to 31 March 2025, three in May, then daily from
+  // 1 August to 15 October: thin while it holds 31 March's average, broken
+  // after 10 days, a short thin run in May, then thin until 4 weigh-ins.
+  const entries = weighIns([...datesFrom("2025-01-01", "2025-03-31"), "2025-05-05", "2025-05-07", "2025-05-09", ...datesFrom("2025-08-01", "2025-10-15")], i => 85 - i * 0.02);
+  const { report, view } = yearSparkFor(entries, "2025");
+  const shown = calculateTrend(entries, SPARK_TODAY).days.filter(point => point.day >= dayOf("2024-12-31") && point.day <= dayOf("2025-10-15"));
+  const expected = lineParts(shown).map(part => [part.thin, part.points.length, coordOf(sparkX(report, part.points[0].date)), coordOf(sparkX(report, part.points.at(-1).date))]);
+  const actual = sparkParts(view);
+  assert.ok(expected.length >= 5, "the year has several pieces: " + expected.length);
+  assert.deepEqual(actual.map(([thin, points]) => [thin, points]), expected.map(([thin, points]) => [thin, points]));
+  for (let i = 0; i < expected.length; i++) {
+    near(actual[i][2], expected[i][2], 0.01);
+    near(actual[i][3], expected[i][3], 0.01);
+  }
+  // The held line after March 31 ends on April 9, as the monthly one after
+  // September 8 ends on the 17th, and the May run starts on the 5th.
+  const held = actual.find(part => part[0] && part[2] >= coordOf(sparkX(report, "2025-03-31")) - 0.01 && part[2] < coordOf(sparkX(report, "2025-04-02")));
+  near(held[3], sparkX(report, "2025-04-09"), 0.01);
+  assert.ok(actual.some(part => Math.abs(part[2] - sparkX(report, "2025-05-05")) <= 0.01));
+  // It ends with the dot on October 15, and draws nothing after.
+  near(view.end.cx, sparkX(report, "2025-10-15"), 0.01);
+});
+
+test("a year that barely moves is drawn on a scale at least 1.5 kg tall", () => {
+  const flat = yearSparkFor(weighIns(datesFrom("2025-01-01", "2025-12-31")), "2025").view;
+  assert.equal(flat.high - flat.low, SPARK_MIN_SPAN);
+  assert.equal(flat.low, 80 - SPARK_MIN_SPAN / 2);
+});
+
+test("a year's goal line starts with the goal, and is left out for a year that ended before it, and when it's far off", () => {
+  // Daily through 2025 and 2026 so far, losing 0.005 kg a day: about 1.8 kg in 2025.
+  const entries = weighIns(datesFrom("2025-01-01", "2026-11-15"), i => 82 - i * 0.005);
+  // A goal set on 1 July 2026 is drawn from July 1 in 2026, and not in 2025.
+  const mid = yearSparkFor(entries, "2026", yearGoal(78, "2026-07-01"));
+  near(mid.view.goal.x1, sparkX(mid.report, "2026-07-01"), 0.01);
+  near(mid.view.goal.x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(mid.view, mid.view.goal.y), 78, 0.001);
+  assert.ok(mid.view.low <= 78, "the scale takes the goal in");
+  const before = yearSparkFor(entries, "2025", yearGoal(78, "2026-07-01")).view;
+  assert.equal(before.goal, null, "a year that ended before the goal's start");
+  assert.equal(before.range, null);
+  assert.deepEqual(before, yearSparkFor(entries, "2025").view, "and its scale leaves it out");
+  // A goal set on the year's last day counts, and one set before the year runs from its left edge.
+  assert.notEqual(yearSparkFor(entries, "2025", yearGoal(79, "2025-12-31")).view.goal, null);
+  near(yearSparkFor(entries, "2025", yearGoal(79, "2024-06-01")).view.goal.x1, SPARK_PLOT.left, 0.01);
+  // 2025's averages run from about 82 down to about 80.2, so a goal within
+  // that spread below its lowest shows, and one further doesn't.
+  const { view: plain } = yearSparkFor(entries, "2025");
+  const spread = plain.high - plain.low;
+  assert.ok(spread > SPARK_MIN_SPAN, String(spread));
+  assert.notEqual(yearSparkFor(entries, "2025", yearGoal(Math.round((plain.low - spread + 0.05) * 100) / 100, "2025-01-01")).view.goal, null);
+  for (const far of [Math.round((plain.low - spread - 0.05) * 100) / 100, 70, 90]) {
+    const { view } = yearSparkFor(entries, "2025", yearGoal(far, "2025-01-01", { stay: "around", stayRange: 0.5 }));
+    assert.equal(view.goal, null, String(far));
+    assert.equal(view.range, null, String(far));
+    assert.deepEqual([view.low, view.high], [plain.low, plain.high], "a far goal leaves the scale alone");
+  }
+});
+
+test("a year's goal to stay around adds its band from the goal's start, cut to the plot", () => {
+  const entries = weighIns(datesFrom("2025-01-01", "2026-11-15"));
+  const goal = extra => yearGoal(79.5, "2026-03-01", { stay: "around", stayRange: 0.3, ...extra });
+  const { report, view } = yearSparkFor(entries, "2026", goal());
+  assert.equal(view.range.x, view.goal.x1);
+  near(view.range.x, sparkX(report, "2026-03-01"), 0.01);
+  near(view.range.x + view.range.width, SPARK_PLOT.right, 0.01);
+  near(sparkKg(view, view.range.y), 79.8, 0.001);
+  near(sparkKg(view, view.range.y + view.range.height), 79.2, 0.001);
+  const wide = yearSparkFor(entries, "2026", goal({ stayRange: 3 })).view;
+  assert.equal(wide.range.y, SPARK_PLOT.ceiling);
+  near(wide.range.y + wide.range.height, SPARK_PLOT.floor, 0.01);
+  assert.equal(yearSparkFor(entries, "2026", goal({ stay: "at" })).view.range, null);
+  assert.equal(yearSparkFor(entries, "2025", goal()).view.range, null, "none in the year before the goal");
+});
+
+test("a year's small chart is the same in kg, pounds and stones", () => {
+  const entries = weighIns(datesFrom("2024-05-10", "2026-11-12"), i => 90 - i * 0.008 + (i % 3) * 0.2);
+  const goal = normalizeGoal({ weight: 84, startDate: "2025-08-12", startWeight: 88, rate: null, milestones: 4, stay: "around", stayRange: 0.5 }, "kg");
+  for (const year of ["2024", "2025", "2026"]) {
+    const kg = yearSparkFor(entries, year, goal).view;
+    assert.notEqual(kg, null);
+    for (const unit of ["lb", "st"]) assert.deepEqual(yearSparkFor(entries, year, goal, { unit }).view, kg, year + " in " + unit);
   }
 });

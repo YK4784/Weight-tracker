@@ -546,14 +546,12 @@ test.describe("the monthly summary", () => {
     await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(0);
   });
 
-  test("the weekly and yearly summaries have no small charts", async ({ page, store }) => {
+  // The yearly summary has its own small charts (see yearly.spec.mjs).
+  test("the weekly summary has no small charts", async ({ page, store }) => {
     store.seed(USER_ID, MONTHS_LOG);
     await page.goto("/#weekly-summary");
     await expect(page.locator("#week-list li.month").first()).toBeVisible();
     await expect(page.locator("#week-list svg")).toHaveCount(0);
-    await page.goto("/#yearly-summary");
-    await expect(page.locator("#year-list li.month").first()).toBeVisible();
-    await expect(page.locator("#year-list svg")).toHaveCount(0);
   });
 
   test("an empty log shows its empty line, and no months or note", async ({ page, store }) => {
