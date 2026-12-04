@@ -22,8 +22,10 @@ const HEIGHT = { 360: 780, 390: 844, 1280: 800 };
 const THEME_KEY = "baseline.theme.v1"; // As theme.js keeps the choice.
 const IMPORT_FILE = fileURLToPath(new URL("../fixtures/libra-weights.csv", import.meta.url));
 // Baseline's own export with a height, a goal, two waist measurements, the
-// body fat formula and a reminder, whose preview has a line for each part it
-// restores or keeps, and a warning.
+// body fat formula, a reminder and three past goals, whose preview has a line
+// for each part it restores or keeps, and warnings. Of the past goals, the log
+// has one (PAST_KEPT), one is new, and one overlaps the log's.
+const PAST_KEPT = { id: "goal-kept", weight: 86, startDate: "2026-03-01", startWeight: 90, rate: 0.5, milestones: 4, endDate: "2026-06-01" };
 const BASELINE_EXPORT = {
   name: "baseline-export.json",
   mimeType: "application/json",
@@ -32,7 +34,12 @@ const BASELINE_EXPORT = {
     goal: { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 },
     reminder: { hour: 8, timeZone: "UTC", devices: ["https://push.example/device"] },
     entries: [{ date: "2026-12-01", weight: 82 }],
-    waists: [{ date: "2026-12-01", waist: 86 }, { date: "2026-12-05", waist: 87 }]
+    waists: [{ date: "2026-12-01", waist: 86 }, { date: "2026-12-05", waist: 87 }],
+    pastGoals: [
+      PAST_KEPT,
+      { id: "goal-new", weight: 82, startDate: "2026-06-01", startWeight: 86, rate: 2.5, milestones: 4, stay: "around", stayRange: 1, endDate: "2026-11-01" },
+      { id: "goal-overlap", weight: 87, startDate: "2026-04-01", startWeight: 89, rate: 0.5, milestones: 2, endDate: "2026-05-01" }
+    ]
   })))
 };
 
@@ -129,14 +136,19 @@ for (const theme of THEMES) {
         });
 
         test("the import preview of Baseline's own export", async ({ page, store }) => {
-          // The log has a waist on one of the file's dates, and no formula.
-          store.seed(USER_ID, { ...seededLog(30), height: null, goal: null, waists: [{ date: "2026-12-05", waist: 90 }] });
+          // The log has a waist on one of the file's dates, no formula, and one of the file's past goals.
+          store.seed(USER_ID, { ...seededLog(30), height: null, goal: null, waists: [{ date: "2026-12-05", waist: 90 }], pastGoals: [PAST_KEPT] });
           await open(page, { theme, width, hash: "#settings" });
           await expect(page.locator("#settings-view")).toBeVisible();
           await page.locator("#import-file").setInputFiles(BASELINE_EXPORT);
-          // The height, the goal, the waists it restores and the one it keeps.
-          await expect(page.locator("#import-restores li")).toHaveCount(4);
-          await expect(page.locator("#import-warnings li")).toHaveCount(1);
+          // The height, the goal, the waists it restores and the one it
+          // keeps, and the past goal it restores and the one it keeps.
+          await expect(page.locator("#import-restores li")).toHaveCount(6);
+          await expect(page.locator("#import-restores li").nth(4)).toHaveText(/^Restores 1 past goal, /);
+          await expect(page.locator("#import-restores li").nth(5)).toHaveText("Keeps 1 past goal your log already has.");
+          // The reminder, and the past goal that would overlap the log's.
+          await expect(page.locator("#import-warnings li")).toHaveCount(2);
+          await expect(page.locator("#import-warnings li").nth(1)).toHaveText(/would overlap your goals/);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);
