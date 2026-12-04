@@ -19,8 +19,9 @@ const TOKEN = "smoke-token";
 // the health data policy, and returns { log }.
 //
 // applyOp doesn't know merge-import, merge-waists, undo-import, delete-data
-// or delete-account, and throws for a replace-goal the SQL quietly skips, which only the SQL in server/store.mjs (writes and run)
-// applies, so they're done here as it does them. normalizeState keeps no batch
+// or delete-account, which only the SQL in server/store.mjs (writes and run)
+// applies, so they're done here as it does them. It also throws for a
+// replace-goal that the SQL skips quietly, so that one is caught here. normalizeState keeps no batch
 // ids, so the store keeps, per user, the import each imported weigh-in and
 // waist measurement still belongs to (weigh_ins.import_batch and
 // waist_measurements.import_batch) and the imports (import_batches).
@@ -82,11 +83,11 @@ export function memoryStore() {
       } else if (change?.op === "replace-goal" || change?.op === "restore-goal") {
         // As the SQL does: starting a new goal without a goal to keep that
         // started by `endedOn`, or restoring a past goal that's gone, changes
-        // nothing. The same replace-goal sent again adds no second copy.
+        // nothing. The same replace-goal sent again changes nothing at all.
         const id = change.op === "replace-goal" ? change.archiveId : change.id;
         const had = state.pastGoals.some(item => item.id === id);
         try { state = applyOp(state, change); } catch { /* Nothing to keep, so nothing changes. */ }
-        if (change.op === "replace-goal") result.replaced = state.pastGoals.some(item => item.id === id);
+        if (change.op === "replace-goal") result.replaced = !had && state.pastGoals.some(item => item.id === id);
         else result.restored = had;
       } else if (change?.op === "delete-data") {
         // Every row goes, and a bare profile that stays started takes its place.

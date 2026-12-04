@@ -1947,7 +1947,10 @@ function openGoal(focusId = "goal-weight", starting = false) {
   $("save-goal").textContent = startingGoal ? "Start goal" : "Save goal";
   writeWeight("goal-weight", goal?.weight);
   $("goal-start-date").max = today;
-  if (startingGoal) $("goal-start-date").min = state.goal.startDate;
+  // A goal starts no earlier than the one before it ended, so no two goals
+  // credit the same days in the summaries.
+  const floor = startingGoal ? state.goal.startDate : state.pastGoals.at(-1)?.endDate;
+  if (floor) $("goal-start-date").min = floor;
   else $("goal-start-date").removeAttribute("min");
   $("goal-start-date").value = goal?.startDate ?? today;
   writeRate(goal?.rate);
@@ -3124,14 +3127,17 @@ const offered = offer => offer ? { action: offer, duration: offer.duration ?? OF
 
 // Deletes a weigh-in or a waist measurement, removes the goal or starts a new
 // one, at once, as any change is made (see changeState). The message that
-// says it's done, or that it's saved on this device, offers Undo for UNDO_DURATION. Undo makes
-// the change that puts back what was there, built from the log on screen just
-// before (see inverseOf in model.mjs). It's sent like any other change, so it
-// works however far the deletion has got, offline included. Deleting the whole
-// log or the account, and turning reminders off, have no Undo. Once Undo
-// has put it back, focus goes from the toast to what `back()` returns, such
-// as the restored row's pencil.
-function deleteWithUndo(change, message, restored, back) {
+// says it's done, or that it's saved on this device, offers Undo for
+// UNDO_DURATION. Undo makes the change that puts back what was there, built
+// from the log on screen just before (see inverseOf in model.mjs). It's sent
+// like any other change, so it works however far the deletion has got,
+// offline included. Deleting the whole log or the account, and turning
+// reminders off, have no Undo. Once Undo has put it back, focus goes from the
+// toast to what `back()` returns, such as the restored row's pencil. With
+// `skipped`, { when(reply), message, undoWhen(reply), undoMessage }, a server
+// that made no change, as when the log changed on another device, gets its own
+// message, and for the change, no Undo.
+function deleteWithUndo(change, message, restored, back, skipped = null) {
   const inverse = inverseOf(change, state);
   const userId = account.id;
   const offer = inverse && {
@@ -3140,10 +3146,10 @@ function deleteWithUndo(change, message, restored, back) {
     run: () => {
       if (!state || account?.id !== userId) return null;
       setToastReturn(back);
-      return changeState(inverse, () => notify(restored));
+      return changeState(inverse, reply => notify(skipped?.undoWhen?.(reply) ? skipped.undoMessage : restored));
     }
   };
-  changeState(change, () => notify(message, offered(offer)), null, offer);
+  changeState(change, reply => skipped?.when(reply) ? notify(skipped.message) : notify(message, offered(offer)), null, offer);
 }
 
 // The question Baseline asks under a weight field before it saves a weigh-in
@@ -3409,6 +3415,7 @@ $("goal-form").addEventListener("submit", event => {
   if (!goal || goal.startDate > today) return;
   const current = state.goal;
   if (startingGoal && (!current || goal.startDate < current.startDate)) return;
+  if (!startingGoal && goal.startDate < (state.pastGoals.at(-1)?.endDate ?? "")) return;
   // Dialogs close at once. If the save fails, "Try again" sends exactly what was typed.
   $("goal-dialog").close();
   if (!startingGoal) {
@@ -3417,8 +3424,17 @@ $("goal-form").addEventListener("submit", event => {
   }
   // The goal there is ends the day the new one starts, and keeps a milestone
   // reached that day. Undo puts it back as it was.
+  // A goal removed or changed on another device in the meantime is left as it
+  // is there, and the server keeps no past goal for this change.
   const change = { op: "replace-goal", archiveId: newId(), endedOn: goal.startDate, goal };
-  deleteWithUndo(change, "New goal started.", "Previous goal restored.", () => firstShown(goalControls()));
+  const same = (a, b) => JSON.stringify(normalizeGoal(a)) === JSON.stringify(normalizeGoal(b));
+  deleteWithUndo(change, "New goal started.", "Previous goal restored.", () => firstShown(goalControls()), {
+    when: reply => !reply.log.pastGoals?.some(item => item.id === change.archiveId),
+    message: "Your goal changed on another device, so no new goal was started.",
+    // Undo finds the past goal gone, as after Delete my data on another device.
+    undoWhen: reply => !same(reply.log.goal, current),
+    undoMessage: "Your previous goal is no longer in your history, so it wasn’t restored."
+  });
 });
 // Switches the goal dialog between editing the goal and starting a new one.
 // Starting one goes to its empty target; going back stays on the switch.

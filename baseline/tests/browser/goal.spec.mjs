@@ -1012,6 +1012,54 @@ test.describe("starting a new goal", () => {
     problems.consoleErrors.splice(0, Infinity, ...problems.consoleErrors.filter(text => !/^Unreachable:/.test(text)));
   });
 
+  test("a goal removed on another device meanwhile stays removed, and the message says no new goal was started", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    // Another device removes the goal while this one still shows it.
+    store.seed(USER_ID, { ...log, goal: null });
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(() => replaces(changes).length).toBe(1);
+    await expect(page.locator("#toast")).toContainText("Your goal changed on another device");
+    await expect(page.locator("#toast-actions").getByRole("button", { name: "Undo" })).toHaveCount(0);
+    const stored = (await store.run(USER_ID)).log;
+    expect([stored.goal, stored.pastGoals]).toEqual([null, []]);
+    await expect(page.locator("#goal-label")).toHaveText("Set");
+  });
+
+  test("Undo after the past goal went elsewhere says so and changes nothing", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(async () => (await store.run(USER_ID)).log.pastGoals.length).toBe(1);
+    // Another device deletes the history, as Delete my data would, and keeps the new goal.
+    const { goal } = (await store.run(USER_ID)).log;
+    store.seed(USER_ID, { ...log, goal, pastGoals: [] });
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("no longer in your history");
+    await expect.poll(() => changes.filter(change => change.op === "restore-goal").length).toBe(1);
+    expect((await store.run(USER_ID)).log.goal).toEqual(goal);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+  });
+
+  test("editing a goal that followed another keeps its start no earlier than the other ended", async ({ page, store, changes }) => {
+    const past = { id: "goal-a", ...old, endDate: dateBefore(20) };
+    store.seed(USER_ID, { ...log, goal: { weight: 78, startDate: dateBefore(20), startWeight: 82, rate: null, milestones: 4 }, pastGoals: [past] });
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-start-date")).toHaveAttribute("min", dateBefore(20));
+    await page.locator("#goal-start-date").fill(dateBefore(21));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await page.locator("#goal-start-date").fill(dateBefore(20));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).map(change => change.goal.startDate)).toEqual([dateBefore(20)]);
+  });
+
   test("the switch and the form are reachable by keyboard, and a new goal can't start before the old one", async ({ page, store, changes }) => {
     store.seed(USER_ID, { ...log, goal: { ...old, startDate: dateBefore(10), startWeight: 81 } });
     await openOverview(page);
