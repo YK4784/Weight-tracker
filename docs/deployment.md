@@ -117,7 +117,7 @@ The API lives in `api/log.mjs`, with its code in `server/`. It accepts only requ
 ### Limit the app to each user's rows
 
 Every query in `server/store.mjs` names the signed-in user in its `WHERE` clause. Row-level security is a second lock behind it, in the database itself:
-- `server/schema.mjs` turns on row-level security on all five tables, with one policy each, `own_rows`. It shows and accepts only the rows whose `user_id` equals the setting `app.user_id`, and no rows without it.
+- `server/schema.mjs` turns on row-level security on all six tables, with one policy each, `own_rows`. It shows and accepts only the rows whose `user_id` equals the setting `app.user_id`, and no rows without it.
 - `run` in `store.mjs` makes `SELECT set_config('app.user_id', …, true)` the first statement of every request's transaction. `true` keeps it to that transaction.
 - So a query that forgot its `WHERE` clause still reads and writes only the signed-in user's rows.
 
@@ -146,7 +146,7 @@ To turn it on:
    CREATE ROLE baseline_app LOGIN PASSWORD 'paste-the-password-here' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    GRANT CONNECT ON DATABASE neondb TO baseline_app;
    GRANT USAGE ON SCHEMA public TO baseline_app;
-   GRANT SELECT, INSERT, UPDATE, DELETE ON profiles, weigh_ins, waist_measurements, push_subscriptions, import_batches TO baseline_app;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON profiles, weigh_ins, waist_measurements, push_subscriptions, import_batches, past_goals TO baseline_app;
    -- Tables the owner creates later get the same grants.
    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO baseline_app;
    ```

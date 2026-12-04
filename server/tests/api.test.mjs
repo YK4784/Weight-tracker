@@ -342,7 +342,7 @@ test("the API passes a confirmed deletion to the store as the signed-in user, an
 test("deleting an account reaches every table", async () => {
   const store = await readFile(new URL("../store.mjs", import.meta.url), "utf8");
   const tables = schema.flatMap(text => [.../CREATE TABLE IF NOT EXISTS (\w+)/g.exec(text)?.slice(1) ?? []]);
-  assert.deepEqual(tables.sort(), ["import_batches", "profiles", "push_subscriptions", "waist_measurements", "weigh_ins"]);
+  assert.deepEqual(tables.sort(), ["import_batches", "past_goals", "profiles", "push_subscriptions", "waist_measurements", "weigh_ins"]);
   const deleteRows = /const deleteRows = userId => \[([^\]]*)\]/.exec(store)[1];
   for (const table of tables) assert.match(deleteRows, new RegExp("DELETE FROM " + table + " WHERE user_id = \\$\\{userId\\}`"), table);
 });
@@ -368,6 +368,8 @@ const VALID_OPS = {
   "set-reminder": { hour: 8, timeZone: "UTC" },
   "clear-reminder": {},
   "clear-goal": {},
+  "replace-goal": { archiveId: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", endedOn: "2026-11-20", goal: { weight: 58, startDate: "2026-11-20", startWeight: 60, rate: null, milestones: 4 } },
+  "restore-goal": { id: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f" },
   "start": {},
   "consent": { version: CONSENT_VERSION },
   "delete-data": { confirm: "delete" },
@@ -383,7 +385,7 @@ test("every change that saves data needs the agreement, and only removing data o
   for (const op of ops) assert.ok(parseOp({ op, ...VALID_OPS[op] }, NOW), op + " is valid");
   assert.deepEqual(ops.filter(op => !needsConsent({ op })).sort(), [...OPS_WITHOUT_CONSENT].sort());
   assert.deepEqual(ops.filter(op => needsConsent({ op })).sort(),
-    ["import", "merge-import", "merge-waists", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
+    ["import", "merge-import", "merge-waists", "replace-goal", "restore-goal", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
   // Reading the log, and any op added later, follow the safe default.
   assert.equal(needsConsent(null), false);
   assert.equal(needsConsent({ op: "something-new" }), true);
@@ -828,4 +830,106 @@ test("the import columns and table are added to existing databases, safely run a
   assert.ok(schema.indexOf(waists) > schema.findIndex(text => /CREATE TABLE IF NOT EXISTS waist_measurements/.test(text)));
   // The table exists before row-level security is turned on for it.
   assert.ok(schema.indexOf(table) < schema.findIndex(text => /ENABLE ROW LEVEL SECURITY/.test(text)));
+});
+
+const ARCHIVE = "5c1e9a7b-3d2f-4e6a-8b0c-1d2e3f4a5b6c";
+const NEXT_GOAL = { weight: 58, startDate: "2026-11-20", startWeight: 60, rate: 0.3, milestones: 4, stay: "at", stayRange: null };
+
+test("starting a new goal names the archive, ends the old goal no later than the new one starts, and checks the new goal as set-goal does", () => {
+  const replace = extra => parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL, ...extra }, NOW);
+  assert.deepEqual(replace({ userId: "user_2" }), { op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL });
+  assert.deepEqual(replace({ endedOn: "2026-11-01" }).endedOn, "2026-11-01", "the new goal can start after the old one ends");
+  // The app's own ids, from crypto.randomUUID or its fallback.
+  assert.equal(replace({ archiveId: "mi4x0b2kq7xyz" }).archiveId, "mi4x0b2kq7xyz");
+  for (const extra of [
+    { endedOn: "2026-11-21" }, { endedOn: "2026-02-30" }, { endedOn: undefined }, { endedOn: 20261120 },
+    { archiveId: undefined }, { archiveId: "" }, { archiveId: "x".repeat(65) }, { archiveId: "has space" }, { archiveId: 5 },
+    { goal: undefined }, { goal: { ...NEXT_GOAL, rate: 1.2 } }, { goal: { ...NEXT_GOAL, startDate: "2026-11-24", } }, { goal: { ...NEXT_GOAL, milestones: 0 } },
+    { goal: { ...NEXT_GOAL, weight: 60, stay: "beyond" } }
+  ]) assert.equal(replace(extra), null, JSON.stringify(extra));
+  assert.deepEqual(parseOp({ op: "restore-goal", id: ARCHIVE, goal: NEXT_GOAL }, NOW), { op: "restore-goal", id: ARCHIVE });
+  for (const id of [undefined, null, "", "x".repeat(65), "a/b", 7]) assert.equal(parseOp({ op: "restore-goal", id }, NOW), null, String(id));
+});
+
+test("the API takes the change that undoes starting a new goal as the app sends it", async () => {
+  const { inverseOf, normalizeState } = await import("../../baseline/dist/model.mjs");
+  // A goal saved before the cap on the target rate can still be put back.
+  const before = normalizeState({ started: true, goal: { weight: 70.5, startDate: "2026-09-01", startWeight: 84.37, rate: 2.5, milestones: 7 } });
+  const change = parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL }, NOW);
+  const inverse = inverseOf(change, before);
+  assert.deepEqual(inverse, { op: "restore-goal", id: ARCHIVE });
+  assert.deepEqual(parseOp(JSON.parse(JSON.stringify(inverse)), NOW), inverse);
+  assert.equal(inverseOf(change, normalizeState({ started: true })), null, "without a goal there's nothing to keep");
+  const { calls, send } = setup();
+  assert.equal((await send("POST", { op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-21", goal: NEXT_GOAL })).status, 400);
+  assert.equal((await send("POST", inverse)).status, 200);
+  assert.deepEqual(calls, [["user_1", inverse]]);
+});
+
+test("starting a new goal archives the whole goal and sets the new one in one transaction, once however often it's sent", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ "?column?": 1 }], ...READS]);
+  const result = await store.run("user_1", parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL }, NOW));
+  assert.equal(result.replaced, true);
+  const [setting, guard, archive, update, ...reads] = transactions[0];
+  assert.match(setting.text, SETTING);
+  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.equal(reads.length, 5);
+  // Every goal column, copied from the profile, only while there is a goal that started by the end date.
+  assert.match(archive.text, /^INSERT INTO past_goals \(id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date\)\s+SELECT \$, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, \$::date\s+FROM profiles WHERE user_id = \$ AND goal_kg IS NOT NULL AND goal_start_date <= \$::date\s+ON CONFLICT \(id\) DO NOTHING$/);
+  assert.deepEqual(archive.params, [ARCHIVE, "2026-11-20", "user_1", "2026-11-20"]);
+  // The new goal goes in only once the archive's row is this account's.
+  assert.match(update.text, /^UPDATE profiles SET started = true, goal_kg = \$, goal_start_date = \$::date, goal_start_kg = \$,\s+goal_rate_kg_week = \$, goal_milestones = \$, goal_stay = \$, goal_stay_range_kg = \$, updated_at = now\(\)/);
+  assert.match(update.text, /WHERE user_id = \$ AND EXISTS \(SELECT 1 FROM past_goals WHERE id = \$ AND user_id = \$\)\s+RETURNING 1$/);
+  assert.deepEqual(update.params, [58, "2026-11-20", 60, 0.3, 4, "at", null, "user_1", ARCHIVE, "user_1"]);
+  const { store: refusing } = fakeStore(queries => [...queries.slice(0, -5).map(() => []), ...READS]);
+  assert.equal((await refusing.run("user_1", parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL }, NOW))).replaced, false);
+});
+
+test("restoring a past goal moves it back to the profile exactly as kept, and changes nothing once it's gone", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -5).map(() => []), ...READS]);
+  const result = await store.run("user_1", parseOp({ op: "restore-goal", id: ARCHIVE }, NOW));
+  assert.equal(result.restored, false);
+  const [, guard, restore] = transactions[0];
+  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(restore.text, /WITH restored AS \(DELETE FROM past_goals WHERE user_id = \$ AND id = \$ RETURNING \*\)/);
+  assert.match(restore.text, /SELECT \$, true, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg FROM restored/);
+  assert.match(restore.text, /goal_rate_kg_week = excluded\.goal_rate_kg_week/);
+  assert.deepEqual(restore.params, ["user_1", ARCHIVE, "user_1"]);
+});
+
+test("the log reads its past goals, oldest first, and none for a profile without", async () => {
+  const past = [{ id: ARCHIVE, weight: 70, startDate: "2026-06-01", startWeight: 80, rate: 2.2, milestones: 5, stay: "around", stayRange: 1.5, endDate: "2026-09-01" }];
+  let row = { ...READS[0][0], past_goals: past };
+  const { store, transactions } = fakeStore(() => [[row], [], [], [], []]);
+  assert.deepEqual((await store.run("user_1")).log.pastGoals, past);
+  row = READS[0][0];
+  assert.deepEqual((await store.run("user_1")).log.pastGoals, []);
+  const profile = transactions[0].at(-5).text;
+  assert.match(profile, /FROM past_goals g WHERE g\.user_id = profiles\.user_id\) AS past_goals/);
+  assert.match(profile, /ORDER BY g\.end_date, g\.archived_at, g\.id\), '\[\]'::json\)/);
+  const { store: empty } = fakeStore(() => [[], [], [], [], []]);
+  assert.deepEqual((await empty.run("user_1")).log.pastGoals, []);
+});
+
+test("the past goals table holds a goal as the profile does, ends no earlier than it starts, and exists before row-level security", () => {
+  const table = schema.find(text => /CREATE TABLE IF NOT EXISTS past_goals/.test(text));
+  assert.match(table, /id text PRIMARY KEY CHECK \(char_length\(id\) BETWEEN 1 AND 64\)/);
+  assert.match(table, /user_id text NOT NULL/);
+  assert.match(table, /goal_kg numeric\(6, 2\) NOT NULL CHECK \(goal_kg > 0 AND goal_kg <= 2000\)/);
+  assert.match(table, /start_date date NOT NULL/);
+  assert.match(table, /rate_kg_week numeric\(4, 3\) CHECK \(rate_kg_week > 0 AND rate_kg_week <= 5\)/, "the storage bound, so a goal from before the cap archives");
+  assert.match(table, /milestones smallint CHECK \(milestones BETWEEN 1 AND 20\)/);
+  assert.match(table, /stay text CHECK \(stay IN \('at', 'around', 'beyond'\)\)/);
+  assert.match(table, /stay_range_kg numeric\(4, 2\) CHECK \(stay_range_kg > 0 AND stay_range_kg <= 10\)/);
+  assert.match(table, /end_date date NOT NULL CHECK \(end_date >= start_date\)/);
+  assert.match(table, /archived_at timestamptz NOT NULL DEFAULT now\(\)/);
+  assert.ok(schema.includes("CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)"));
+  const security = schema.find(text => /ENABLE ROW LEVEL SECURITY/.test(text));
+  assert.match(security, /ARRAY\[[^\]]*'past_goals'[^\]]*\]/);
+  assert.ok(schema.indexOf(table) < schema.indexOf(security));
+});
+
+test("the app's role is granted the past goals table in the setup steps", async () => {
+  const deployment = await readFile(new URL("../../docs/deployment.md", import.meta.url), "utf8");
+  assert.match(deployment, /GRANT SELECT, INSERT, UPDATE, DELETE ON [^;]*\bpast_goals\b[^;]* TO baseline_app;/);
 });

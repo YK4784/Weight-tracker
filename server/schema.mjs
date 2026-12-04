@@ -124,6 +124,26 @@ export const schema = [
   // as for weigh-ins: saving it again takes it out. Null for one saved in Baseline.
   `ALTER TABLE waist_measurements
     ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
+  // Goals the account has moved on from with "Start a new goal" (see
+  // replace-goal in store.mjs), each kept whole, as the goal columns of
+  // profiles held it, with the last day it was the goal (inclusive). The app
+  // makes the id. What a goal reached is never stored: the app works it out
+  // from the weigh-ins. The rate's CHECK is the storage bound, as on profiles,
+  // so a goal saved before the cap on new goals' rates archives as it was.
+  `CREATE TABLE IF NOT EXISTS past_goals (
+    id text PRIMARY KEY CHECK (char_length(id) BETWEEN 1 AND 64),
+    user_id text NOT NULL,
+    goal_kg numeric(6, 2) NOT NULL CHECK (goal_kg > 0 AND goal_kg <= 2000),
+    start_date date NOT NULL,
+    start_kg numeric(6, 2) NOT NULL CHECK (start_kg > 0 AND start_kg <= 2000),
+    rate_kg_week numeric(4, 3) CHECK (rate_kg_week > 0 AND rate_kg_week <= 5),
+    milestones smallint CHECK (milestones BETWEEN 1 AND 20),
+    stay text CHECK (stay IN ('at', 'around', 'beyond')),
+    stay_range_kg numeric(4, 2) CHECK (stay_range_kg > 0 AND stay_range_kg <= 10),
+    end_date date NOT NULL CHECK (end_date >= start_date),
+    archived_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)`,
   // Runs first in the transaction of every change that saves data (see
   // needsConsent in ops.mjs), and fails it unless the account agreed to
   // `version`. FOR SHARE holds the profile row until the change commits, so a
@@ -157,7 +177,7 @@ export const schema = [
   DECLARE
     tab text;
   BEGIN
-    FOREACH tab IN ARRAY ARRAY['profiles', 'weigh_ins', 'waist_measurements', 'push_subscriptions', 'import_batches'] LOOP
+    FOREACH tab IN ARRAY ARRAY['profiles', 'weigh_ins', 'waist_measurements', 'push_subscriptions', 'import_batches', 'past_goals'] LOOP
       IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass(quote_ident(tab)) AND relrowsecurity) THEN
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tab);
       END IF;

@@ -58,6 +58,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     sql`DELETE FROM waist_measurements WHERE user_id = ${userId}`,
     sql`DELETE FROM push_subscriptions WHERE user_id = ${userId}`,
     sql`DELETE FROM import_batches WHERE user_id = ${userId}`,
+    sql`DELETE FROM past_goals WHERE user_id = ${userId}`,
     sql`DELETE FROM profiles WHERE user_id = ${userId}`
   ];
 
@@ -164,6 +165,37 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
             goal_milestones = excluded.goal_milestones, goal_stay = excluded.goal_stay,
             goal_stay_range_kg = excluded.goal_stay_range_kg, updated_at = now()`];
       }
+      // "Start a new goal": the goal the profile has goes into past_goals as
+      // it is, then the new one takes its place. There must be a goal that
+      // started by `endedOn`, or nothing changes. The new goal is set only
+      // once the archive's row is this account's, so sending the change again,
+      // as the outbox may, adds no second row and sets the same goal.
+      case "replace-goal": {
+        const { weight, startDate, startWeight, rate, milestones, stay, stayRange } = change.goal;
+        return [
+          sql`INSERT INTO past_goals (id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date)
+              SELECT ${change.archiveId}, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, ${change.endedOn}::date
+              FROM profiles WHERE user_id = ${userId} AND goal_kg IS NOT NULL AND goal_start_date <= ${change.endedOn}::date
+              ON CONFLICT (id) DO NOTHING`,
+          sql`UPDATE profiles SET started = true, goal_kg = ${weight}, goal_start_date = ${startDate}::date, goal_start_kg = ${startWeight},
+                goal_rate_kg_week = ${rate}, goal_milestones = ${milestones}, goal_stay = ${stay}, goal_stay_range_kg = ${stayRange}, updated_at = now()
+              WHERE user_id = ${userId} AND EXISTS (SELECT 1 FROM past_goals WHERE id = ${change.archiveId} AND user_id = ${userId})
+              RETURNING 1`
+        ];
+      }
+      // Undoes "Start a new goal": the past goal leaves past_goals and becomes
+      // the goal again exactly as it was kept, so a rate faster than a new
+      // goal can have comes back too. Without that past goal, nothing changes.
+      case "restore-goal":
+        return [sql`
+          WITH restored AS (DELETE FROM past_goals WHERE user_id = ${userId} AND id = ${change.id} RETURNING *)
+          INSERT INTO profiles (user_id, started, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg)
+          SELECT ${userId}, true, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg FROM restored
+          ON CONFLICT (user_id) DO UPDATE SET started = true, goal_kg = excluded.goal_kg, goal_start_date = excluded.goal_start_date,
+            goal_start_kg = excluded.goal_start_kg, goal_rate_kg_week = excluded.goal_rate_kg_week,
+            goal_milestones = excluded.goal_milestones, goal_stay = excluded.goal_stay,
+            goal_stay_range_kg = excluded.goal_stay_range_kg, updated_at = now()
+          RETURNING 1`];
       case "set-units":
         return [sql`INSERT INTO profiles (user_id, started, weight_unit, height_unit) VALUES (${userId}, true, ${change.units.weight}, ${change.units.height})
                     ON CONFLICT (user_id) DO UPDATE SET started = true, weight_unit = excluded.weight_unit, height_unit = excluded.height_unit,
@@ -273,7 +305,13 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           sql`SELECT started, height_cm::float8 AS height, goal_kg::float8 AS goal_weight,
                      to_char(goal_start_date, 'YYYY-MM-DD') AS goal_start_date, goal_start_kg::float8 AS goal_start_weight,
                      goal_rate_kg_week::float8 AS goal_rate, goal_milestones, goal_stay, goal_stay_range_kg::float8 AS goal_stay_range, weight_unit, height_unit, preferences, reminder_hour, time_zone, sex,
-                     consent_version, to_char(consented_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS consented_at
+                     consent_version, to_char(consented_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS consented_at,
+                     -- The past goals, oldest first (see normalizePastGoals in model.mjs).
+                     (SELECT coalesce(json_agg(json_build_object('id', g.id, 'weight', g.goal_kg::float8, 'startDate', to_char(g.start_date, 'YYYY-MM-DD'),
+                               'startWeight', g.start_kg::float8, 'rate', g.rate_kg_week::float8, 'milestones', g.milestones, 'stay', g.stay,
+                               'stayRange', g.stay_range_kg::float8, 'endDate', to_char(g.end_date, 'YYYY-MM-DD'))
+                             ORDER BY g.end_date, g.archived_at, g.id), '[]'::json)
+                      FROM past_goals g WHERE g.user_id = profiles.user_id) AS past_goals
               FROM profiles WHERE user_id = ${userId}`,
           sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, weight_kg::float8 AS weight, note, source
               FROM weigh_ins WHERE user_id = ${userId} ORDER BY date`,
@@ -309,13 +347,16 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
         : { hour: profile.reminder_hour, timeZone: profile.time_zone, devices: devices.map(device => device.endpoint) };
       const consent = normalizeConsent({ version: profile?.consent_version, at: profile?.consented_at });
       const result = { log: {
-        started: Boolean(profile?.started), consent, height: profile?.height ?? null, sex: profile?.sex ?? null, goal, units, preferences, reminder,
+        started: Boolean(profile?.started), consent, height: profile?.height ?? null, sex: profile?.sex ?? null, goal,
+        pastGoals: Array.isArray(profile?.past_goals) ? profile.past_goals : [], units, preferences, reminder,
         // A weigh-in typed in Baseline has no source, so the reply leaves it out.
         entries: entries.map(({ source, ...entry }) => source ? { ...entry, source } : entry),
         waists,
         imports: imports.map(row => ({ id: row.id, source: row.source, createdAt: row.created_at, count: row.count, waists: row.waists }))
       } };
       if (change?.op === "update-weight") result.found = written.length > 0;
+      if (change?.op === "replace-goal") result.replaced = written.length > 0;
+      if (change?.op === "restore-goal") result.restored = written.length > 0;
       if (change?.op === "import") result.imported = written[0]?.imported > 0;
       if (change?.op === "merge-import") result.added = written[0]?.added ?? 0;
       if (change?.op === "merge-waists") result.addedWaists = written[0]?.added ?? 0;
