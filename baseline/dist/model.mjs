@@ -745,11 +745,11 @@ export function applyOp(state, change) {
       return normalizeState({ ...state, goal: null });
     // "Start a new goal": the goal now joins the past goals, ending on
     // `endedOn`, and the new one takes its place. As on the server, there must
-    // be a goal that started by then, and the same change sent again keeps no
-    // second copy.
+    // be a goal that started by then, and the same change sent again, once
+    // its past goal is kept, changes nothing.
     case "replace-goal": {
       if (!normalizeGoal(change.goal) || !validDate(change.endedOn) || change.goal.startDate < change.endedOn) throw new Error("Enter a valid goal.");
-      if (state.pastGoals.some(item => item.id === change.archiveId)) return normalizeState({ ...state, started: true, goal: change.goal });
+      if (state.pastGoals.some(item => item.id === change.archiveId)) return state;
       const current = state.goal;
       if (!current || current.startDate > change.endedOn) throw new Error("There’s no goal to keep.");
       return normalizeState({ ...state, started: true, goal: change.goal, pastGoals: [...state.pastGoals, { id: change.archiveId, ...current, endDate: change.endedOn }] });

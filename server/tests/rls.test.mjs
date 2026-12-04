@@ -283,7 +283,15 @@ test("starting a new goal keeps the old one once, undoing restores it exactly, a
   assert.deepEqual(first.log.goal, { ...next, stayRange: null });
   assert.deepEqual(first.log.pastGoals, [{ id: archiveId, ...legacy, endDate: daysAgo(1) }]);
   const again = await store.run(A, change(replace));
+  assert.equal(again.replaced, false);
   assert.deepEqual([again.log.pastGoals, again.log.goal], [first.log.pastGoals, first.log.goal], "sent again, it adds no second row");
+  // Sent again after an edit, or after the goal was removed, it changes nothing.
+  await store.run(A, change({ op: "set-goal", goal: { ...next, weight: 67 } }));
+  const late = await store.run(A, change(replace));
+  assert.deepEqual([late.replaced, late.log.goal.weight, late.log.pastGoals.length], [false, 67, 1]);
+  await store.run(A, change({ op: "clear-goal" }));
+  const removed = await store.run(A, change(replace));
+  assert.deepEqual([removed.replaced, removed.log.goal, removed.log.pastGoals.length], [false, null, 1]);
   // B sees none of it, can't restore it, and can't set a goal through A's archive.
   await store.run(B, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: null, milestones: 4 } }));
   const borrowed = await store.run(B, change({ op: "restore-goal", id: archiveId }));

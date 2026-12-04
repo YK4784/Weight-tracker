@@ -2132,6 +2132,8 @@ test("starting a new goal keeps the one there was, once, and restoring it puts i
   assert.deepEqual(started.goal, next);
   assert.deepEqual(started.pastGoals, [{ id: "goal-b", ...log.goal, endDate: "2026-11-21" }]);
   assert.deepEqual(applyOp(started, replace), started, "sent again, it keeps no second copy");
+  const edited = applyOp(started, { op: "set-goal", goal: { ...next, weight: 77 } });
+  assert.deepEqual(applyOp(edited, replace), edited, "and leaves a later edit alone");
   // As on the server: a goal to keep, started by the end date, and a new goal from then on.
   assert.throws(() => applyOp(normalizeState({ ...log, goal: null }), replace));
   assert.throws(() => applyOp(log, { ...replace, endedOn: "2026-10-31", goal: { ...next, startDate: "2026-10-31" } }));

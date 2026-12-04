@@ -52,14 +52,18 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
   });
 
   // Every row that belongs to a user, in every table. A new table keyed by
-  // user_id must be added here too (npm test checks).
+  // user_id must be added here too (npm test checks). The profile goes first:
+  // a change already under way holds it (see require_consent in schema.mjs),
+  // so the deletion waits for that change to commit, and each later statement
+  // then sees, and deletes, the rows it added. A change that starts after
+  // finds no profile and is turned down.
   const deleteRows = userId => [
+    sql`DELETE FROM profiles WHERE user_id = ${userId}`,
     sql`DELETE FROM weigh_ins WHERE user_id = ${userId}`,
     sql`DELETE FROM waist_measurements WHERE user_id = ${userId}`,
     sql`DELETE FROM push_subscriptions WHERE user_id = ${userId}`,
     sql`DELETE FROM import_batches WHERE user_id = ${userId}`,
-    sql`DELETE FROM past_goals WHERE user_id = ${userId}`,
-    sql`DELETE FROM profiles WHERE user_id = ${userId}`
+    sql`DELETE FROM past_goals WHERE user_id = ${userId}`
   ];
 
   function writes(userId, change) {
@@ -168,20 +172,23 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       // "Start a new goal": the goal the profile has goes into past_goals as
       // it is, then the new one takes its place. There must be a goal that
       // started by `endedOn`, or nothing changes. The new goal is set only
-      // once the archive's row is this account's, so sending the change again,
-      // as the outbox may, adds no second row and sets the same goal.
+      // when this request kept the old one, so the same change sent again, as
+      // the outbox does when a reply is lost, changes nothing: it can't
+      // overwrite a later edit, or bring back a goal removed since.
       case "replace-goal": {
         const { weight, startDate, startWeight, rate, milestones, stay, stayRange } = change.goal;
-        return [
-          sql`INSERT INTO past_goals (id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date)
-              SELECT ${change.archiveId}, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, ${change.endedOn}::date
-              FROM profiles WHERE user_id = ${userId} AND goal_kg IS NOT NULL AND goal_start_date <= ${change.endedOn}::date
-              ON CONFLICT (id) DO NOTHING`,
-          sql`UPDATE profiles SET started = true, goal_kg = ${weight}, goal_start_date = ${startDate}::date, goal_start_kg = ${startWeight},
-                goal_rate_kg_week = ${rate}, goal_milestones = ${milestones}, goal_stay = ${stay}, goal_stay_range_kg = ${stayRange}, updated_at = now()
-              WHERE user_id = ${userId} AND EXISTS (SELECT 1 FROM past_goals WHERE id = ${change.archiveId} AND user_id = ${userId})
-              RETURNING 1`
-        ];
+        return [sql`
+          WITH kept AS (
+            INSERT INTO past_goals (id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date)
+            SELECT ${change.archiveId}, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, ${change.endedOn}::date
+            FROM profiles WHERE user_id = ${userId} AND goal_kg IS NOT NULL AND goal_start_date <= ${change.endedOn}::date
+            ON CONFLICT (id) DO NOTHING
+            RETURNING 1
+          )
+          UPDATE profiles SET started = true, goal_kg = ${weight}, goal_start_date = ${startDate}::date, goal_start_kg = ${startWeight},
+            goal_rate_kg_week = ${rate}, goal_milestones = ${milestones}, goal_stay = ${stay}, goal_stay_range_kg = ${stayRange}, updated_at = now()
+          WHERE user_id = ${userId} AND EXISTS (SELECT 1 FROM kept)
+          RETURNING 1`];
       }
       // Undoes "Start a new goal": the past goal leaves past_goals and becomes
       // the goal again exactly as it was kept, so a rate faster than a new

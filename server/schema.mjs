@@ -147,8 +147,9 @@ export const schema = [
   // Runs first in the transaction of every change that saves data (see
   // needsConsent in ops.mjs), and fails it unless the account agreed to
   // `version`. FOR SHARE holds the profile row until the change commits, so a
-  // deletion of the data, which also withdraws the agreement, can't slip in
-  // between the check and the change. It is created once and never replaced:
+  // deletion of the data, which also withdraws the agreement and deletes the
+  // profile first (see deleteRows in store.mjs), waits for the change and
+  // then deletes what it saved. It is created once and never replaced:
   // a different check needs a new name. Two cold starts that create it at once
   // leave one copy, and the other's error is ignored.
   `DO $$

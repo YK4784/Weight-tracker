@@ -345,6 +345,8 @@ test("deleting an account reaches every table", async () => {
   assert.deepEqual(tables.sort(), ["import_batches", "past_goals", "profiles", "push_subscriptions", "waist_measurements", "weigh_ins"]);
   const deleteRows = /const deleteRows = userId => \[([^\]]*)\]/.exec(store)[1];
   for (const table of tables) assert.match(deleteRows, new RegExp("DELETE FROM " + table + " WHERE user_id = \\$\\{userId\\}`"), table);
+  // The profile first, so a change under way, which holds it, finishes before the rest go.
+  assert.match(deleteRows, /^\s*sql`DELETE FROM profiles WHERE/);
 });
 
 test("agreeing to the health data policy accepts only the current version", () => {
@@ -866,21 +868,22 @@ test("the API takes the change that undoes starting a new goal as the app sends 
   assert.deepEqual(calls, [["user_1", inverse]]);
 });
 
-test("starting a new goal archives the whole goal and sets the new one in one transaction, once however often it's sent", async () => {
+test("starting a new goal archives the whole goal and sets the new one in one statement, and only when this request archived it", async () => {
   const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ "?column?": 1 }], ...READS]);
   const result = await store.run("user_1", parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL }, NOW));
   assert.equal(result.replaced, true);
-  const [setting, guard, archive, update, ...reads] = transactions[0];
+  const [setting, guard, replace, ...reads] = transactions[0];
   assert.match(setting.text, SETTING);
   assert.match(guard.text, /^SELECT require_consent\(/);
   assert.equal(reads.length, 5);
+  const text = replace.text.replace(/\s+/g, " ").trim();
   // Every goal column, copied from the profile, only while there is a goal that started by the end date.
-  assert.match(archive.text, /^INSERT INTO past_goals \(id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date\)\s+SELECT \$, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, \$::date\s+FROM profiles WHERE user_id = \$ AND goal_kg IS NOT NULL AND goal_start_date <= \$::date\s+ON CONFLICT \(id\) DO NOTHING$/);
-  assert.deepEqual(archive.params, [ARCHIVE, "2026-11-20", "user_1", "2026-11-20"]);
-  // The new goal goes in only once the archive's row is this account's.
-  assert.match(update.text, /^UPDATE profiles SET started = true, goal_kg = \$, goal_start_date = \$::date, goal_start_kg = \$,\s+goal_rate_kg_week = \$, goal_milestones = \$, goal_stay = \$, goal_stay_range_kg = \$, updated_at = now\(\)/);
-  assert.match(update.text, /WHERE user_id = \$ AND EXISTS \(SELECT 1 FROM past_goals WHERE id = \$ AND user_id = \$\)\s+RETURNING 1$/);
-  assert.deepEqual(update.params, [58, "2026-11-20", 60, 0.3, 4, "at", null, "user_1", ARCHIVE, "user_1"]);
+  assert.match(text, /^WITH kept AS \( INSERT INTO past_goals \(id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date\) SELECT \$, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, \$::date FROM profiles WHERE user_id = \$ AND goal_kg IS NOT NULL AND goal_start_date <= \$::date ON CONFLICT \(id\) DO NOTHING RETURNING 1 \)/);
+  // The new goal goes in only when this request kept the old one, so a retry
+  // can't overwrite a later edit or bring back a removed goal.
+  assert.match(text, /UPDATE profiles SET started = true, goal_kg = \$, goal_start_date = \$::date, goal_start_kg = \$, goal_rate_kg_week = \$, goal_milestones = \$, goal_stay = \$, goal_stay_range_kg = \$, updated_at = now\(\) WHERE user_id = \$ AND EXISTS \(SELECT 1 FROM kept\) RETURNING 1$/);
+  assert.doesNotMatch(text, /FROM past_goals WHERE/);
+  assert.deepEqual(replace.params, [ARCHIVE, "2026-11-20", "user_1", "2026-11-20", 58, "2026-11-20", 60, 0.3, 4, "at", null, "user_1"]);
   const { store: refusing } = fakeStore(queries => [...queries.slice(0, -5).map(() => []), ...READS]);
   assert.equal((await refusing.run("user_1", parseOp({ op: "replace-goal", archiveId: ARCHIVE, endedOn: "2026-11-20", goal: NEXT_GOAL }, NOW))).replaced, false);
 });
