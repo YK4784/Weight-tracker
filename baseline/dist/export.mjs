@@ -11,7 +11,10 @@ export const jsonFileName = date => "baseline-export-" + date + ".json";
 
 // Spreadsheets run a cell that starts with one of these as a formula, so a
 // note that does is written with a leading apostrophe, which shows it as text.
-const FORMULA_START = /^[=+\-@\t\r]/;
+// A note that starts with an apostrophe gets one too, so the importer, which
+// takes one apostrophe off a note that starts with one before any of these,
+// gives every note back as it was.
+const FORMULA_START = /^[=+\-@\t\r']/;
 
 // One CSV field, quoted as RFC 4180 has it when it holds a comma, a quote or a
 // line break, with each quote doubled.

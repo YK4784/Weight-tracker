@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EXPORT_FORMAT, EXPORT_VERSION, csvFileName, exportJson, jsonFileName, weighInsCsv } from "../dist/export.mjs";
+import { readCsv, resolveImport } from "../dist/importers.mjs";
 import { KG_PER_LB, normalizeState } from "../dist/model.mjs";
 
 const ENDPOINT = "https://fcm.googleapis.com/fcm/send/device-secret-123";
@@ -91,6 +92,22 @@ test("notes survive commas, quotes and emoji, and can't run as a formula", () =>
   // Anything else is left as it is.
   const [, plain] = parseCsv(weighInsCsv(normalizeState({ entries: [{ date: "2026-11-01", weight: 80, note: "1 + 1, 'quoted'" }] })).slice(1));
   assert.equal(plain[3], "1 + 1, 'quoted'");
+});
+
+test("every note comes back exactly through the CSV export and import, apostrophes included, in each unit", () => {
+  const notes = ["'=)", "'+1", "''x", "=SUM(A1)", "-0.3 today", "'plain", "@home", "plain 'quoted'"];
+  const state = normalizeState({ entries: notes.map((note, index) => ({ date: "2026-11-" + String(index + 1).padStart(2, "0"), weight: 80 + index, note })) });
+  for (const unit of ["kg", "lb", "st"]) {
+    const result = resolveImport(readCsv(weighInsCsv(state, unit)), { today: "2026-11-24", timeZone: "UTC" });
+    assert.equal(result.source, "baseline", unit);
+    assert.deepEqual(result.rows.map(row => row.note), notes, unit);
+  }
+  // A note that starts with an apostrophe is written with another in front.
+  const [, row] = parseCsv(weighInsCsv(normalizeState({ entries: [{ date: "2026-11-01", weight: 80, note: "'=)" }] })).slice(1));
+  assert.equal(row[3], "''=)");
+  // An older export, which wrote "'plain" and "'=)" without another apostrophe, imports as it did.
+  const older = "\uFEFFdate,weight_kg,weight,note,average_10d_kg\r\n2026-11-01,80.00,80.0 kg,'plain,80.00\r\n2026-11-02,80.00,80.0 kg,'=1+1,80.00\r\n";
+  assert.deepEqual(resolveImport(readCsv(older), { today: "2026-11-24", timeZone: "UTC" }).rows.map(item => item.note), ["'plain", "=1+1"]);
 });
 
 test("a note with a tab or a line break, as an older log might hold, is cleaned before it is written", () => {
