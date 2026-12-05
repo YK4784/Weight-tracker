@@ -351,6 +351,19 @@ for (const theme of THEMES) {
             expect(await scan(page)).toEqual([]);
           });
         }
+
+        // The avatar's menu, as the app mounts it (see fake-clerk.js), over
+        // the overview.
+        test("the avatar menu", async ({ page, store }) => {
+          store.seed(USER_ID, seededLog(30));
+          await open(page, { theme, width, hash: "#overview" });
+          await expect(page.locator("#overview-view")).toBeVisible();
+          await page.locator("#user-button .cl-userButtonTrigger").click();
+          await expect(page.locator("#user-button .cl-userButtonPopoverCard")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
       });
     }
   });

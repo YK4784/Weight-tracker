@@ -1531,8 +1531,43 @@ function showSignedIn(user) {
   }
   if (mounted === "user") return;
   if (mounted === "sign-in") clerk.unmountSignIn($("sign-in-card"));
-  clerk.mountUserButton($("user-button"), { appearance: { elements: { userButtonAvatarBox: { width: "2rem", height: "2rem" } } } });
+  clerk.mountUserButton($("user-button"), userButtonOptions);
   mounted = "user";
+}
+
+// The avatar's menu. Clerk's own Sign out (and, with several accounts, Sign
+// out of all accounts) would end the session without signOut()'s checks, and
+// the changes that haven't synced would go with the device's copy, so both
+// are hidden and the menu's Sign out is signOut(). The option names are in
+// @clerk/shared's types, which @clerk/clerk-js@6 and @clerk/ui@1 use:
+// UserButtonProps.customMenuItems, and the userButtonPopoverActionButton
+// element's "signOut" and "signOutAll" ids. Clerk drops an item with onClick
+// that hasn't both mountIcon and unmountIcon.
+const userButtonOptions = {
+  appearance: {
+    elements: {
+      userButtonAvatarBox: { width: "2rem", height: "2rem" },
+      userButtonPopoverActionButton__signOut: { display: "none" },
+      userButtonPopoverActionButton__signOutAll: { display: "none" }
+    }
+  },
+  customMenuItems: [{
+    label: "Sign out",
+    onClick: () => signOut(),
+    mountIcon: node => node.replaceChildren(signOutIcon()),
+    unmountIcon: node => node?.replaceChildren()
+  }]
+};
+
+// A door with an arrow leaving it, drawn as icons.svg draws its icons, sized
+// by the box Clerk gives a menu item's icon.
+function signOutIcon() {
+  const icon = svg("svg", {
+    viewBox: "0 0 24 24", width: "100%", height: "100%", fill: "none", stroke: "currentColor",
+    "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", focusable: "false"
+  });
+  icon.append(svg("path", { d: "M9.5 20.5H6A2.5 2.5 0 0 1 3.5 18V6A2.5 2.5 0 0 1 6 3.5h3.5M15.5 16.5 20 12l-4.5-4.5M20 12H9.5" }));
+  return icon;
 }
 
 function showSignedOut() {
@@ -3702,6 +3737,13 @@ $("sign-out").addEventListener("click", signOut);
 $("confirm-sign-out").addEventListener("click", () => {
   $("sign-out-dialog").close();
   finishSignOut();
+});
+// Opened from the avatar's menu, the dialog has no button to give focus back
+// to, as the menu closed behind it, so the avatar gets it. Focus is then
+// still in the closed dialog, or on the page itself.
+$("sign-out-dialog").addEventListener("close", () => {
+  const active = document.activeElement;
+  if (!active || active === document.body || $("sign-out-dialog").contains(active)) $("user-button").querySelector("button")?.focus();
 });
 $("import-choose").addEventListener("click", () => {
   $("import-file").value = "";

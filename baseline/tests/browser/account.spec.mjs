@@ -154,3 +154,146 @@ test.describe("with Clerk's setting", () => {
     await expectClean(page, problems);
   });
 });
+
+// The avatar's menu at the top right: Clerk's own Sign out is hidden, and the
+// menu's Sign out is the app's, which asks first as Settings' does (see
+// userButtonOptions in app.mjs). The fake Clerk builds the menu from the
+// options the app mounts it with, and its own Sign out ends the session
+// without asking, as Clerk's does.
+test.describe("the avatar menu", () => {
+  const trigger = page => page.locator("#user-button .cl-userButtonTrigger");
+  const menu = page => page.locator("#user-button .cl-userButtonPopoverCard");
+  // The items the menu shows, in order: Manage account, then Sign out.
+  const items = page => menu(page).getByRole("button");
+  const clerkSignOut = page => page.locator("#user-button .cl-userButtonPopoverActionButton__signOut");
+  const profileOpens = page => page.evaluate(() => window.__fakeClerkProfileOpened ?? 0);
+  const signedInAs = page => page.evaluate(() => window.Clerk.user?.id ?? null);
+
+  // Three changes waiting to sync, as another tab or a time offline leaves them.
+  const WAITING = ["2026-12-11", "2026-12-12", "2026-12-13"].map((date, index) => ({ id: "waiting-" + index, change: { op: "save-weight", date, weight: 79.9 } }));
+
+  async function openOverview(page) {
+    await page.goto("/#overview");
+    await expect(page.locator("#overview-view")).toBeVisible();
+    await expect.poll(() => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.log.entries.length ?? 0, logCacheKeyFor(USER_ID))).toBe(log.entries.length);
+  }
+
+  async function leaveWaiting(page) {
+    await page.evaluate(([key, userId, changes]) => localStorage.setItem(key, JSON.stringify({ userId, changes })), [outboxKeyFor(USER_ID), USER_ID, WAITING]);
+  }
+
+  async function openMenu(page) {
+    await trigger(page).click();
+    await expect(menu(page)).toBeVisible();
+    await expect(trigger(page)).toHaveAttribute("aria-expanded", "true");
+  }
+
+  test.beforeEach(async ({ store }) => store.seed(USER_ID, log));
+
+  test("has one Sign out, the app's, and Manage account still opens Clerk's profile", async ({ page, problems }) => {
+    await openOverview(page);
+    await openMenu(page);
+    await expect(items(page)).toHaveCount(2);
+    await expect(clerkSignOut(page)).toBeHidden();
+    await items(page).first().click();
+    await expect(menu(page)).toBeHidden();
+    expect(await profileOpens(page)).toBe(1);
+    await expectClean(page, problems);
+  });
+
+  test("with changes waiting, asks first with the same warning as Settings' Sign out, and Cancel keeps everything", async ({ page, problems }) => {
+    await openOverview(page);
+    await leaveWaiting(page);
+    // Settings' Sign out, for its warning.
+    await page.goto("/#settings");
+    await page.locator("#sign-out").click();
+    await expect(page.locator("#sign-out-dialog")).toBeVisible();
+    const warning = await page.locator("#sign-out-warning").textContent();
+    expect(warning).toMatch(/\b3\b/);
+    await page.locator("#sign-out-dialog .button.secondary").click();
+    await expect(page.locator("#sign-out-dialog")).toBeHidden();
+
+    await page.goto("/#overview");
+    await openMenu(page);
+    await items(page).last().click();
+    await expect(menu(page)).toBeHidden();
+    await expect(page.locator("#sign-out-dialog")).toBeVisible();
+    await expect(page.locator("#sign-out-warning")).toHaveText(warning);
+    await expect(page.locator("#sign-out-dialog .button.secondary")).toBeFocused();
+    await page.locator("#sign-out-dialog .button.secondary").click();
+    await expect(page.locator("#sign-out-dialog")).toBeHidden();
+    // The menu closed behind the dialog, so focus goes back to the avatar.
+    await expect(trigger(page)).toBeFocused();
+    await expect(page.locator("#main")).toBeVisible();
+    expect(await signedInAs(page)).toBe(USER_ID);
+    expect(await outbox(page)).toEqual(WAITING);
+    expect(await page.evaluate(key => localStorage.getItem(key), logCacheKeyFor(USER_ID))).not.toBeNull();
+
+    // Confirming signs out, and the device keeps nothing.
+    await openMenu(page);
+    await items(page).last().click();
+    await page.locator("#confirm-sign-out").click();
+    await expect(page.locator("#sign-in")).toBeVisible();
+    expect(await signedInAs(page)).toBeNull();
+    expect(await deviceValues(page)).toEqual([null, null, null, null]);
+    await expectClean(page, problems);
+  });
+
+  test("offline, says it needs a connection, as Settings' Sign out does, and signs nothing out", async ({ page, network, problems }) => {
+    await openOverview(page);
+    await leaveWaiting(page);
+    await network.offline();
+    await page.goto("/#settings");
+    await page.locator("#sign-out").click();
+    await expect(page.locator("#toast-message")).not.toBeEmpty();
+    const notice = await page.locator("#toast-message").textContent();
+    await page.evaluate(() => document.getElementById("toast-message").replaceChildren());
+
+    await page.goto("/#overview");
+    await openMenu(page);
+    await items(page).last().click();
+    await expect(page.locator("#toast-message")).toHaveText(notice);
+    await expect(page.locator("#sign-out-dialog")).toBeHidden();
+    await expect(page.locator("#main")).toBeVisible();
+    expect(await signedInAs(page)).toBe(USER_ID);
+    expect(await outbox(page)).toEqual(WAITING);
+    await expectClean(page, problems);
+  });
+
+  test("with nothing waiting, signs out at once and removes the device's copy", async ({ page, problems }) => {
+    await openOverview(page);
+    expect(await outbox(page)).toEqual([]);
+    await openMenu(page);
+    await items(page).last().click();
+    await expect(page.locator("#sign-in")).toBeVisible();
+    await expect(page.locator("#sign-out-dialog")).toBeHidden();
+    expect(await signedInAs(page)).toBeNull();
+    expect(await deviceValues(page)).toEqual([null, null, null, null]);
+    await expectClean(page, problems);
+  });
+
+  test("works from the keyboard: Enter opens it, Tab reaches Sign out, and Escape gives focus back to the avatar", async ({ page }) => {
+    await openOverview(page);
+    await leaveWaiting(page);
+    await trigger(page).focus();
+    await page.keyboard.press("Enter");
+    await expect(menu(page)).toBeVisible();
+    await expect(items(page).first()).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(items(page).last()).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#sign-out-dialog")).toBeVisible();
+    await expect(page.locator("#sign-out-dialog .button.secondary")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#sign-out-dialog")).toBeHidden();
+    await expect(trigger(page)).toBeFocused();
+    expect(await outbox(page)).toEqual(WAITING);
+
+    // Escape closes the menu itself, and focus goes back to the avatar too.
+    await page.keyboard.press("Enter");
+    await expect(menu(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu(page)).toBeHidden();
+    await expect(trigger(page)).toBeFocused();
+  });
+});
