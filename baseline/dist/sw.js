@@ -16,9 +16,10 @@
 //
 // After the network answers with a page, the worker refreshes the whole copy
 // in the background into a new set, revalidating each file (unchanged ones
-// cost a 304). The new set takes over only once every file is in it, so a
-// refresh that fails part-way leaves the previous set as it was. Sets no page
-// uses any more are then deleted.
+// cost a 304), twice, and keeping the set only if no file changed in between,
+// so a deploy that lands during a refresh can't leave a mix. The new set takes
+// over only once every file is in it, so a refresh that fails part-way leaves
+// the previous set as it was. Sets no page uses any more are then deleted.
 //
 // Requests to /api/, to other sites (Clerk) and anything but GET never go near
 // the cache: the worker leaves them to the browser. The copy of the log shown
@@ -106,11 +107,16 @@ const NETWORK = "network";
 // wait on the cache.
 const sources = new Map();
 
-// Fills the first set. A file that fails leaves no set, and the next load with
-// a connection tries again. A new version takes over at once.
+// Fills the first set, and a new version takes over at once. A file that
+// fails leaves no set. On a first install the worker installs anyway, for
+// reminders, and the next load with a connection tries again. A worker that
+// would replace an earlier one fails to install instead, so the earlier one
+// keeps its copy and the browser tries again on a later load.
 self.addEventListener("install", event => {
   self.skipWaiting();
-  event.waitUntil(refresh());
+  event.waitUntil(refresh().then(name => {
+    if (!name && self.registration.active) throw new Error("No whole copy of this version's files yet.");
+  }));
 });
 
 // Deletes the caches of earlier versions, and starts handling open pages.
@@ -161,12 +167,35 @@ async function fromSet(name, keys) {
 
 const recordKey = clientId => PAGE + encodeURIComponent(clientId);
 
-// Records where a page's files come from: NETWORK or a set's name.
+// Records where a page's files come from: NETWORK or a set's name. Where the
+// cache can't be written, as when storage is full, the record lasts only as
+// long as this worker, and the page still gets its answer.
 async function record(clientId, source) {
   if (!clientId) return;
   sources.set(clientId, source);
-  await (await caches.open(CACHE)).put(recordKey(clientId), new Response(JSON.stringify({ source, at: Date.now() })));
+  try {
+    await (await caches.open(CACHE)).put(recordKey(clientId), new Response(JSON.stringify({ source, at: Date.now() })));
+  } catch { /* Kept in memory only. */ }
 }
+
+// Runs `work` once the work queued before it has settled. Pruning and a page
+// choosing a set and recording it go through here, so a set can't be deleted
+// between being chosen and being recorded.
+let queue = Promise.resolve();
+function exclusive(work) {
+  const run = queue.then(work, work);
+  queue = run.catch(() => {});
+  return run;
+}
+
+// Opens a page from the current set, and records it as that set's, or null
+// without a copy.
+const pageFromCopy = (page, keys) => exclusive(async () => {
+  const name = await currentSet();
+  const copy = await fromSet(name, keys);
+  if (copy) await record(page, name);
+  return copy;
+});
 
 // Where a page's files come from, or null for a page without a record.
 async function sourceOf(clientId) {
@@ -187,37 +216,56 @@ function refresh() {
   return refreshing ??= fillSet().catch(() => null).finally(() => { refreshing = null; });
 }
 
+// Every file in SHELL, revalidated, so the browser's HTTP cache can't hand back
+// an older one (unchanged files cost a 304). Only whole, direct answers: an
+// error page or a redirect fails the lot.
+const fetchShell = () => Promise.all(SHELL.map(async path => {
+  const request = new Request(path, { cache: "no-cache" });
+  const response = await fetch(request);
+  if (response.status !== 200 || response.redirected || response.type !== "basic") throw new Error("Not stored: " + path);
+  return response;
+}));
+
+// Whether two answers have the same body. The first stays readable.
+async function sameBytes(kept, other) {
+  const [a, b] = (await Promise.all([kept.clone().arrayBuffer(), other.arrayBuffer()])).map(buffer => new Uint8Array(buffer));
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
 async function fillSet() {
   const name = SETS + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
   filling.add(name);
   try {
+    // Fetched twice, and kept only if nothing changed in between: a deploy
+    // that lands during the first pass changes a file by the second, so a
+    // set never mixes two deploys.
+    const files = await within(REFRESH_TIMEOUT, (async () => {
+      const first = await fetchShell();
+      const second = await fetchShell();
+      for (let i = 0; i < SHELL.length; i++) if (!await sameBytes(first[i], second[i])) throw new Error("Changed while stored: " + SHELL[i]);
+      return first;
+    })());
     const set = await caches.open(name);
-    // Revalidated, so the browser's HTTP cache can't hand back an older file.
-    await within(REFRESH_TIMEOUT, Promise.all(SHELL.map(async path => {
-      const request = new Request(path, { cache: "no-cache" });
-      const response = await fetch(request);
-      // Only a whole, direct answer: not an error page or a redirect.
-      if (response.status !== 200 || response.redirected || response.type !== "basic") throw new Error("Not stored: " + path);
-      await set.put(new URL(path, self.location).href, response);
-    })));
+    for (let i = 0; i < SHELL.length; i++) await set.put(new URL(SHELL[i], self.location).href, files[i]);
+    // Current before it leaves `filling`, so prune never sees it as neither.
+    await (await caches.open(CACHE)).put(CURRENT, new Response(name));
   } catch (error) {
     await caches.delete(name);
     throw error;
   } finally {
     filling.delete(name);
   }
-  await (await caches.open(CACHE)).put(CURRENT, new Response(name));
   await prune();
   return name;
 }
 
 // Forgets the records of pages that have closed, and deletes every set that
-// isn't the current one or in use by an open page.
-async function prune() {
+// isn't the current one, being filled or in use by an open page.
+const prune = () => exclusive(async () => {
+  const names = await caches.keys();
   const open = new Set((await self.clients.matchAll({ type: "all", includeUncontrolled: true })).map(client => client.id));
   const records = await caches.open(CACHE);
-  const current = await records.match(CURRENT);
-  const keep = new Set([...filling, current && await current.text()]);
+  const keep = new Set();
   for (const request of await records.keys()) {
     const key = typeof request === "string" ? request : request.url;
     if (!key.startsWith(PAGE)) continue;
@@ -231,8 +279,16 @@ async function prune() {
     sources.delete(clientId);
     await records.delete(key);
   }
-  for (const name of await caches.keys()) if (name.startsWith(SETS) && !keep.has(name)) await caches.delete(name);
-}
+  for (const name of names) {
+    if (!name.startsWith(SETS) || keep.has(name)) continue;
+    // A set still being filled is left. One that has finished was made
+    // current first, so reading the current set after this check finds it.
+    if (filling.has(name)) continue;
+    const current = await records.match(CURRENT);
+    if (current && name === await current.text()) continue;
+    await caches.delete(name);
+  }
+});
 
 self.addEventListener("fetch", event => {
   const keys = keysFor(event.request);
@@ -248,12 +304,8 @@ async function openPage(event, keys) {
   const page = event.resultingClientId;
   // start.js asks for the copy straight away when the app didn't start.
   if (new URL(request.url).searchParams.has(RECOVER)) {
-    const name = await currentSet();
-    const copy = await fromSet(name, keys);
-    if (copy) {
-      await record(page, name);
-      return copy;
-    }
+    const copy = await pageFromCopy(page, keys);
+    if (copy) return copy;
   }
   const network = fetch(request);
   // Once the network has answered with the page, even after the copy was
@@ -265,12 +317,8 @@ async function openPage(event, keys) {
     await record(page, NETWORK);
     return answer;
   }
-  const name = await currentSet();
-  const copy = await fromSet(name, keys);
-  if (copy) {
-    await record(page, name);
-    return copy;
-  }
+  const copy = await pageFromCopy(page, keys);
+  if (copy) return copy;
   await record(page, NETWORK);
   if (answer) return answer;
   try { return await network; } catch { return Response.error(); }

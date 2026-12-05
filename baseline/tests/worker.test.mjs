@@ -46,7 +46,7 @@ const at = path => new URL(path, ORIGIN + "/").href;
 const CACHE = /^const CACHE = "([^"]+)";$/m.exec(source)[1];
 const offline = () => Promise.reject(new TypeError("Failed to fetch"));
 
-function startWorker({ network = offline, windows = [], clients = () => [], navigator = undefined, showNotification = null, stores = new Map(), now = () => Date.now() } = {}) {
+function startWorker({ network = offline, windows = [], clients = () => [], navigator = undefined, showNotification = null, stores = new Map(), now = () => Date.now(), active = null, failWrites = false } = {}) {
   const listeners = {};
   const claimed = [];
   const opened = [];
@@ -54,7 +54,10 @@ function startWorker({ network = offline, windows = [], clients = () => [], navi
   const keyOf = key => new URL(typeof key === "string" ? key : key.url).href;
   class FakeCache {
     constructor() { this.entries = new Map(); }
-    async put(key, response) { this.entries.set(keyOf(key), response); }
+    async put(key, response) {
+      if (failWrites) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      this.entries.set(keyOf(key), response);
+    }
     async match(key) { return this.entries.get(keyOf(key))?.clone(); }
     async keys() { return [...this.entries.keys()].map(url => new Request(url)); }
     async delete(key) { return this.entries.delete(keyOf(key)); }
@@ -81,6 +84,7 @@ function startWorker({ network = offline, windows = [], clients = () => [], navi
       location: new URL(ORIGIN + "/sw.js"),
       registration: {
         scope: ORIGIN + "/",
+        active,
         async showNotification(title, options) {
           if (showNotification) await showNotification(title, options);
           shown.push({ title, ...options });
@@ -171,6 +175,41 @@ test("installing with a file that fails or hangs leaves no copy at all, rather t
   const hanging = startWorker({ network: request => pathOf(request) === "chart.mjs" ? new Promise(() => {}) : serve(deploy("A"))(request) });
   await dispatch(hanging, "install");
   assert.deepEqual(setsOf(hanging), []);
+});
+
+test("a worker replacing an earlier one doesn't install without a whole copy, so the earlier one keeps its own", async () => {
+  const partial = deploy("B");
+  delete partial["model.mjs"];
+  const replacing = startWorker({ network: serve(partial), active: {} });
+  await assert.rejects(dispatch(replacing, "install"), /No whole copy/);
+  assert.deepEqual(setsOf(replacing), []);
+  const whole = startWorker({ network: serve(deploy("B")), active: {} });
+  await dispatch(whole, "install");
+  assert.equal(setsOf(whole).length, 1);
+});
+
+test("a deploy that lands while the copy is refreshed leaves no set mixing the two", async () => {
+  // Deploy B goes live after the first ten files of the refresh.
+  let served = 0;
+  const worker = startWorker({ network: request => serve(++served > 10 ? deploy("B") : deploy("A"))(request) });
+  await dispatch(worker, "install");
+  assert.deepEqual(setsOf(worker), []);
+  // The next refresh, all of it after the deploy, is kept.
+  assert.equal(await page(worker, "./", "page-1"), "B ./");
+  assert.deepEqual(await deployOf(worker.stores.get(await currentName(worker))), new Set(["B"]));
+});
+
+test("where the cache can't be written, pages still get their answers, and keep their source while the worker runs", async () => {
+  let online = true;
+  const stores = new Map();
+  const network = request => online ? serve(deploy(request.mode === "navigate" ? "B" : "A"))(request) : offline();
+  await dispatch(startWorker({ network: serve(deploy("A")), stores }), "install");
+  const worker = startWorker({ network, stores, failWrites: true });
+  assert.equal(await page(worker, "./", "page-new"), "B ./");
+  online = false;
+  assert.equal(await page(worker, "./", "page-old"), "A ./");
+  assert.equal(await text(worker, "app.mjs", "page-old"), "A app.mjs");
+  assert.equal((await file(worker, "app.mjs", "page-new")).response.type, "error");
 });
 
 test("a refresh with one failing file leaves the copy exactly as it was, and the next whole one replaces it as a whole", async () => {
