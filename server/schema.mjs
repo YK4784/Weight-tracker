@@ -138,10 +138,10 @@ export const schema = [
     created_at timestamptz NOT NULL DEFAULT now()
   )`),
   createIndex("push_subscriptions_user_id", "push_subscriptions", "user_id"),
-  // How many reminder runs in a row the push service has turned the device
-  // down for good with 400 or 403, and when the first of them was (see
+  // How many times the push service has turned the device down for good with
+  // 400 or 403 since its last delivery, and when the first of them was (see
   // REFUSED in reminders.mjs). A delivery, or the device turning reminders on
-  // again, sets them back to 0 and null.
+  // again, sets them back to 0 and null; other failures leave them as they are.
   addColumns("push_subscriptions",
     "failed_count integer NOT NULL DEFAULT 0 CHECK (failed_count >= 0)",
     "failed_since timestamptz"),

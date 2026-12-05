@@ -566,9 +566,12 @@ test("requests run as the app's role, and the schema and the reminder job as the
   await store.run("user_1", parseOp({ op: "save-weight", date: "2026-11-22", weight: 80 }, NOW));
   await store.reminderAccounts();
   await store.claimReminders([{ userId: "user_1", day: "2026-11-22" }]);
+  await store.releaseReminders([{ userId: "user_1", day: "2026-11-22", previous: null }]);
+  await store.recordDeliveries({ delivered: [], refused: [{ endpoint: "https://fcm.googleapis.com/1", enrolledAt: "2026-11-01 00:00:00+00" }], forgetAfter: { refusals: 3, days: 7 } });
   await store.removeDevices(["https://fcm.googleapis.com/1"]);
   assert.deepEqual(ran.map(([role, what]) => [role, what.split(";")[0]]), [
-    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"], ["owner", "DELETE FROM"]
+    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"],
+    ["owner", "UPDATE profiles"], ["owner", "UPDATE push_subscriptions"], ["owner", "UPDATE profiles"]
   ]);
 });
 

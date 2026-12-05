@@ -49,23 +49,15 @@ export function dueReminders(accounts, now) {
 // Statuses with which a push service turns a device down for good, other than
 // 404 and 410 (the subscription has ended, so the device goes at once): 400
 // for a malformed or expired subscription, 403 for one bound to another VAPID
-// key. A device is forgotten only once it has been turned down like this on
-// REFUSALS_TO_FORGET runs, over at least DAYS_TO_FORGET days, without a
+// key. A device is forgotten only once it has been turned down like this
+// REFUSALS_TO_FORGET times, over at least DAYS_TO_FORGET days, without a
 // delivery in between, so a day's misconfiguration can't wipe every device.
-// Anything else (401, 413, 429, 5xx, a timeout or a network error) is the
-// server's or the network's fault, not the device's, and never counts.
+// The store decides from the count it holds (see recordDeliveries in
+// store.mjs), never from what this run read before sending. Anything else
+// (401, 413, 429, 5xx, a timeout or a network error) is the server's or the
+// network's fault, not the device's, and neither counts nor resets the count.
 export const REFUSED = [400, 403];
-export const REFUSALS_TO_FORGET = 3;
-export const DAYS_TO_FORGET = 7;
-
-// Whether a device turned down again at `now` has been turned down long
-// enough to forget. `failedCount` is its refusals so far, and `failedSince`
-// the time of the first of them in ms, or null.
-export function refusedForGood(device, now) {
-  const count = (device.failedCount ?? 0) + 1;
-  const since = device.failedSince ?? now.getTime();
-  return count >= REFUSALS_TO_FORGET && now.getTime() - since >= DAYS_TO_FORGET * 86_400_000;
-}
+export const FORGET_AFTER = { refusals: 3, days: 7 };
 
 // One run: claims the accounts that are due (see store.claimReminders), sends
 // to their devices with `send` (see createPusher in push.mjs) and forgets
@@ -93,29 +85,26 @@ export async function sendReminders({ store, send, now = new Date() }) {
     if (status >= 200 && status < 300) {
       summary.sent++;
       reached.add(device.userId);
-      if (device.failedCount > 0) delivered.push(device.endpoint);
+      delivered.push(device.endpoint);
     } else if (status === 404 || status === 410) gone.push(device.endpoint);
     else {
       summary.failed++;
-      if (REFUSED.includes(status)) {
-        if (refusedForGood(device, now)) {
-          gone.push(device.endpoint);
-          summary.dropped++;
-        } else refused.push(device.endpoint);
-      }
+      if (REFUSED.includes(status)) refused.push({ endpoint: device.endpoint, enrolledAt: device.enrolledAt });
       // The push service's status, or the kind of error, never the device's endpoint.
       console.error("A reminder couldn't be sent: " + (status ?? describeError(result.reason)));
     }
   });
-  const release = [];
+  // Counted first, so a run that claims a released account sees the counts.
+  if (delivered.length || refused.length) summary.dropped = await store.recordDeliveries({ delivered, refused, now, forgetAfter: FORGET_AFTER });
+  const release = new Map();
   for (const device of devices) {
-    if (reached.has(device.userId) || release.some(item => item.userId === device.userId)) continue;
-    release.push({ userId: device.userId, day: dueBy.get(device.userId).day, previous: device.previous ?? null });
+    if (!reached.has(device.userId) && !release.has(device.userId)) {
+      release.set(device.userId, { userId: device.userId, day: dueBy.get(device.userId).day, previous: device.previous ?? null });
+    }
   }
-  summary.retry = release.length;
-  summary.gone = gone.length - summary.dropped;
-  if (release.length) await store.releaseReminders(release);
-  if (delivered.length || refused.length) await store.recordDeliveries({ delivered, refused, now });
+  summary.retry = release.size;
+  if (release.size) await store.releaseReminders([...release.values()]);
+  summary.gone = gone.length;
   if (gone.length) await store.removeDevices(gone);
   return summary;
 }

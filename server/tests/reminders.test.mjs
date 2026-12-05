@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CATCH_UP_HOURS, DAYS_TO_FORGET, MESSAGE, REFUSALS_TO_FORGET, dueReminders, isScheduleRun, localTime, refusedForGood, sendReminders } from "../reminders.mjs";
+import { CATCH_UP_HOURS, FORGET_AFTER, MESSAGE, REFUSED, dueReminders, isScheduleRun, localTime, sendReminders } from "../reminders.mjs";
 
 const at = iso => new Date(iso);
 const account = (hour, timeZone, remindedOn = null, userId = "user_1") => ({ userId, hour, timeZone, remindedOn });
@@ -44,10 +44,11 @@ test("only Vercel's schedule runs are accepted", () => {
 // Keeps its accounts and devices as the real store does, so runs can follow
 // one another: claiming sets remindedOn and hands back the earlier one,
 // releasing puts it back only while it's still the claimed day, and refusals
-// are counted on each device.
+// are counted on each device, which is forgotten as forgetAfter says (the
+// real store's SQL for that is tested in rls.test.mjs).
 function fakeStore(accounts, devices) {
   const calls = { claimed: null, removed: null, released: null, recorded: null };
-  devices = devices.map(device => ({ failedCount: 0, failedSince: null, ...device }));
+  devices = devices.map(device => ({ failedCount: 0, failedSince: null, enrolledAt: "enrolled", ...device }));
   return {
     calls,
     accounts,
@@ -71,12 +72,18 @@ function fakeStore(accounts, devices) {
         if (held?.remindedOn === item.day) held.remindedOn = item.previous;
       }
     },
-    recordDeliveries: async ({ delivered, refused, now }) => {
-      calls.recorded = { delivered, refused };
+    recordDeliveries: async ({ delivered, refused, now, forgetAfter }) => {
+      calls.recorded = { delivered, refused, forgetAfter };
       for (const device of devices) {
         if (delivered.includes(device.endpoint)) Object.assign(device, { failedCount: 0, failedSince: null });
-        if (refused.includes(device.endpoint)) Object.assign(device, { failedCount: device.failedCount + 1, failedSince: device.failedSince ?? now.getTime() });
+        if (refused.some(item => item.endpoint === device.endpoint && item.enrolledAt === device.enrolledAt)) {
+          Object.assign(device, { failedCount: device.failedCount + 1, failedSince: device.failedSince ?? now.getTime() });
+        }
       }
+      const worn = devices.filter(device => refused.some(item => item.endpoint === device.endpoint) &&
+        device.failedCount >= forgetAfter.refusals && now.getTime() - device.failedSince >= forgetAfter.days * 86_400_000);
+      devices.splice(0, devices.length, ...devices.filter(device => !worn.includes(device)));
+      return worn.length;
     },
     removeDevices: async endpoints => {
       calls.removed = endpoints;
@@ -121,7 +128,8 @@ test("a run sends to each device of the accounts it claims, and forgets ended su
   assert.deepEqual(summary, { due: 2, sent: 1, gone: 2, failed: 1, retry: 1, dropped: 0 });
   assert.deepEqual(store.calls.removed, ["https://web.push.apple.com/2", "https://fcm.googleapis.com/3"]);
   assert.deepEqual(store.calls.released, [{ userId: "b", day: "2026-11-22", previous: null }], "no device of b's took it, so b is tried again");
-  assert.equal(store.calls.recorded, null, "neither 404, 410 nor 500 counts as a refusal");
+  assert.deepEqual(store.calls.recorded.delivered, ["https://fcm.googleapis.com/1"]);
+  assert.deepEqual(store.calls.recorded.refused, [], "neither 404, 410 nor 500 counts as a refusal");
 });
 
 test("a run with nobody due claims nothing, and a send that throws counts as failed", async () => {
@@ -173,7 +181,7 @@ test("an account no device took the reminder from is released, and the next run 
   assert.deepEqual(first.summary, { due: 1, sent: 0, gone: 0, failed: 3, retry: 1, dropped: 0 });
   assert.deepEqual(store.calls.released, [{ userId: "a", day: "2026-11-22", previous: "2026-11-21" }]);
   assert.equal(store.accounts[0].remindedOn, "2026-11-21", "back to its earlier value");
-  assert.equal(store.calls.recorded, null, "429, 5xx and errors never count toward forgetting a device");
+  assert.equal(store.calls.recorded, null, "429, 5xx and errors neither count toward forgetting a device nor reset the count");
   assert.equal(store.devices.length, 3);
   const sent = [];
   const second = await sendReminders({ store, now: at("2026-11-22T09:05:00Z"), send: async device => { sent.push(device.endpoint); return 201; } });
@@ -206,18 +214,9 @@ test("a release never undoes a claim made after it", async () => {
   assert.equal(store.accounts[0].remindedOn, "2026-11-23");
 });
 
-test("a device is forgotten after 3 refusals over 7 days, and a delivery starts its count again", () => {
-  const day = 86_400_000;
-  const now = at("2026-11-22T08:05:00Z");
-  const since = days => now.getTime() - days * day;
-  assert.equal(REFUSALS_TO_FORGET, 3);
-  assert.equal(DAYS_TO_FORGET, 7);
-  assert.equal(refusedForGood({ failedCount: 2, failedSince: since(7) }, now), true, "the third, 7 days after the first");
-  assert.equal(refusedForGood({ failedCount: 5, failedSince: since(30) }, now), true);
-  assert.equal(refusedForGood({ failedCount: 1, failedSince: since(10) }, now), false, "only the second");
-  assert.equal(refusedForGood({ failedCount: 2, failedSince: since(7) + 1000 }, now), false, "3, but not quite 7 days");
-  assert.equal(refusedForGood({ failedCount: 2, failedSince: since(1) }, now), false, "3 in a day");
-  assert.equal(refusedForGood({ failedCount: 0, failedSince: null }, now), false, "the first");
+test("a device is forgotten after 3 refusals over 7 days, and only 400 and 403 are refusals", () => {
+  assert.deepEqual(FORGET_AFTER, { refusals: 3, days: 7 });
+  assert.deepEqual(REFUSED, [400, 403]);
 });
 
 test("400 and 403 count toward forgetting a device, and nothing else does", async () => {
@@ -231,7 +230,7 @@ test("400 and 403 count toward forgetting a device, and nothing else does", asyn
   };
   const { summary, lines } = await quietly({ store, send, now: at("2026-11-22T08:05:00Z") });
   assert.deepEqual(summary, { due: 1, sent: 0, gone: 0, failed: 8, retry: 1, dropped: 0 });
-  assert.deepEqual(store.calls.recorded, { delivered: [], refused: endpoints.slice(0, 2) });
+  assert.deepEqual(store.calls.recorded, { delivered: [], refused: endpoints.slice(0, 2).map(endpoint => ({ endpoint, enrolledAt: "enrolled" })), forgetAfter: FORGET_AFTER });
   assert.deepEqual(store.devices.map(device => device.failedCount), [1, 1, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(lines.slice(0, 2), ["A reminder couldn't be sent: 400", "A reminder couldn't be sent: 403"], "the status only");
 });
@@ -254,14 +253,25 @@ test("a device turned down for a week is forgotten, and reminders go off when it
   assert.equal(store.devices.length, 3, "3 refusals inside 7 days keep the device");
   const { summary } = await run(7);
   assert.deepEqual(summary, { due: 2, sent: 1, gone: 0, failed: 2, retry: 1, dropped: 2 });
-  assert.deepEqual(store.calls.removed, ["https://fcm.googleapis.com/a1", "https://fcm.googleapis.com/b1"], "through removeDevices, which turns off reminders for b");
+  assert.equal(store.calls.removed, null, "forgotten by recordDeliveries, which also turns off reminders for b (see rls.test.mjs)");
   assert.deepEqual(store.devices.map(device => device.endpoint.split("/").at(-1)), ["a2"]);
 
   // A delivery in between starts the count again.
   const reset = fakeStore([account(8, "UTC", null, "c")], [{ userId: "c", endpoint: "https://fcm.googleapis.com/c1", failedCount: 2, failedSince: start - 10 * day }]);
   await sendReminders({ store: reset, now: new Date(start), send: async () => 201 });
-  assert.deepEqual(reset.calls.recorded, { delivered: ["https://fcm.googleapis.com/c1"], refused: [] });
+  assert.deepEqual(reset.calls.recorded, { delivered: ["https://fcm.googleapis.com/c1"], refused: [], forgetAfter: FORGET_AFTER });
   assert.deepEqual([reset.devices[0].failedCount, reset.devices[0].failedSince], [0, null]);
   await quietly({ store: reset, now: new Date(start + 8 * day), send: async () => 400 });
   assert.equal(reset.devices.length, 1, "one refusal after the delivery isn't enough");
+});
+
+test("refusals are recorded before an account is released, so a run that claims it next sees them", async () => {
+  const order = [];
+  const store = fakeStore([account(8, "UTC", null, "a")], [{ userId: "a", endpoint: "https://fcm.googleapis.com/1" }]);
+  const record = store.recordDeliveries;
+  const release = store.releaseReminders;
+  store.recordDeliveries = async options => { order.push("record"); return record(options); };
+  store.releaseReminders = async items => { order.push("release"); return release(items); };
+  await quietly({ store, now: at("2026-11-22T08:05:00Z"), send: async () => 400 });
+  assert.deepEqual(order, ["record", "release"]);
 });

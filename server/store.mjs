@@ -66,6 +66,19 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     sql`DELETE FROM past_goals WHERE user_id = ${userId}`
   ];
 
+  // Forgets, as the owner, the devices that `which`, a condition on
+  // push_subscriptions with `params`, picks. An account it leaves without a
+  // device has reminders turned off, first, while its devices are still there
+  // to find; no other account's reminder changes. The DELETE's rows, last,
+  // are the devices forgotten.
+  const forgetDevices = (which, params) => [
+    owner.query(`UPDATE profiles p SET reminder_hour = NULL, updated_at = now()
+        WHERE p.reminder_hour IS NOT NULL
+          AND EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id AND (${which}))
+          AND NOT EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id AND NOT (${which}))`, params),
+    owner.query(`DELETE FROM push_subscriptions s WHERE ${which} RETURNING endpoint`, params)
+  ];
+
   function writes(userId, change) {
     switch (change?.op) {
       case undefined:
@@ -430,8 +443,8 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     // weigh-in on it, and returns the devices of the accounts it claimed. It
     // is one statement, so overlapping runs can't both claim an account. Each
     // device comes with its account's earlier reminded_on (`previous`), for
-    // releaseReminders, and its refusals so far (`failedCount`, and
-    // `failedSince` in ms or null; see REFUSED in reminders.mjs).
+    // releaseReminders, and when it turned reminders on (`enrolledAt`), for
+    // recordDeliveries.
     async claimReminders(due) {
       await ensureSchema();
       const [rows] = await owner.transaction([owner`
@@ -445,7 +458,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           RETURNING p.user_id, earlier.reminded_on AS previous
         )
         SELECT s.user_id AS "userId", s.endpoint, s.p256dh, s.auth, to_char(claimed.previous, 'YYYY-MM-DD') AS previous,
-               s.failed_count AS "failedCount", (extract(epoch FROM s.failed_since) * 1000)::float8 AS "failedSince"
+               s.created_at::text AS "enrolledAt"
         FROM push_subscriptions s JOIN claimed USING (user_id)`]);
       return rows;
     },
@@ -464,26 +477,33 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     },
 
     // Keeps count of the devices a push service turned down (see REFUSED in
-    // reminders.mjs): each of `refused` gets one more refusal, from `now` if
-    // it's the first, and each of `delivered` starts again from none.
-    async recordDeliveries({ delivered = [], refused = [], now = new Date() }) {
+    // reminders.mjs): each of `delivered` (endpoints) starts again from none,
+    // and each of `refused` ({ endpoint, enrolledAt }, as claimReminders gave
+    // them) gets one more refusal, from `now` if it's the first. A device that
+    // turned reminders on again since it was claimed starts afresh, so it
+    // isn't counted. Then forgets each refused device whose stored count has
+    // reached `forgetAfter.refusals` over at least `forgetAfter.days`, turning
+    // reminders off for an account that leaves without a device. Returns how
+    // many it forgot.
+    async recordDeliveries({ delivered = [], refused = [], now = new Date(), forgetAfter }) {
       await ensureSchema();
-      await owner.transaction([
+      const endpoints = refused.map(item => item.endpoint);
+      const results = await owner.transaction([
         owner`UPDATE push_subscriptions SET failed_count = 0, failed_since = NULL WHERE endpoint = ANY(${delivered}::text[]) AND failed_count > 0`,
-        owner`UPDATE push_subscriptions SET failed_count = failed_count + 1, failed_since = COALESCE(failed_since, ${now.toISOString()}::timestamptz)
-            WHERE endpoint = ANY(${refused}::text[])`
+        owner`UPDATE push_subscriptions s SET failed_count = s.failed_count + 1, failed_since = COALESCE(s.failed_since, ${now.toISOString()}::timestamptz)
+            FROM unnest(${endpoints}::text[], ${refused.map(item => item.enrolledAt)}::timestamptz[]) AS r(endpoint, enrolled_at)
+            WHERE s.endpoint = r.endpoint AND s.created_at = r.enrolled_at`,
+        ...forgetDevices("s.endpoint = ANY($1::text[]) AND s.failed_count >= $2::int AND s.failed_since <= $3::timestamptz - make_interval(days => $4::int)",
+          [endpoints, forgetAfter.refusals, now.toISOString(), forgetAfter.days])
       ]);
+      return results.at(-1).length;
     },
 
-    // Forgets devices whose subscription has ended or that keep being turned
-    // down, and turns reminders off for accounts left without a device.
+    // Forgets devices whose subscription has ended (`endpoints`), turning
+    // reminders off for an account that leaves without a device.
     async removeDevices(endpoints) {
       await ensureSchema();
-      await owner.transaction([
-        owner`DELETE FROM push_subscriptions WHERE endpoint = ANY(${endpoints}::text[])`,
-        owner`UPDATE profiles p SET reminder_hour = NULL, updated_at = now()
-            WHERE reminder_hour IS NOT NULL AND NOT EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id)`
-      ]);
+      await owner.transaction(forgetDevices("s.endpoint = ANY($1::text[])", [endpoints]));
     }
   };
 }
