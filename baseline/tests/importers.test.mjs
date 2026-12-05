@@ -217,6 +217,13 @@ test("in a comma file, a quoted weight with a decimal comma reads as a spreadshe
   assert.deepEqual(rowsOf(resolve(readCsv("Date\tWeight (kg)\n2026-01-05\t84,25\n"))), [["2026-01-05", 84.25, null]]);
 });
 
+test("a comma file chosen with a semicolon file keeps its own rule for decimal commas", async () => {
+  const files = [new File(['Date,Weight (kg)\n2026-01-05,"1,234"\n2026-01-06,"84,5"\n'], "a.csv"), new File(["Date;Weight (kg)\n2026-01-07;84,5\n2026-01-08;\"1,234\"\n"], "b.csv")];
+  const result = resolve(await readImportFiles(files));
+  assert.deepEqual(result.rejected.map(row => [row.place, row.reason]), [["a.csv, row 2", "Weight not recognized"]]);
+  assert.deepEqual(rowsOf(result), [["2026-01-06", 84.5, null], ["2026-01-07", 84.5, null], ["2026-01-08", 1.23, null]]);
+});
+
 test("rows with only empty fields, as Excel writes at the end of a file, are left out, and rows keep the file's numbers", () => {
   const result = resolve(readCsv("Date,Weight (kg)\r\n2026-01-05,84.5\r\n,\r\n,\r\n"));
   assert.deepEqual(rowsOf(result), [["2026-01-05", 84.5, null]]);
@@ -248,6 +255,17 @@ test("with several files, each file's own order says which of a day's readings c
   const sameDay = () => csv("b.csv", "Date,Weight (kg)\n2026-02-05,84.1\n2026-02-04,84.3\n2026-02-04,84.2\n");
   for (const files of [[january(), sameDay()], [sameDay(), january()]]) {
     assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-04"), ["2026-02-04", 84.2, null]);
+  }
+  // Files with the same dates go by name, and only the same name falls back to the order chosen.
+  const named = (name, weight) => csv(name, "Date,Weight (kg)\n2026-03-01," + weight + "\n");
+  for (const files of [[named("a.csv", 80), named("b.csv", 90)], [named("b.csv", 90), named("a.csv", 80)]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))), [["2026-03-01", 80, null]]);
+  }
+  // Two files that start on the same day: the one that ends earlier comes first.
+  const short = () => csv("z.csv", "Date,Weight (kg)\n2026-03-01,80\n");
+  const long = () => csv("a.csv", "Date,Weight (kg)\n2026-03-01,90\n2026-03-02,89\n");
+  for (const files of [[short(), long()], [long(), short()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files)))[0], ["2026-03-01", 80, null]);
   }
   // Readings with times are still compared by their times.
   const morning = () => csv("m.csv", "Date,Time,Weight (kg)\n2026-02-01,07:00,84.0\n");

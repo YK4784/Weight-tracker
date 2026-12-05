@@ -853,8 +853,9 @@ function calendarDate(date, order, today, timeZone) {
 
 // A weight as written: a number, with a decimal comma where the file allows
 // one (`decimalComma` true), or a comma followed by one or two digits where
-// only that is one ("short": "84,5" but not "1,234"), and perhaps its unit: "84.5", "84.5 kg", "186.3 lbs", or stones and
-// pounds: "13 st 2", "13st 2.5lb", "13 st". Returns { amount, unit } with
+// only that is one ("short": "84,5" but not "1,234"), and perhaps its unit:
+// "84.5", "84.5 kg", "186.3 lbs", or stones and pounds: "13 st 2",
+// "13st 2.5lb", "13 st". Returns { amount, unit } with
 // stones in pounds, unit null when none is written, or null if it isn't one.
 export function readWeight(value, decimalComma = false) {
   if (typeof value === "number") return Number.isFinite(value) ? { amount: value, unit: null } : null;
@@ -992,9 +993,10 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
     else Object.assign(span, { last: reading.date, min: reading.date < span.min ? reading.date : span.min, max: reading.date > span.max ? reading.date : span.max });
   }
   const names = file.names ?? [];
+  const byName = (a, b) => a < b ? -1 : a > b ? 1 : 0; // The same in every language.
   const fileOrder = [...spans.keys()].sort((a, b) => {
     const [one, two] = [spans.get(a), spans.get(b)];
-    return one.min.localeCompare(two.min) || one.max.localeCompare(two.max) || (names[a] ?? "").localeCompare(names[b] ?? "") || a - b;
+    return one.min.localeCompare(two.min) || one.max.localeCompare(two.max) || byName(names[a] ?? "", names[b] ?? "") || a - b;
   });
   const rank = new Map(fileOrder.map((index, position) => [index, position]));
   const earlier = (a, b) => {
