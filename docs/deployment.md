@@ -267,7 +267,7 @@ The app treats a 429 as a failure that may pass, never as a refusal. A change wa
 ## Logs
 
 The server's log lines in Vercel never hold a weight, a note, an email address, a user ID or a push endpoint:
-- An error is logged by `logError` in `server/log.mjs` as `[a1b2c3d4] POST /api/log save-weight failed: NeonDbError 23514`: a short request ID, what failed, the error's kind and its code. That's a Postgres SQLSTATE or a Node.js code, never the message, which for a database error can include the row being saved. A problem with the setup, such as a missing environment variable, is a `SetupError` with a code that says which, such as `NO_DATABASE_URL` or `NO_VAPID_PRIVATE_KEY`.
+- An error is logged by `logError` in `server/log.mjs` as `[a1b2c3d4] POST /api/log save-weight failed: NeonDbError 23514`: a short request ID, what failed, the error's kind and its code. That's a Postgres SQLSTATE or a Node.js code, never the message, which for a database error can include the row being saved. A problem with the setup, such as a missing environment variable, is a `SetupError` with a code that says which, such as `NO_DATABASE_URL` or `NO_VAPID_PRIVATE_KEY`. A database error caused by the change's own data, a SQLSTATE in class 22 or a `23502` or `23514`, is logged the same way and answers 422, so the app drops the change rather than sending it again. Every other error answers 500, including a deadlock (`40P01`), a serialization failure (`40001`) and a lost connection, which the app tries again.
 - The hourly reminder run logs its counts, and a reminder that couldn't be sent logs the push service's status or the error's kind.
 - `/api/csp-report` logs a report's directive and blocked host.
 

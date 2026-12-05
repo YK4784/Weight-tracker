@@ -64,6 +64,57 @@ test("database failures become a 500 without leaking details", async () => {
   }
 });
 
+// A store whose every run throws a database error with the SQLSTATE `code`,
+// and a message carrying the values being saved, as a Postgres error does.
+const failingStore = code => ({
+  run: async () => {
+    const error = new Error("date/time field value out of range: \"0000-06-01\" Failing row contains (user_1, 80.5, secret note)");
+    error.name = "DatabaseError";
+    if (code !== undefined) error.code = code;
+    throw error;
+  }
+});
+
+// Runs `run` with console.error captured, and returns what it logged.
+async function capturingErrors(run) {
+  const original = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(" "));
+  try { await run(); } finally { console.error = original; }
+  return lines;
+}
+
+test("a change the database turns down for its data answers 422, and the log names only the kind of error and its code", async () => {
+  for (const code of ["22008", "22003", "22P02", "23502", "23514"]) {
+    const { send } = setup({ store: failingStore(code) });
+    let response;
+    const lines = await capturingErrors(async () => { response = await send("POST", { op: "save-weight", date: "2026-11-22", weight: 80.5 }); });
+    assert.equal(response.status, 422, code);
+    assert.deepEqual(await response.json(), { error: "That change isn't valid." });
+    assert.equal(lines.length, 1, code);
+    assert.match(lines[0], new RegExp("^\\[[0-9a-f]{8}\\] POST /api/log save-weight failed: DatabaseError " + code + "$"), code);
+  }
+});
+
+test("a failure that may pass on a retry still answers 500", async () => {
+  for (const code of ["40P01", "40001", "08006", "23505", "57P01", "ECONNRESET", undefined]) {
+    const { send } = setup({ store: failingStore(code) });
+    let response;
+    const lines = await capturingErrors(async () => { response = await send("POST", { op: "save-weight", date: "2026-11-22", weight: 80.5 }); });
+    assert.equal(response.status, 500, String(code));
+    assert.doesNotMatch(lines.join("\n"), /0000|80\.5|secret|Failing/, String(code));
+  }
+});
+
+test("a weigh-in in year 0000, which Postgres can't store, answers 400 before the database", async () => {
+  const { calls, send } = setup();
+  for (const date of ["0000-06-01", "0000-01-01", "0000-12-31"]) {
+    assert.equal((await send("POST", { op: "save-weight", date, weight: 80 })).status, 400, date);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await send("POST", { op: "save-weight", date: "0001-01-01", weight: 80 })).status, 200);
+});
+
 test("weights and heights must be in range, and weights are kept to 0.01 kg and heights to 0.1 cm", () => {
   assert.deepEqual(parseOp({ op: "save-weight", date: "2026-11-01", weight: 0.1 }, NOW), { op: "save-weight", date: "2026-11-01", weight: 0.1 });
   assert.deepEqual(parseOp({ op: "update-weight", date: "2026-11-01", weight: 2000 }, NOW), { op: "update-weight", date: "2026-11-01", weight: 2000 });
@@ -553,7 +604,8 @@ test("a database error's message and detail never reach the log, nor the user or
   } finally {
     Object.assign(console, saved);
   }
-  assert.equal(response.status, 500);
+  // A check violation is the data's fault, so it answers 422 (see badData in api.mjs).
+  assert.equal(response.status, 422);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^\[[0-9a-f]{8}\] POST \/api\/log save-weight failed: NeonDbError 23514$/);
   // After the request's random id, which can itself contain "80".

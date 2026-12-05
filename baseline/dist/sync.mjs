@@ -12,7 +12,7 @@ import { Refused, Unreachable, lacksConsent, turnedDown } from "./request.mjs";
 // reload. If storage fails, the outbox lives only in this page from then on,
 // until it starts over for the next log.
 export class Outbox {
-  items = []; // [{ id, change }], oldest first.
+  items = []; // [{ id, change, failed? }], oldest first (see readOutbox).
   inPage = false; // Whether storage failed, so the outbox lives only in this page.
 
   // `storage` returns the Storage, localStorage in the page. It's called on
@@ -74,26 +74,57 @@ export function syncProblemOf(failure) {
   return "server";
 }
 
+// A change the server keeps failing with an error of its own (a 5xx) is
+// dropped, as one it turned down is, once it has failed GIVE_UP_FAILURES times
+// in a row over at least GIVE_UP_AFTER, and a read of the log right after the
+// last of them succeeded. Without that read, the server may be down
+// altogether, and the change waits for it. Until then the change waits, and
+// so does every change behind it, so nothing goes out of order.
+export const GIVE_UP_FAILURES = 5;
+export const GIVE_UP_AFTER = 60 * 60_000;
+
+const serverError = failure => failure instanceof Refused && failure.status >= 500;
+
+// A change's run of server errors in a row, { count, since }, after a send
+// that ended with `failure` at the time `now` (in ms): one more than `failed`,
+// the run before it, if the server failed again, or null, which ends the run,
+// for any other outcome. Being offline or signed out never counts.
+export function failedRun(failed, failure, now) {
+  if (!serverError(failure)) return null;
+  return failed ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now };
+}
+
 // What sendOutbox does with the change at the front of the outbox once its
 // request has settled, with the server's reply `result` or the error
 // `failure`. `fresh` is whether it was made in this page and the user hasn't
 // been told it's saved on this device, so they're still waiting for it.
+// `failed` is the change's run of server errors, this send's included (see
+// failedRun), `readAt` when the log was read from the server to confirm it can
+// be reached, or null, and `now` the time, all in ms. sendOutbox asks without
+// a read first, and reads the log only when `unread` says it would decide.
 // `kind` is one of:
 // - "consent": the account hasn't agreed to the health data policy, so the
 //   change waits for the agreement (unless one has gone ahead of it meanwhile).
 // - "saved": the server has it.
-// - "rejected": the server turned down a change that had waited, so it's
-//   dropped and the user told it wasn't accepted.
+// - "rejected": the server turned down a change that had waited, or kept
+//   failing it (see GIVE_UP_FAILURES), so it's dropped and the user told it
+//   wasn't accepted.
 // - "failed": a change the user is waiting for failed, so it's undone and the
 //   message offers Try again.
 // - "stop": it can wait, so the outbox stops there until it can try again,
-//   for the reason `problem` (see syncProblemOf).
+//   for the reason `problem` (see syncProblemOf). With `unread`, the change
+//   would be dropped but for a read of the log after its run began, so
+//   sendOutbox reads the log and asks again with the time of that read.
 // `remove` is whether the change leaves the outbox.
-export function syncOutcome({ result = null, failure = null, fresh = false }) {
+export function syncOutcome({ result = null, failure = null, fresh = false, failed = null, readAt = null, now = Date.now() }) {
   if (lacksConsent(failure)) return { kind: "consent", remove: false };
   if (result) return { kind: "saved", remove: true };
   if (turnedDown(failure) && !fresh) return { kind: "rejected", remove: true };
   if (fresh && !(failure instanceof Unreachable)) return { kind: "failed", remove: true };
+  if (serverError(failure) && failed?.count >= GIVE_UP_FAILURES && now - failed.since >= GIVE_UP_AFTER) {
+    if (readAt !== null && readAt > failed.since) return { kind: "rejected", remove: true };
+    return { kind: "stop", remove: false, problem: "server", unread: true };
+  }
   return { kind: "stop", remove: false, problem: syncProblemOf(failure) };
 }
 
