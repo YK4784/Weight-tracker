@@ -106,7 +106,8 @@ export function writeLogCache(storage, userId, log, savedAt = Date.now()) {
 // Removes every cached log, the last user and every outbox, so no weights stay
 // on the device. Called whenever a log closes, such as on sign-out, so changes
 // that haven't synced go too, unless `keepOutbox` says they're the only copy
-// left and nobody signed out.
+// left and nobody signed out, as when the session ended on its own (see
+// showSignedOut in app.mjs).
 export function clearLogCache(storage, { keepOutbox = false } = {}) {
   for (const key of cacheKeys(storage)) storage.removeItem(key);
   storage.removeItem(LAST_USER_KEY);
@@ -151,13 +152,61 @@ export function writeOutbox(storage, userId, items) {
   else storage.setItem(outboxKeyFor(userId), JSON.stringify({ userId, changes: items.map(keptItem) }));
 }
 
-export function clearOutbox(storage) {
+function outboxKeys(storage) {
   const keys = [];
   for (let index = 0; index < storage.length; index++) {
     const key = storage.key(index);
     if (key?.startsWith(OUTBOX_PREFIX)) keys.push(key);
   }
-  for (const key of keys) storage.removeItem(key);
+  return keys;
+}
+
+// Removes every user's outbox, or every one but `except`'s, as when that user
+// signs in and changes kept from someone else's session must not linger.
+export function clearOutbox(storage, { except = null } = {}) {
+  const kept = validUserId(except) ? outboxKeyFor(except) : null;
+  for (const key of outboxKeys(storage)) if (key !== kept) storage.removeItem(key);
+}
+
+// How many changes wait on this device, across every user's outbox, as
+// readOutbox reads them: an outbox that doesn't parse, or that was saved under
+// someone else's key, counts as empty.
+export function waitingChanges(storage) {
+  let count = 0;
+  for (const key of outboxKeys(storage)) count += readOutbox(storage, key.slice(OUTBOX_PREFIX.length)).length;
+  return count;
+}
+
+// Whether a session end is Baseline's own Sign out. The tab that signs out
+// knows, but Clerk tells other tabs only that nobody is signed in, and it
+// may tell them before its sign-out callback has run here. So the tab marks
+// the sign-out on this device, with the user's ID and the time and nothing
+// else, before it asks Clerk to sign out. A tab whose session then ends
+// within SIGN_OUT_MARK_MS treats it as that sign-out and keeps nothing (see
+// showSignedOut in app.mjs). The mark goes when someone signs in, or when the
+// sign-out fails. An older mark, as one left by a tab that closed mid-way,
+// counts as none, so it can't make a later expiry delete what's waiting.
+export const SIGN_OUT_KEY = "baseline.sign-out.v1";
+export const SIGN_OUT_MARK_MS = 5 * 60_000;
+
+export function markSignOut(storage, userId, now = Date.now()) {
+  if (!validUserId(userId)) throw new Error("A sign-out needs a user id.");
+  storage.setItem(SIGN_OUT_KEY, JSON.stringify({ userId, at: now }));
+}
+
+// Whether `userId` signed out with Baseline's Sign out on this device in the
+// last SIGN_OUT_MARK_MS. A mark that doesn't parse, or is someone else's, or
+// from the future, counts as none, and so does storage that can't be read.
+export function signOutMarked(storage, userId, now = Date.now()) {
+  if (!validUserId(userId)) return false;
+  let record;
+  try { record = JSON.parse(storage.getItem(SIGN_OUT_KEY)); } catch { return false; }
+  if (record?.userId !== userId || !Number.isFinite(record.at)) return false;
+  return record.at <= now && now - record.at <= SIGN_OUT_MARK_MS;
+}
+
+export function clearSignOutMark(storage) {
+  storage.removeItem(SIGN_OUT_KEY);
 }
 
 // The start date of the goal whose note about fast loss the user hid, per user.
@@ -234,6 +283,33 @@ export function installHintHidden(storage, now = Date.now()) {
 export function dismissInstallHint(storage, now = Date.now()) {
   const { count } = installHintRecord(storage);
   storage.setItem(INSTALL_HINT_KEY, JSON.stringify({ count: Math.min(count + 1, 2), at: now }));
+}
+
+// The sign-in screen's notice while changes from a session that ended without
+// Baseline's Sign out wait on this device (see showKeptChanges in app.mjs). It
+// gives the count only: nothing from the changes themselves, nor whose they are.
+// Null when nothing is waiting.
+export function keptNotice(count) {
+  if (!Number.isInteger(count) || count < 1) return null;
+  return (count === 1 ? "1 change from your last session is waiting on this device. Sign in to the same account to sync it. Signing in to a different account deletes it."
+    : count + " changes from your last session are waiting on this device. Sign in to the same account to sync them. Signing in to a different account deletes them.");
+}
+
+// What Discard them asks before it removes those changes. Null when nothing is waiting.
+export function discardWarning(count) {
+  if (!Number.isInteger(count) || count < 1) return null;
+  return count === 1 ? "1 change that hasn’t synced will be deleted from this device, so it won’t be saved."
+    : count + " changes that haven’t synced will be deleted from this device, so they won’t be saved.";
+}
+
+// The sign-in screen's notice after a session ended without Baseline's Sign
+// out while changes were kept only in the page, because the browser won't let
+// Baseline save on this device: those can't outlive the log. Null when there
+// were none.
+export function lostInPageNotice(count) {
+  if (!Number.isInteger(count) || count < 1) return null;
+  return "Your session ended. " + (count === 1 ? "1 change kept only in this tab couldn’t be kept"
+    : count + " changes kept only in this tab couldn’t be kept") + ", because this browser won’t let Baseline save on this device.";
 }
 
 // What Settings says before signing out while changes haven't synced, since

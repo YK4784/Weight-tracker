@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LAST_USER_KEY, LEGACY_STORAGE_KEY, LOG_CACHE_PREFIX, OUTBOX_PREFIX, claimLegacyLog, clearDeviceData, clearLogCache, clearOutbox, fastLossHiddenKeyFor, frontendApiFor, hasLegacyLog, lastUser, logCacheKeyFor, outboxKeyFor, readLogCache, readOutbox, signOutWarning, storageKeyFor, writeLogCache, writeOutbox } from "../dist/account.mjs";
+import { LAST_USER_KEY, LEGACY_STORAGE_KEY, LOG_CACHE_PREFIX, OUTBOX_PREFIX, SIGN_OUT_KEY, SIGN_OUT_MARK_MS, claimLegacyLog, clearDeviceData, clearLogCache, clearOutbox, clearSignOutMark, discardWarning, fastLossHiddenKeyFor, frontendApiFor, hasLegacyLog, keptNotice, lastUser, logCacheKeyFor, lostInPageNotice, markSignOut, outboxKeyFor, readLogCache, readOutbox, signOutMarked, signOutWarning, storageKeyFor, waitingChanges, writeLogCache, writeOutbox } from "../dist/account.mjs";
 import { normalizeState } from "../dist/model.mjs";
 
 const keyFor = (kind, host) => "pk_" + kind + "_" + btoa(host + "$");
@@ -255,6 +255,92 @@ test("clearing the cache can keep the outbox, when nobody signed out", () => {
   assert.equal(readLogCache(storage, "user_a"), null);
   assert.equal(lastUser(storage), null);
   assert.deepEqual(readOutbox(storage, "user_a"), [weighIn]);
+  assert.deepEqual([...storage.items.keys()], [outboxKeyFor("user_a")]);
+  // Without it, the outbox goes too.
+  clearLogCache(storage);
+  assert.equal(storage.length, 0);
+});
+
+test("clearing outboxes can keep one user's, and only theirs", () => {
+  const storage = new MemoryStorage({ other: "kept" });
+  writeLogCache(storage, "user_a", log, 1);
+  writeOutbox(storage, "user_a", [weighIn]);
+  writeOutbox(storage, "user_b", [deletion]);
+  storage.setItem(OUTBOX_PREFIX + "user_c", "not JSON");
+  clearOutbox(storage, { except: "user_a" });
+  assert.deepEqual(readOutbox(storage, "user_a"), [weighIn]);
+  assert.equal(storage.getItem(outboxKeyFor("user_b")), null);
+  assert.equal(storage.getItem(OUTBOX_PREFIX + "user_c"), null);
+  assert.equal(storage.getItem("other"), "kept");
+  assert.equal(readLogCache(storage, "user_a").savedAt, 1);
+  // A user with no outbox keeps nothing of anyone else's, and no user means every outbox goes.
+  writeOutbox(storage, "user_b", [deletion]);
+  clearOutbox(storage, { except: "user_z" });
+  assert.equal(waitingChanges(storage), 0);
+  writeOutbox(storage, "user_a", [weighIn]);
+  clearOutbox(storage, { except: "" });
+  assert.equal(waitingChanges(storage), 0);
+});
+
+test("the changes waiting on the device are counted across every outbox, skipping malformed ones", () => {
+  const storage = new MemoryStorage({ other: JSON.stringify({ userId: "user_a", changes: [weighIn] }) });
+  assert.equal(waitingChanges(storage), 0);
+  writeOutbox(storage, "user_a", [weighIn, deletion]);
+  writeOutbox(storage, "user_b", [weighIn]);
+  assert.equal(waitingChanges(storage), 3);
+  // An outbox that doesn't parse, one saved under someone else's key, and an
+  // item that isn't a change that can wait all count for nothing.
+  storage.setItem(OUTBOX_PREFIX + "user_c", "not JSON");
+  storage.setItem(OUTBOX_PREFIX + "user_d", JSON.stringify({ userId: "user_a", changes: [weighIn] }));
+  storage.setItem(OUTBOX_PREFIX + "user_e", JSON.stringify({ userId: "user_e", changes: [{ id: "x", change: { op: "set-reminder" } }, { id: "y" }, weighIn] }));
+  storage.setItem(OUTBOX_PREFIX, JSON.stringify({ userId: "", changes: [weighIn] }));
+  assert.equal(waitingChanges(storage), 4);
+  assert.throws(() => waitingChanges({ get length() { throw new Error("SecurityError"); } }), /Security/);
+});
+
+test("a sign-out is marked with the user and the time only, counts for its user for 5 minutes, and can be cleared", () => {
+  const storage = new MemoryStorage();
+  assert.equal(signOutMarked(storage, "user_a", 1_000), false);
+  markSignOut(storage, "user_a", 1_000);
+  assert.deepEqual(JSON.parse(storage.getItem(SIGN_OUT_KEY)), { userId: "user_a", at: 1_000 });
+  assert.equal(signOutMarked(storage, "user_a", 1_000), true);
+  assert.equal(signOutMarked(storage, "user_a", 1_000 + SIGN_OUT_MARK_MS), true);
+  assert.equal(SIGN_OUT_MARK_MS, 5 * 60_000);
+  // Too old, from the future, or someone else's, it counts as none.
+  assert.equal(signOutMarked(storage, "user_a", 1_001 + SIGN_OUT_MARK_MS), false);
+  assert.equal(signOutMarked(storage, "user_a", 999), false);
+  assert.equal(signOutMarked(storage, "user_b", 1_000), false);
+  assert.equal(signOutMarked(storage, "", 1_000), false);
+  assert.equal(signOutMarked(storage, null, 1_000), false);
+  assert.throws(() => markSignOut(storage, "", 1_000), /user id/);
+  clearSignOutMark(storage);
+  assert.equal(storage.getItem(SIGN_OUT_KEY), null);
+  assert.equal(signOutMarked(storage, "user_a", 1_000), false);
+  // It defaults to now.
+  markSignOut(storage, "user_a");
+  assert.equal(signOutMarked(storage, "user_a"), true);
+});
+
+test("a corrupt sign-out mark counts as none, and so does storage that can't be read", () => {
+  for (const value of ["not JSON", "null", "[]", "{}", JSON.stringify({ userId: "user_a" }), JSON.stringify({ userId: "user_a", at: "1000" }), JSON.stringify({ at: 1_000 })]) {
+    const storage = new MemoryStorage({ [SIGN_OUT_KEY]: value });
+    assert.equal(signOutMarked(storage, "user_a", 1_000), false, value);
+  }
+  assert.equal(signOutMarked({ getItem() { throw new Error("SecurityError"); } }, "user_a", 1_000), false);
+});
+
+test("the sign-in screen gives the count of the changes kept from the last session, and nothing else", () => {
+  for (const count of [0, -1, 1.5, undefined, null, "2"]) {
+    assert.equal(keptNotice(count), null);
+    assert.equal(discardWarning(count), null);
+    assert.equal(lostInPageNotice(count), null);
+  }
+  assert.equal(keptNotice(1), "1 change from your last session is waiting on this device. Sign in to the same account to sync it. Signing in to a different account deletes it.");
+  assert.equal(keptNotice(3), "3 changes from your last session are waiting on this device. Sign in to the same account to sync them. Signing in to a different account deletes them.");
+  assert.equal(discardWarning(1), "1 change that hasn’t synced will be deleted from this device, so it won’t be saved.");
+  assert.equal(discardWarning(3), "3 changes that haven’t synced will be deleted from this device, so they won’t be saved.");
+  assert.equal(lostInPageNotice(1), "Your session ended. 1 change kept only in this tab couldn’t be kept, because this browser won’t let Baseline save on this device.");
+  assert.equal(lostInPageNotice(2), "Your session ended. 2 changes kept only in this tab couldn’t be kept, because this browser won’t let Baseline save on this device.");
 });
 
 test("clearing outboxes removes every user's and nothing else", () => {

@@ -127,6 +127,13 @@
         <button class="button secondary" type="button" id="log-retry">Try again</button>
       </div>
     </div>
+    <!-- Changes from a session that ended without Baseline's Sign out, waiting
+         on this device for the same account (see showKeptChanges in app.mjs).
+         Only their count shows. -->
+    <div class="kept-notice" id="kept-notice" hidden>
+      <p id="kept-notice-text"></p>
+      <button class="small-button danger-text" type="button" id="kept-discard">Discard them</button>
+    </div>
     <div class="sign-in" id="sign-in" hidden><div id="sign-in-card"></div></div>
     <div class="auth-note" id="auth-note" hidden>
       <p>Your weight log is saved to your account, so it’s there on any device you sign in on.</p>
@@ -556,7 +563,7 @@
           <div class="data-row"><dt>Reminder devices</dt><dd>A push address for each device you turn reminders on from, in the same database, until you turn reminders off.</dd></div>
           <div class="data-row"><dt>Your agreement</dt><dd>Which version of the health data policy you agreed to, and when, in the same database.</dd></div>
           <div class="data-row"><dt>Your account</dt><dd>Your email address, your name and picture if you sign in with Google, and a record of your sign-ins, such as the browser and IP address. Kept by Clerk, which runs sign-in. None of your log goes to Clerk.</dd></div>
-          <div class="data-row"><dt>On this device</dt><dd>A copy of your log and any changes waiting to sync, so Baseline opens offline. Signing out removes them. A link that fills in a weigh-in waits in its tab until you sign in.</dd></div>
+          <div class="data-row"><dt>On this device</dt><dd>A copy of your log and any changes waiting to sync, so Baseline opens offline. Signing out removes them. If your session ends some other way, such as by expiring, the copy goes and the changes stay until you sign in again: the same account syncs them, and a different account, or Discard them on the sign-in page, deletes them. A link that fills in a weigh-in waits in its tab until you sign in.</dd></div>
         </dl>
       </section>
 
@@ -813,6 +820,11 @@
     <div class="dialog-heading"><h2 id="sign-out-title">Sign out?</h2><button class="icon-button" data-close type="button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button></div>
     <p class="dialog-detail" id="sign-out-warning"></p>
     <div class="dialog-actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button danger" type="button" id="confirm-sign-out">Sign out</button></div>
+  </dialog>
+  <dialog id="discard-dialog" aria-labelledby="discard-title" aria-describedby="discard-warning">
+    <div class="dialog-heading"><h2 id="discard-title">Discard changes?</h2><button class="icon-button" data-close type="button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button></div>
+    <p class="dialog-detail" id="discard-warning"></p>
+    <div class="dialog-actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button danger" type="button" id="confirm-discard">Discard</button></div>
   </dialog>
   <div class="toast" id="toast">
     <p class="toast-message" id="toast-message" role="status" aria-live="polite"></p>
