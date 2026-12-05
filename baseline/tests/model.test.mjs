@@ -1369,6 +1369,66 @@ test("with a goal, each month lists the milestones its average first reached", (
   assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", { ...goal, weight: 80 }).map(reached), [[], [], []], "staying at a weight has no milestones");
 });
 
+// The weekly and monthly summaries hand calculateRate only the weigh-ins of its
+// RATE_DAYS days, to stay quick on a log of years. Each report's trend must be
+// the one calculateRate gives on the whole log as of the report's end, and a
+// year's stays null.
+function assertRatesAsOnWholeLog(log, today, unit, goal) {
+  const reports = { week: weeklyReports(log, today, unit, goal), month: monthlyReports(log, today, unit, goal) };
+  for (const [name, list] of Object.entries(reports)) {
+    for (const report of list) {
+      assert.deepEqual(report.rate, report.end && calculateRate(log, report.end.date, unit), `${unit} ${name} ${report[name]}`);
+    }
+  }
+  assert.ok(yearlyReports(log, today, unit, goal).every(report => report.rate === null));
+  return reports;
+}
+
+test("each week's and month's trend is calculateRate's on the whole log, on the seeded log", () => {
+  const log = seededLog();
+  const goal = normalizeGoal(SEEDED_GOAL);
+  for (const unit of ["kg", "lb", "st"]) assertRatesAsOnWholeLog(log, SEEDED_TODAY, unit, goal);
+  assertRatesAsOnWholeLog(log, SEEDED_TODAY, "kg", null);
+});
+
+test("each week's and month's trend is calculateRate's on the whole log, on years of weigh-ins with gaps", () => {
+  const random = seeded(127);
+  const sparse = (from, to, every) => span(from, to, () => 0).filter((_, i) => i % every === 0);
+  const dates = [
+    ...span("2019-03-01", "2020-06-30", () => 0),
+    // A gap of exactly 21 days, then one of 22, then one of two months.
+    ...span("2020-07-22", "2020-09-10", () => 0),
+    ...span("2020-10-03", "2020-12-31", () => 0),
+    ...span("2021-03-01", "2021-08-31", () => 0),
+    // Every other day, then every third, so the 21 days hold between 7 and 11
+    // weigh-ins, then a gap of two years.
+    ...sparse("2021-09-01", "2022-08-31", 2),
+    ...sparse("2022-09-01", "2023-02-28", 3),
+    ...span("2025-03-01", "2026-12-01", () => 0)
+  ].map(item => item.date);
+  const log = dates.map((date, i) => ({ date, weight: roundWeight(90 - i / 200 + Math.sin(i / 40) * 2 + (random() - 0.5)) }));
+  // A weigh-in after today counts for nothing.
+  const { week, month } = assertRatesAsOnWholeLog([...log, { date: "2026-12-03", weight: 50 }], "2026-12-02", "kg", { weight: 75, startDate: "2019-03-01", startWeight: 90, rate: null, milestones: 5 });
+  assertRatesAsOnWholeLog(log, "2026-12-01", "lb", null);
+  // What the comparison needs to mean something: trends, weeks and months
+  // without one, and periods whose trend reaches back into weigh-ins before them.
+  assert.ok(week.filter(report => report.rate).length > 200 && month.filter(report => report.rate).length > 40);
+  assert.ok(week.some(report => report.count && !report.rate) && month.some(report => !report.count));
+  const july2020 = week.find(report => report.week === "2020-07-20");
+  assert.equal(july2020.rate, null, "the week after a gap of 21 days has too few weigh-ins of its own");
+  assert.ok(week.some(report => report.rate?.count > report.count) && month.some(report => report.rate?.count > report.count), "some trends fit weigh-ins from before their period");
+});
+
+test("a month whose last weigh-in comes early in it takes its trend from the month before's weigh-ins", () => {
+  // Daily through September, then 1–3 October, then nothing until a weigh-in on 20 November after a gap of 47 days.
+  const log = [...span("2026-09-01", "2026-10-03", i => 80 - i / 10), { date: "2026-11-20", weight: 77 }];
+  const [november, october, september] = assertRatesAsOnWholeLog(log, "2026-11-22", "kg", null).month;
+  assert.equal(october.rate.count, 21, "18 days of September and 3 of October");
+  assert.equal(october.rate.perWeek, -0.7);
+  assert.equal(september.rate.count, 21);
+  assert.equal(november.rate, null, "the weigh-ins before the gap are outside November's 21 days");
+});
+
 test("a reminder needs an hour, a real time zone and a device, and survives normalizing", () => {
   const reminder = { hour: 8, timeZone: "Europe/London", devices: ["https://fcm.googleapis.com/1", "https://fcm.googleapis.com/1", "", 5, "https://web.push.apple.com/2"] };
   assert.deepEqual(normalizeReminder(reminder), { hour: 8, timeZone: "Europe/London", devices: ["https://fcm.googleapis.com/1", "https://web.push.apple.com/2"] });
