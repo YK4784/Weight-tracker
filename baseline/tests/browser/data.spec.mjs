@@ -525,7 +525,7 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     await expectClean(page, problems);
   });
 
-  test("a part the server turns down isn't reported as restored", async ({ page, store, changes, problems }) => {
+  test("a part the server turns down isn't reported as restored", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     await page.route("**/api/log", route => {
@@ -1105,7 +1105,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     expect(problems.errors).toEqual([]);
   });
 
-  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, changes, problems }) => {
+  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     await page.route("**/api/log", route => {
@@ -1125,7 +1125,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     expect(problems.errors).toEqual([]);
   });
 
-  test("past goals the server leaves out are counted in the result line", async ({ page, store, changes, problems }) => {
+  test("past goals the server leaves out are counted in the result line", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     // As if the second past goal's ID were another account's: only the first reaches the store.

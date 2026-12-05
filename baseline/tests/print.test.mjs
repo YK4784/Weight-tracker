@@ -272,7 +272,6 @@ test("after a break, the goal's progress is as of the last weigh-in and there's 
 test("the months are the last six with weigh-ins, newest first, as the monthly summary shows them, in kg, lb and st", () => {
   for (const unit of UNITS) {
     const log = inUnit(goalOf({ weight: 75, startWeight: 92 }), unit);
-    const progress = goalProgress(log.goal, seen(log).trend.current.average, unit);
     const reports = monthlyReports(log.entries, TODAY, unit, log.goal).filter(report => report.count);
     const view = printView(log, TODAY);
     assert.equal(PRINT_MONTHS, 6);
