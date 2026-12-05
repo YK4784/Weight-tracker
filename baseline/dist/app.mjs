@@ -840,8 +840,8 @@ function periodItem(view, spark = null) {
 // number it shows.
 function sparkline(view) {
   const chart = svg("svg", { class: "month-spark", viewBox: view.viewBox, "aria-hidden": "true", focusable: "false" });
-  if (view.range) chart.append(svg("rect", { class: "spark-goal-range", ...view.range }));
-  if (view.goal) chart.append(svg("line", { class: "spark-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
+  for (const range of view.ranges) chart.append(svg("rect", { class: "spark-goal-range", ...range }));
+  for (const goal of view.goals) chart.append(svg("line", { class: "spark-goal", x1: goal.x1, x2: goal.x2, y1: goal.y, y2: goal.y }));
   for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "spark-avg is-thin" : "spark-avg", d: piece.d }));
   for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "spark-single is-thin" : "spark-single", cx: point.cx, cy: point.cy, r: 1.75 }));
   chart.append(svg("circle", { class: "spark-end", cx: view.end.cx, cy: view.end.cy, r: 2.75 }));
@@ -864,7 +864,7 @@ function showMonths() {
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
     if (entry.kind === "month") {
       const view = monthView(entry.report, { unit: unit() });
-      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goals: goalsOf(state) }) : null);
     }
     return gapItem(entry.text);
   }));
@@ -907,7 +907,7 @@ function showYears() {
   $("year-list").replaceChildren(...yearEntries(reports).map(entry => {
     if (entry.kind === "year") {
       const view = yearView(entry.report, { unit: unit() });
-      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goals: goalsOf(state) }) : null);
     }
     return gapItem(entry.text);
   }));

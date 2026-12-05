@@ -1,4 +1,4 @@
-import { FORECAST_CHART_MAX_DAYS, calculateTrend, dateOf, dayOf, forecastReach, forecastTrend, formatAmount, goalProgress, normalizeState, prettyDate, weightParts, yearlyReports } from "../../dist/model.mjs";
+import { FORECAST_CHART_MAX_DAYS, calculateTrend, dateOf, dayOf, forecastReach, forecastTrend, formatAmount, goalProgress, goalsOf, normalizeState, prettyDate, weightParts, yearlyReports } from "../../dist/model.mjs";
 import { yearEntries } from "../../dist/log-views.mjs";
 import { rangeStart, sparklineView } from "../../dist/chart.mjs";
 import { logCacheKeyFor } from "../../dist/account.mjs";
@@ -41,13 +41,14 @@ const signed = (kg, unit) => (kg < 0 ? "−" : kg > 0 ? "+" : "") + formatAmount
 // weigh-ins (or milestones) as its figures, and each run of years without as
 // its line (see yearEntries).
 function yearItems(log, unit = log.units.weight) {
-  const { entries, goal } = normalizeState(log);
-  const reports = yearlyReports(entries, TODAY, unit, goal);
+  const state = normalizeState(log);
+  const { entries, goal } = state;
+  const reports = yearlyReports(entries, TODAY, unit, goalsOf(state));
   const trend = calculateTrend(entries, TODAY);
   const progress = goalProgress(goal, trend.current?.average, unit);
   return yearEntries(reports).map(entry => entry.kind === "gap" ? { gapText: entry.text } : {
     ...yearShown(entry.report, unit, progress),
-    spark: sparkShown(entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal }) : null)
+    spark: sparkShown(entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goals: goalsOf(state) }) : null)
   });
 }
 
@@ -62,8 +63,8 @@ function sparkShown(view) {
     pieces: view.pieces.map(piece => [piece.thin, piece.d]),
     points: view.points.map(point => [point.thin, point.cx, point.cy]),
     end: [view.end.cx, view.end.cy],
-    goal: view.goal && [view.goal.x1, view.goal.x2, view.goal.y, view.goal.y],
-    range: view.range && [view.range.x, view.range.y, view.range.width, view.range.height]
+    goals: view.goals.map(goal => [goal.x1, goal.x2, goal.y, goal.y]),
+    ranges: view.ranges.map(range => [range.x, range.y, range.width, range.height])
   };
 }
 
@@ -109,8 +110,8 @@ function readYears(page) {
       pieces: [...chart.querySelectorAll("path.spark-avg")].map(path => [path.classList.contains("is-thin"), path.getAttribute("d")]),
       points: [...chart.querySelectorAll("circle.spark-single")].map(dot => [dot.classList.contains("is-thin"), ...numbers(dot, ["cx", "cy"])]),
       end: numbers(chart.querySelector("circle.spark-end"), ["cx", "cy"]),
-      goal: chart.querySelector("line.spark-goal") && numbers(chart.querySelector("line.spark-goal"), ["x1", "x2", "y1", "y2"]),
-      range: chart.querySelector("rect.spark-goal-range") && numbers(chart.querySelector("rect.spark-goal-range"), ["x", "y", "width", "height"])
+      goals: [...chart.querySelectorAll("line.spark-goal")].map(line => numbers(line, ["x1", "x2", "y1", "y2"])),
+      ranges: [...chart.querySelectorAll("rect.spark-goal-range")].map(rect => numbers(rect, ["x", "y", "width", "height"]))
     };
     return [...list.children].map(item => {
       // A gap line has no chart.
@@ -283,7 +284,7 @@ test("each year with two days to draw has a small chart of its average, with the
   // 2026, 2025 and 2023 have a chart, and the line for 2024 has none. The
   // goal (80 kg from March 2023) is near enough to draw in 2026 and 2025, as
   // the average nears it, and too far below 2023's averages.
-  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), Boolean(item.spark?.goal), Boolean(item.spark?.range)])).toEqual([[true, true, false], [true, true, false], "gap", [true, false, false]]);
+  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), item.spark?.goals.length, item.spark?.ranges.length])).toEqual([[true, 1, 0], [true, 1, 0], "gap", [true, 0, 0]]);
   // A whole past year runs to its right edge on December 31, and the year so
   // far runs through today, so its weigh-in today is at the right edge too.
   expect(items[1].spark.end[0]).toBe(175);
@@ -312,9 +313,9 @@ test("a goal set partway through a year draws from that day with its band, not i
   const items = yearItems(AROUND_LOG);
   expect(items.map(item => item.heading ?? "gap")).toEqual(["2026", "2025", "gap", "2023", "2022"]);
   // 2026 has the goal's line and band from June 1; 2025 ended before it.
-  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), Boolean(item.spark?.goal), Boolean(item.spark?.range)])).toEqual([[true, true, true], [true, false, false], "gap", [true, false, false], [false, false, false]]);
-  expect(items[0].spark.goal[0]).toBeGreaterThan(3 + (175 - 3) * 0.4);
-  expect(items[0].spark.range[0]).toBe(items[0].spark.goal[0]);
+  expect(items.map(item => item.gapText ? "gap" : [Boolean(item.spark), item.spark?.goals.length ?? 0, item.spark?.ranges.length ?? 0])).toEqual([[true, 1, 1], [true, 0, 0], "gap", [true, 0, 0], [false, 0, 0]]);
+  expect(items[0].spark.goals[0][0]).toBeGreaterThan(3 + (175 - 3) * 0.4);
+  expect(items[0].spark.ranges[0][0]).toBe(items[0].spark.goals[0][0]);
   expect(items[4].count).toEqual(["1"]);
   store.seed(USER_ID, AROUND_LOG);
   await page.goto("/#yearly-summary");
@@ -339,6 +340,39 @@ test("a goal set partway through a year draws from that day with its band, not i
   await expectYears(page, yearItems(none));
   await expect(page.locator("#year-list .spark-goal")).toHaveCount(0);
   await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
+});
+
+test("past goals draw over their own dates: one line in a year inside a past goal, and two in the year it handed over", async ({ page, store }) => {
+  // 83 kg to stay around from March 2023 through 1 June 2026, then 80 kg from
+  // 1 June 2026. 2023 is too far above both.
+  const log = {
+    ...YEARS_LOG,
+    goal: { weight: 80, startDate: "2026-06-01", startWeight: 84, rate: null, milestones: 4 },
+    pastGoals: [{ id: "goal-first", weight: 83, startDate: "2023-03-01", startWeight: 92, rate: null, milestones: 6, stay: "around", stayRange: 1, endDate: "2026-06-01" }]
+  };
+  const items = yearItems(log);
+  // 2026, 2025, the line for 2024, and 2023.
+  expect(items.map(item => item.gapText ? "gap" : [item.spark.goals.length, item.spark.ranges.length])).toEqual([[2, 1], [1, 1], "gap", [0, 0]]);
+  // 2026's two lines meet on June 1, and the past goal's band ends there.
+  const [past, now] = items[0].spark.goals;
+  expect(past[0]).toBe(3);
+  expect(past[1]).toBe(now[0]);
+  expect(now[1]).toBe(175);
+  expect(past[2]).not.toBe(now[2]);
+  expect(items[0].spark.ranges[0][0] + items[0].spark.ranges[0][2]).toBeCloseTo(past[1], 2);
+  // 2025 is the past goal's alone, across the whole year.
+  expect(items[1].spark.goals[0].slice(0, 2)).toEqual([3, 175]);
+  store.seed(USER_ID, log);
+  await page.goto("/#yearly-summary");
+  await expect(page.locator("#years")).toBeVisible();
+  await expect(page.locator("#year-list svg.month-spark")).toHaveCount(3);
+  // The charts, as numbers.
+  expect((await readYears(page)).map(item => item.spark ?? null)).toEqual(items.map(item => item.spark ?? null));
+  const cards = page.locator("#year-list li.month");
+  await expect(cards.nth(0).locator(".spark-goal")).toHaveCount(2);
+  await expect(cards.nth(1).locator(".spark-goal")).toHaveCount(1);
+  await expect(cards.nth(2).locator(".spark-goal")).toHaveCount(0);
+  await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(2);
 });
 
 test("the chart's 1Y range shows the last 365 days through today, with dates that don't overlap and the forecast capped", async ({ page, store }) => {
