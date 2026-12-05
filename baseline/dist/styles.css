@@ -184,6 +184,10 @@ a { color: inherit; }
 .sign-in { display: flex; justify-content: center; }
 /* A one-off message over the sign-in form, such as after deleting an account. */
 .auth-notice { max-width: 25rem; margin: 0 auto 24px; color: var(--ink); font-weight: 500; text-align: center; text-wrap: pretty; }
+/* Changes kept from a session that ended on its own, over the sign-in form. */
+.kept-notice { max-width: 25rem; margin: 0 auto 24px; padding: 16px; border: 1px solid var(--rule); border-radius: 12px; text-align: center; }
+.kept-notice p { color: var(--ink); text-wrap: pretty; }
+.kept-notice .small-button { margin-top: 12px; }
 .auth-note { max-width: 25rem; margin: 20px auto 0; color: var(--ink-3); font-size: .875rem; text-align: center; text-wrap: pretty; }
 .auth-note p + p { margin-top: 8px; }
 .auth-note a { color: var(--ink-2); text-underline-offset: 3px; }

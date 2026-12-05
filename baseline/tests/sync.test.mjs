@@ -330,6 +330,66 @@ test("persist writes the page's changes back, as after a sign-out that failed", 
   assert.deepEqual(ids(outbox.items), ["1", "2"]);
 });
 
+test("released as its log closes, an outbox in the page leaves storage without what it sent since, and with what it holds or another tab added", () => {
+  const { outbox, storage } = outboxOn();
+  outbox.edit(append(weighIn("1")));
+  outbox.edit(append(weighIn("2", "2026-11-21")));
+  storage.fail.add("setItem");
+  outbox.edit(append(weighIn("3", "2026-11-22")));
+  assert.equal(outbox.inPage, true);
+  // The page sends 1, then storage works again and another tab adds 9.
+  outbox.edit(items => items.filter(item => item.id !== "1"));
+  storage.fail.clear();
+  writeOutbox(storage, USER, [weighIn("1"), weighIn("2", "2026-11-21"), weighIn("9", "2026-11-29")]);
+  // 3 was only ever in the page, so it can't be kept.
+  assert.equal(outbox.release(), 1);
+  assert.deepEqual(ids(readOutbox(storage, USER)), ["2", "9"]);
+  // Released again, there's nothing to put right, so nothing is written.
+  storage.fail.add("setItem").add("removeItem");
+  assert.equal(outbox.release(), 1);
+  assert.deepEqual(ids(readOutbox(storage, USER)), ["2", "9"]);
+});
+
+test("released, an outbox in storage keeps everything, and one whose storage can't be put right loses its copy", () => {
+  const working = outboxOn();
+  working.outbox.edit(append(weighIn("1")));
+  assert.equal(working.outbox.release(), 0);
+  assert.deepEqual(ids(readOutbox(working.storage, USER)), ["1"]);
+
+  const full = outboxOn();
+  full.outbox.edit(append(weighIn("1")));
+  full.storage.fail.add("setItem");
+  full.outbox.edit(append(weighIn("2", "2026-11-21")));
+  full.outbox.edit(items => items.filter(item => item.id !== "1"));
+  // Another tab adds 9, and storage is still full when the log closes, so
+  // nothing can be kept: 2, only in the page, and 9, whose copy had to go.
+  full.storage.fail.clear();
+  writeOutbox(full.storage, USER, [weighIn("1"), weighIn("9", "2026-11-29")]);
+  full.storage.fail.add("setItem");
+  assert.equal(full.outbox.release(), 2);
+  assert.equal(full.storage.getItem(outboxKeyFor(USER)), null);
+
+  // Storage that has room once the old copy is removed keeps what's still waiting.
+  const tight = outboxOn();
+  tight.outbox.edit(append(weighIn("1")));
+  tight.storage.fail.add("setItem");
+  tight.outbox.edit(append(weighIn("2", "2026-11-21")));
+  tight.outbox.edit(items => items.filter(item => item.id !== "1"));
+  tight.storage.fail.clear();
+  writeOutbox(tight.storage, USER, [weighIn("1"), weighIn("9", "2026-11-29")]);
+  tight.storage.fail.add("setItem");
+  const removeItem = tight.storage.removeItem.bind(tight.storage);
+  tight.storage.removeItem = key => { removeItem(key); tight.storage.fail.clear(); };
+  assert.equal(tight.outbox.release(), 1);
+  assert.deepEqual(ids(readOutbox(tight.storage, USER)), ["9"]);
+
+  const blocked = outboxOn();
+  blocked.outbox.edit(append(weighIn("1")));
+  blocked.access.blocked = true;
+  blocked.outbox.edit(append(weighIn("2", "2026-11-21")));
+  assert.equal(blocked.outbox.release(), 2);
+});
+
 test("starting over empties the outbox and goes back to storage, for the next user or none", () => {
   const { outbox, storage } = outboxOn();
   writeOutbox(storage, "user_b", [weighIn("b1")]);
