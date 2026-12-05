@@ -783,12 +783,29 @@ test("a slow, noisy loss reads as down on nearly every day", () => {
   assert.ok(wrong / days < .01, "steady or moving up: " + wrong / days);
 });
 
+test("a moving weekly trend's likely range never has an end that shows as 0.0", () => {
+  for (const unit of ["kg", "lb", "st"]) {
+    // Near ends from 0 to 0.2 of the unit, in steps of 0.01, either way.
+    for (let near = 0; near <= 20; near++) {
+      for (const sign of [-1, 1]) {
+        const rate = { perWeek: fromTenths(sign * 3, unit), low: fromTenths(sign * (sign < 0 ? 6 : near / 10), unit), high: fromTenths(sign * (sign < 0 ? near / 10 : 6), unit), state: "moving" };
+        const { rest } = weeklyTrendWords(rate, unit);
+        assert.ok(!/\b0\.0\b/.test(rest), unit + " " + sign * near + ": " + rest);
+        assert.match(rest, near < 4 ? /^ · likely up to 0\.6$/ : near > 6 ? /^ · likely 0\.[12] to 0\.6$/ : /^ · likely (up to|0\.1 to) 0\.6$/);
+      }
+    }
+  }
+});
+
 test("the weekly trend in words, in its three states", () => {
   const rate = (perWeek, low, high, state, unit = "kg") => ({ perWeek: fromTenths(perWeek, unit), low: fromTenths(low, unit), high: fromTenths(high, unit), state });
   const words = (unit, ...args) => weeklyTrendWords(rate(...args, unit), unit);
   assert.deepEqual(words("kg", -3, -5, -1, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.1 to 0.5" });
   assert.deepEqual(words("kg", 4, 2, 7, "moving"), { lead: "Up about 0.4 kg a week", rest: " · likely 0.2 to 0.7" });
-  assert.deepEqual(words("kg", -3, -5, 0, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.0 to 0.5" }, "a near end that rounds to zero");
+  assert.deepEqual(words("kg", -3, -5, 0, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely up to 0.5" }, "a near end that rounds to zero");
+  assert.deepEqual(words("kg", -3, -5, -0.4, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely up to 0.5" }, "a near end under 0.05 kg");
+  assert.deepEqual(words("kg", 3, 0.3, 6, "moving"), { lead: "Up about 0.3 kg a week", rest: " · likely up to 0.6" }, "going up");
+  assert.deepEqual(words("kg", -3, -5, -0.6, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.1 to 0.5" }, "a near end that rounds up to 0.1");
   assert.deepEqual(words("kg", 0, -1, 1, "steady"), { lead: "Steady", rest: " · within 0.1 kg a week either way" });
   assert.deepEqual(words("kg", 0, -1, 2, "steady"), { lead: "Steady", rest: " · within 0.2 kg a week either way" }, "the larger end");
   assert.deepEqual(words("kg", -2, -6, 2, "unclear"), { lead: null, rest: "Down about 0.2 kg a week · a few more weigh-ins will tell" });
@@ -797,6 +814,8 @@ test("the weekly trend in words, in its three states", () => {
   // Pounds for stones too.
   for (const unit of ["lb", "st"]) {
     assert.deepEqual(words(unit, -7, -11, -2, "moving"), { lead: "Down about 0.7 lb a week", rest: " · likely 0.2 to 1.1" });
+    assert.deepEqual(words(unit, -7, -11, -0.3, "moving"), { lead: "Down about 0.7 lb a week", rest: " · likely up to 1.1" });
+    assert.deepEqual(words(unit, 7, 0.2, 11, "moving"), { lead: "Up about 0.7 lb a week", rest: " · likely up to 1.1" });
     assert.deepEqual(words(unit, 0, -2, 3, "steady"), { lead: "Steady", rest: " · within 0.3 lb a week either way" });
     assert.deepEqual(words(unit, -4, -12, 4, "unclear"), { lead: null, rest: "Down about 0.4 lb a week · a few more weigh-ins will tell" });
   }
