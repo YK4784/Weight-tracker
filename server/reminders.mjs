@@ -62,9 +62,11 @@ export const FORGET_AFTER = { refusals: 3, days: 7 };
 // One run: claims the accounts that are due (see store.claimReminders), sends
 // to their devices with `send` (see createPusher in push.mjs) and forgets
 // devices whose subscription has ended or that keep being turned down. An
-// account none of whose devices took the reminder is released, so the next
-// run in its catch-up window tries again; one delivery is enough to keep the
-// claim. Returns counts for the log, without any account or device details:
+// account for which no push service accepted the reminder (no 2xx) is
+// released, so the next run in its catch-up window tries again; one
+// acceptance is enough to keep the claim. A send that timed out after the
+// push service accepted it looks like a failure, so a retry can then repeat
+// a reminder; the shared topic only replaces one still waiting to be shown. Returns counts for the log, without any account or device details:
 // `retry` is the accounts released, and `dropped` the devices forgotten after
 // repeated refusals.
 export async function sendReminders({ store, send, now = new Date() }) {
@@ -94,17 +96,28 @@ export async function sendReminders({ store, send, now = new Date() }) {
       console.error("A reminder couldn't be sent: " + (status ?? describeError(result.reason)));
     }
   });
-  // Counted first, so a run that claims a released account sees the counts.
-  if (delivered.length || refused.length) summary.dropped = await store.recordDeliveries({ delivered, refused, now, forgetAfter: FORGET_AFTER });
   const release = new Map();
   for (const device of devices) {
     if (!reached.has(device.userId) && !release.has(device.userId)) {
       release.set(device.userId, { userId: device.userId, day: dueBy.get(device.userId).day, previous: device.previous ?? null });
     }
   }
+  // The counts and the ended devices first, so a run that claims a released
+  // account sees the counts and no longer finds those devices. The release
+  // happens even if they fail, so a database error doesn't cost an account
+  // its reminder for the day; the first error is then thrown.
+  let failure = null;
+  if (delivered.length || refused.length) {
+    try {
+      summary.dropped = await store.recordDeliveries({ delivered, refused, now, forgetAfter: FORGET_AFTER });
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  summary.gone = gone.length;
+  if (gone.length) await store.removeDevices(gone).catch(error => { failure ??= error; });
   summary.retry = release.size;
   if (release.size) await store.releaseReminders([...release.values()]);
-  summary.gone = gone.length;
-  if (gone.length) await store.removeDevices(gone);
+  if (failure) throw failure;
   return summary;
 }

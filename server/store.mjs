@@ -464,9 +464,9 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     },
 
     // Gives back the claims of `accounts` ({ userId, day, previous }) whose
-    // reminder no device took, so the next run in the catch-up window tries
-    // again: reminded_on goes back to `previous`, but only while it is still
-    // `day`, so a later run's claim is never undone.
+    // reminder no push service accepted, so the next run in the catch-up
+    // window tries again: reminded_on goes back to `previous`, but only while
+    // it is still `day`, so a later run's claim is never undone.
     async releaseReminders(accounts) {
       await ensureSchema();
       await owner.transaction([owner`

@@ -121,7 +121,7 @@ export const schema = [
     "height_unit text NOT NULL DEFAULT 'cm' CHECK (height_unit IN ('cm', 'ft'))"),
   // The daily reminder (see normalizeReminder in model.mjs): an hour in the
   // account's time zone, null when off. reminded_on is the local date of the
-  // last reminder a device took, or of one being sent right now (see
+  // last reminder a push service accepted, or of one being sent right now (see
   // claimReminders in store.mjs), so a day never gets two.
   addColumns("profiles",
     "reminder_hour smallint CHECK (reminder_hour BETWEEN 0 AND 23)",

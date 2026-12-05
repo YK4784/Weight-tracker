@@ -166,7 +166,7 @@ test("a failed reminder is logged by its status or kind of error, never by its d
   assert.deepEqual(lines, ["A reminder couldn't be sent: 500", "A reminder couldn't be sent: Error UND_ERR_CONNECT_TIMEOUT"]);
 });
 
-test("an account no device took the reminder from is released, and the next run in its window sends again", async () => {
+test("an account no push service accepted the reminder for is released, and the next run in its window sends again", async () => {
   const store = fakeStore([account(8, "UTC", "2026-11-21", "a")], [
     { userId: "a", endpoint: "https://fcm.googleapis.com/1" }, { userId: "a", endpoint: "https://fcm.googleapis.com/2" },
     { userId: "a", endpoint: "https://fcm.googleapis.com/3" }
@@ -274,4 +274,30 @@ test("refusals are recorded before an account is released, so a run that claims 
   store.releaseReminders = async items => { order.push("release"); return release(items); };
   await quietly({ store, now: at("2026-11-22T08:05:00Z"), send: async () => 400 });
   assert.deepEqual(order, ["record", "release"]);
+});
+
+test("a database error while recording outcomes still releases the accounts nobody reached, and removes ended devices, then fails the run", async () => {
+  const store = fakeStore([account(8, "UTC", "2026-11-21", "a"), account(8, "UTC", null, "b")], [
+    { userId: "a", endpoint: "https://fcm.googleapis.com/a1" }, { userId: "a", endpoint: "https://fcm.googleapis.com/a2" },
+    { userId: "b", endpoint: "https://fcm.googleapis.com/b1" }
+  ]);
+  const order = [];
+  store.recordDeliveries = async () => { order.push("record"); throw Object.assign(new Error("deadlock"), { code: "40P01" }); };
+  const remove = store.removeDevices;
+  store.removeDevices = async endpoints => { order.push("remove"); return remove(endpoints); };
+  const release = store.releaseReminders;
+  store.releaseReminders = async items => { order.push("release"); return release(items); };
+  const replies = { a1: 400, a2: 410, b1: 201 };
+  const original = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(sendReminders({ store, now: at("2026-11-22T08:05:00Z"), send: async device => replies[device.endpoint.split("/").at(-1)] }),
+      error => error.code === "40P01");
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(order, ["record", "remove", "release"], "ended devices go before the account is open again");
+  assert.deepEqual(store.calls.released, [{ userId: "a", day: "2026-11-22", previous: "2026-11-21" }], "b was reached and stays claimed");
+  assert.deepEqual(store.accounts.map(item => item.remindedOn), ["2026-11-21", "2026-11-22"]);
+  assert.deepEqual(store.calls.removed, ["https://fcm.googleapis.com/a2"]);
 });

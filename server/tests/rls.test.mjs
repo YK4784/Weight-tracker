@@ -613,7 +613,7 @@ const runWith = (endpoint, status, now = NOW) => {
   } }).finally(() => { console.error = original; });
 };
 
-test("a run no device took the reminder from leaves reminded_on as it was, and the next run in the window sends", { skip }, async () => {
+test("a run no push service accepted the reminder in leaves reminded_on as it was, and the next run in the window sends", { skip }, async () => {
   const { endpoint } = await remindable(J, "rls-test-retry");
   await owner.transaction([owner`UPDATE profiles SET reminded_on = ${daysAgo(1)}::date WHERE user_id = ${J}`]);
   for (const status of [503, 429, Object.assign(new Error("timed out"), { name: "TimeoutError" })]) {
@@ -648,7 +648,7 @@ test("refusals are counted on the device, a delivery resets them, and a device r
   const { endpoint } = device;
   await runWith(endpoint, 403);
   assert.deepEqual(await deviceRow(endpoint), { user_id: L, failed_count: 1, failed_since: NOW.getTime() });
-  assert.equal(await remindedOn(L), null, "released: no device took it");
+  assert.equal(await remindedOn(L), null, "released: no push service accepted it");
   await runWith(endpoint, 400);
   assert.deepEqual(await deviceRow(endpoint), { user_id: L, failed_count: 2, failed_since: NOW.getTime() }, "the run's start stays");
   await runWith(endpoint, 201);
