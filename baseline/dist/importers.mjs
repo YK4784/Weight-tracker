@@ -912,13 +912,17 @@ function shortDateReading(dates, order, today, timeZone) {
   const yearLast = dates.filter(({ date }) => date && !date.yearFirst);
   if (!yearLast.length || !yearLast.every(isShortDate)) return null;
   const spans = ["year-first", ...(order.order ? [order.order] : ["day-first", "month-first"])].flatMap(reading => {
-    const days = [];
+    // Counted as it goes, as a file can have more dates than Math.min takes arguments.
+    let first = Infinity;
+    let last = -Infinity;
     for (const { date } of yearLast) {
       const when = reading === "year-first" ? calendarDate(asYearFirst(date), null, today, timeZone) : calendarDate(date, reading, today, timeZone);
       if (!when || when.date > today) return [];
-      days.push(dayNumber(when.date));
+      const day = dayNumber(when.date);
+      if (day < first) first = day;
+      if (day > last) last = day;
     }
-    return [{ reading, span: Math.max(...days) - Math.min(...days) }];
+    return [{ reading, span: last - first }];
   });
   const fewest = Math.min(...spans.map(({ span }) => span));
   const best = spans.filter(({ span }) => span === fewest);

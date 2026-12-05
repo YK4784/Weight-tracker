@@ -146,6 +146,9 @@ test("dates written as three two-digit numbers can be year first, and the readin
   const result = resolve(readCsv("Date,Weight\n26-01-05,84.5\n31-04-31,84.2\n"));
   assert.deepEqual(result.rows.map(row => row.date), ["2005-01-26"]);
   assert.deepEqual(result.rejected.map(row => [row.date, row.reason]), [["31-04-31", "Date not recognized"]]);
+  // More rows than a function takes arguments: the span is counted as it goes.
+  const many = resolve(readCsv("Date,Weight (kg)\n" + Array.from({ length: 150_000 }, (_, index) => "26-01-0" + (5 + index % 3) + ",84.5").join("\n")));
+  assert.deepEqual(many.rows.map(row => row.date), ["2026-01-05", "2026-01-06", "2026-01-07"]);
 });
 
 test("a time with an offset keeps the date written with it, and a time in UTC moves to the device's time zone", () => {
