@@ -184,13 +184,19 @@ for (const theme of THEMES) {
 
         // The monthly summary's small charts, with a goal to stay around set
         // partway through November, so December's and November's show the
-        // goal's line and band.
+        // goal's line and band, and a past goal to stay around before it, so
+        // November also shows the past goal's line and band up to the 20th.
         test("the monthly summary's small charts with a goal's range", async ({ page, store }) => {
-          store.seed(USER_ID, { ...seededLog(30), goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          store.seed(USER_ID, {
+            ...seededLog(30),
+            goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 },
+            pastGoals: [{ id: "goal-earlier", weight: 81.5, startDate: "2026-10-01", startWeight: 84, rate: null, milestones: 4, stay: "around", stayRange: 0.5, endDate: "2026-11-20" }]
+          });
           await open(page, { theme, width, hash: "#monthly-summary" });
           await expect(page.locator("#months")).toBeVisible();
           await expect(page.locator('#month-list svg.month-spark[aria-hidden="true"]')).toHaveCount(2);
-          await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(2);
+          await expect(page.locator("#month-list .spark-goal")).toHaveCount(3);
+          await expect(page.locator("#month-list .spark-goal-range")).toHaveCount(3);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);
@@ -198,13 +204,19 @@ for (const theme of THEMES) {
 
         // The yearly summary's small charts: 400 days of weigh-ins cover 2025
         // and 2026, and a goal to stay around set in November 2026 shows its
-        // line and band on 2026's chart only.
+        // line and band on 2026's chart only, after a past goal to stay around
+        // whose line and band show on 2026's chart up to November 20.
         test("the yearly summary's small charts with a goal's range", async ({ page, store }) => {
-          store.seed(USER_ID, { ...seededLog(400), goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 } });
+          store.seed(USER_ID, {
+            ...seededLog(400),
+            goal: { weight: 80, startDate: "2026-11-20", startWeight: 82, rate: 0.5, milestones: 4, stay: "around", stayRange: 1 },
+            pastGoals: [{ id: "goal-earlier", weight: 82, startDate: "2025-06-01", startWeight: 90, rate: null, milestones: 4, stay: "around", stayRange: 1, endDate: "2026-11-20" }]
+          });
           await open(page, { theme, width, hash: "#yearly-summary" });
           await expect(page.locator("#years")).toBeVisible();
           await expect(page.locator('#year-list svg.month-spark[aria-hidden="true"]')).toHaveCount(2);
-          await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(1);
+          await expect(page.locator("#year-list .spark-goal")).toHaveCount(2);
+          await expect(page.locator("#year-list .spark-goal-range")).toHaveCount(2);
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);

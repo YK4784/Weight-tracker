@@ -14,9 +14,9 @@ It's an installable web app that works offline and keeps one log in sync across 
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
 - **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace. **Start a new goal** keeps the old one in your history, so earlier summaries still show the milestones it reached.
 - **A chart forecast** that carries the average forward at the current trend, with an 80% band.
-- **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones, and a small chart of its 10-day average with the goal line once the goal has started.
+- **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones, and a small chart of its 10-day average with each goal's line over its own dates, past goals included.
 - **A weekly summary** of each Monday-to-Sunday week, with the same figures.
-- **A yearly summary** of each calendar year: its start, end, change, lowest weigh-in and milestones, and a small chart of its 10-day average with the goal line once the goal has started.
+- **A yearly summary** of each calendar year: its start, end, change, lowest weigh-in and milestones, and a small chart of its 10-day average with each goal's line over its own dates, past goals included.
 - **Body fat** from a waist measurement, by the U.S. Army's one-site tape formula, plus BMI from your height.
 - **Reminders** by push notification at an hour you choose, only on days you haven't weighed in.
 - **Offline use.** Changes made without a connection wait on the device and sync in order later.

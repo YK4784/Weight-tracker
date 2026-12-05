@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SPARK_MIN_SPAN, SPARK_SIZE, calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, sparklineView, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
-import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts, yearlyReports } from "../dist/model.mjs";
+import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, goalsOf, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts, yearlyReports } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
 
@@ -340,9 +340,10 @@ const datesFrom = (first, last) => Array.from({ length: dayOf(last) - dayOf(firs
 const weighIns = (dates, weightOn = () => 80) => dates.map((date, i) => ({ date, weight: Math.round(weightOn(i) * 100) / 100, note: null }));
 
 // The month `month` ("2026-11") of `entries` on `today`: its report and chart.
+// `goal` is one goal, or null, or a list of goals oldest first, as goalsOf returns them.
 function sparkFor(entries, month, goal = null, { today = SPARK_TODAY, unit = "kg" } = {}) {
   const report = monthlyReports(entries, today, unit, goal).find(item => item.month === month);
-  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, goal });
+  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, ...Array.isArray(goal) ? { goals: goal } : { goal } });
   return { report, view };
 }
 // Where `date` sits across a month's chart: its days run from the day before
@@ -453,24 +454,24 @@ test("a month's goal line starts with the goal, and is left out before it and wh
   const goal = (weight, startDate, extra = {}) => normalizeGoal({ weight, startDate, startWeight: 82, rate: null, milestones: 4, ...extra }, "kg");
   // A goal set on November 10 is drawn from the 10th in November, and not in October.
   const mid = sparkFor(entries, "2026-11", goal(79, "2026-11-10"));
-  near(mid.view.goal.x1, sparkX(mid.report, "2026-11-10"), 0.01);
-  near(mid.view.goal.x2, SPARK_PLOT.right, 0.01);
-  near(sparkKg(mid.view, mid.view.goal.y), 79, 0.001);
+  near(mid.view.goals[0].x1, sparkX(mid.report, "2026-11-10"), 0.01);
+  near(mid.view.goals[0].x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(mid.view, mid.view.goals[0].y), 79, 0.001);
   assert.ok(mid.view.low <= 79 && mid.view.high >= 80, "the scale takes the goal in");
   assert.equal(mid.view.high - mid.view.low, SPARK_MIN_SPAN);
-  assert.equal(sparkFor(entries, "2026-10", goal(79, "2026-11-10")).view.goal, null, "a month before the goal's start");
+  assert.deepEqual(sparkFor(entries, "2026-10", goal(79, "2026-11-10")).view.goals, [], "a month before the goal's start");
   assert.equal(sparkFor(entries, "2026-10", goal(79, "2026-11-10")).view.low, 80 - SPARK_MIN_SPAN / 2, "and its scale leaves it out");
   // A goal set on the month's last day counts; one set later doesn't.
-  assert.notEqual(sparkFor(entries, "2026-10", goal(79, "2026-10-31")).view.goal, null);
+  assert.equal(sparkFor(entries, "2026-10", goal(79, "2026-10-31")).view.goals.length, 1);
   // A goal set before the month runs across it from the left edge.
-  near(sparkFor(entries, "2026-10", goal(79, "2026-09-05")).view.goal.x1, SPARK_PLOT.left, 0.01);
+  near(sparkFor(entries, "2026-10", goal(79, "2026-09-05")).view.goals[0].x1, SPARK_PLOT.left, 0.01);
   // A flat month's goal shows within 1.5 kg of it, and not beyond.
-  assert.notEqual(sparkFor(entries, "2026-10", goal(78.5, "2026-09-05")).view.goal, null);
-  assert.notEqual(sparkFor(entries, "2026-10", goal(81.5, "2026-09-05")).view.goal, null);
+  assert.equal(sparkFor(entries, "2026-10", goal(78.5, "2026-09-05")).view.goals.length, 1);
+  assert.equal(sparkFor(entries, "2026-10", goal(81.5, "2026-09-05")).view.goals.length, 1);
   for (const far of [78.4, 81.6, 70]) {
     const { view } = sparkFor(entries, "2026-10", goal(far, "2026-09-05"));
-    assert.equal(view.goal, null, String(far));
-    assert.equal(view.range, null);
+    assert.deepEqual(view.goals, [], String(far));
+    assert.deepEqual(view.ranges, []);
     assert.equal(view.low, 80 - SPARK_MIN_SPAN / 2, "a far goal leaves the scale alone");
   }
   // A month that moves 3 kg shows a goal up to 3 kg past its lowest average.
@@ -479,9 +480,9 @@ test("a month's goal line starts with the goal, and is left out before it and wh
   const spread = moving.high - moving.low;
   assert.ok(spread > 2.5 && spread < 3.5, String(spread));
   const lowest = moving.low;
-  assert.notEqual(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread + 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goal, null);
-  assert.equal(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread - 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goal, null);
-  assert.equal(sparkFor(entries, "2026-10", null).view.goal, null);
+  assert.equal(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread + 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goals.length, 1);
+  assert.deepEqual(sparkFor(falling, "2026-10", goal(Math.round((lowest - spread - 0.05) * 100) / 100, "2026-09-01"), { today: "2026-10-31" }).view.goals, []);
+  assert.deepEqual(sparkFor(entries, "2026-10", null).view.goals, []);
 });
 
 test("a goal to stay around adds its band, cut to the plot, and other goals add none", () => {
@@ -489,22 +490,22 @@ test("a goal to stay around adds its band, cut to the plot, and other goals add 
   const goal = extra => normalizeGoal({ weight: 79.5, startDate: "2026-11-10", startWeight: 82, rate: null, milestones: 4, ...extra }, "kg");
   // 79.5 kg ± 0.3 kg sits inside a scale from 79 to 80.5.
   const narrow = sparkFor(entries, "2026-11", goal({ stay: "around", stayRange: 0.3 }));
-  assert.equal(narrow.view.range.x, narrow.view.goal.x1);
-  near(narrow.view.range.x + narrow.view.range.width, SPARK_PLOT.right, 0.01);
-  near(sparkKg(narrow.view, narrow.view.range.y), 79.8, 0.001);
-  near(sparkKg(narrow.view, narrow.view.range.y + narrow.view.range.height), 79.2, 0.001);
+  assert.equal(narrow.view.ranges[0].x, narrow.view.goals[0].x1);
+  near(narrow.view.ranges[0].x + narrow.view.ranges[0].width, SPARK_PLOT.right, 0.01);
+  near(sparkKg(narrow.view, narrow.view.ranges[0].y), 79.8, 0.001);
+  near(sparkKg(narrow.view, narrow.view.ranges[0].y + narrow.view.ranges[0].height), 79.2, 0.001);
   // ± 3 kg is taller than the plot, so it's cut to it.
   const wide = sparkFor(entries, "2026-11", goal({ stay: "around", stayRange: 3 })).view;
-  assert.equal(wide.range.y, SPARK_PLOT.ceiling);
-  near(wide.range.y + wide.range.height, SPARK_PLOT.floor, 0.01);
+  assert.equal(wide.ranges[0].y, SPARK_PLOT.ceiling);
+  near(wide.ranges[0].y + wide.ranges[0].height, SPARK_PLOT.floor, 0.01);
   assert.equal(wide.high - wide.low, SPARK_MIN_SPAN, "the band doesn't stretch the scale");
   for (const stay of ["at", "beyond", null]) {
     const { view } = sparkFor(entries, "2026-11", goal({ stay }));
-    assert.notEqual(view.goal, null, String(stay));
-    assert.equal(view.range, null, String(stay));
+    assert.equal(view.goals.length, 1, String(stay));
+    assert.deepEqual(view.ranges, [], String(stay));
   }
   // Before the goal's start, no band either.
-  assert.equal(sparkFor(entries, "2026-10", goal({ stay: "around", stayRange: 0.3 })).view.range, null);
+  assert.deepEqual(sparkFor(entries, "2026-10", goal({ stay: "around", stayRange: 0.3 })).view.ranges, []);
 });
 
 test("a month's small chart is the same in kg, pounds and stones", () => {
@@ -517,11 +518,151 @@ test("a month's small chart is the same in kg, pounds and stones", () => {
   }
 });
 
+// Past goals (see normalizePastGoals in model.mjs): each is drawn over its own
+// dates, from its start date through its inclusive `endDate`.
+const pastGoal = (weight, startDate, endDate, extra = {}) => ({ id: "goal-" + startDate, ...normalizeGoal({ weight, startDate, startWeight: 82, rate: null, milestones: 4, ...extra }, "kg"), endDate });
+const nowGoal = (weight, startDate, extra = {}) => normalizeGoal({ weight, startDate, startWeight: 82, rate: null, milestones: 4, ...extra }, "kg");
+
+test("a month inside a past goal's dates draws that goal across it, and nothing when it's far", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  // 79 kg from August 1 through November 10, then 79.5 kg from November 10.
+  const goals = [pastGoal(79, "2026-08-01", "2026-11-10"), nowGoal(79.5, "2026-11-10")];
+  const { view } = sparkFor(entries, "2026-10", goals);
+  assert.equal(view.goals.length, 1, "only the past goal: the current one starts after October");
+  near(view.goals[0].x1, SPARK_PLOT.left, 0.01);
+  near(view.goals[0].x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(view, view.goals[0].y), 79, 0.001);
+  assert.deepEqual(view.ranges, []);
+  // The same goal as the goal now draws the same line.
+  assert.deepEqual(sparkFor(entries, "2026-10", [nowGoal(79, "2026-08-01")]).view, view);
+  // A past goal far from the month's averages draws nothing, and leaves the scale alone.
+  const far = sparkFor(entries, "2026-10", [pastGoal(70, "2026-08-01", "2026-11-10"), nowGoal(79.5, "2026-11-10")]).view;
+  assert.deepEqual(far, sparkFor(entries, "2026-10").view);
+});
+
+test("a month where one goal handed over to the next draws both, meeting on the new goal's start", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const goals = [pastGoal(79, "2026-08-01", "2026-11-10"), nowGoal(79.5, "2026-11-10")];
+  const { report, view } = sparkFor(entries, "2026-11", goals);
+  assert.equal(view.goals.length, 2);
+  const [past, now] = view.goals;
+  near(past.x1, SPARK_PLOT.left, 0.01);
+  near(past.x2, sparkX(report, "2026-11-10"), 0.01);
+  assert.equal(now.x1, past.x2, "they meet on November 10");
+  near(now.x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(view, past.y), 79, 0.001);
+  near(sparkKg(view, now.y), 79.5, 0.001);
+  assert.ok(view.low <= 79, "the scale takes both in");
+  // Three goals in one month: each segment ends where the next starts.
+  const three = sparkFor(entries, "2026-11", [pastGoal(79, "2026-08-01", "2026-11-05"), pastGoal(80.5, "2026-11-05", "2026-11-12"), nowGoal(79.5, "2026-11-12")]);
+  assert.equal(three.view.goals.length, 3);
+  assert.equal(three.view.goals[0].x2, three.view.goals[1].x1);
+  assert.equal(three.view.goals[1].x2, three.view.goals[2].x1);
+  near(three.view.goals[1].x1, sparkX(three.report, "2026-11-05"), 0.01);
+  near(three.view.goals[1].x2, sparkX(three.report, "2026-11-12"), 0.01);
+});
+
+test("a past goal that ended before the month, or a goal that starts after it, draws nothing there", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const plain = sparkFor(entries, "2026-11").view;
+  // Ended in September, or on October 31, where November's chart starts.
+  for (const end of ["2026-09-20", "2026-10-31"]) {
+    const { view } = sparkFor(entries, "2026-11", [pastGoal(79, "2026-08-01", end, { stay: "around", stayRange: 0.3 })]);
+    assert.deepEqual(view, plain, end);
+  }
+  // Ended on November 1: one day of it, from the left edge.
+  const { report, view } = sparkFor(entries, "2026-11", [pastGoal(79, "2026-08-01", "2026-11-01")]);
+  assert.equal(view.goals.length, 1);
+  near(view.goals[0].x1, SPARK_PLOT.left, 0.01);
+  near(view.goals[0].x2, sparkX(report, "2026-11-01"), 0.01);
+  // September's chart has no line for a past goal that starts in October, nor for the goal now.
+  assert.deepEqual(sparkFor(entries, "2026-09", [pastGoal(79, "2026-10-05", "2026-11-10"), nowGoal(79.5, "2026-11-10")]).view, sparkFor(entries, "2026-09").view);
+});
+
+test("a goal that lasted one day draws one day's width, and one replaced the day it started draws nothing", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const { report, view } = sparkFor(entries, "2026-11", [pastGoal(79, "2026-11-05", "2026-11-06"), nowGoal(79.5, "2026-11-06")]);
+  assert.equal(view.goals.length, 2);
+  near(view.goals[0].x1, sparkX(report, "2026-11-05"), 0.01);
+  near(view.goals[0].x2, sparkX(report, "2026-11-06"), 0.01);
+  near(view.goals[0].x2 - view.goals[0].x1, (SPARK_PLOT.right - SPARK_PLOT.left) / 20, 0.02, "one of the 20 days across");
+  // Started and replaced on November 5: none of its line, and the scale is the goal now's alone.
+  const same = sparkFor(entries, "2026-11", [pastGoal(78.6, "2026-11-05", "2026-11-05"), nowGoal(79.5, "2026-11-05")]).view;
+  assert.deepEqual(same, sparkFor(entries, "2026-11", nowGoal(79.5, "2026-11-05")).view);
+});
+
+test("a past goal to stay around draws its band over its own dates only", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const goals = [pastGoal(79.5, "2026-10-20", "2026-11-10", { stay: "around", stayRange: 0.3 }), nowGoal(79.2, "2026-11-10")];
+  // In November, from the left edge to November 10, where the goal now has no band.
+  const nov = sparkFor(entries, "2026-11", goals);
+  assert.equal(nov.view.ranges.length, 1);
+  const [band] = nov.view.ranges;
+  near(band.x, SPARK_PLOT.left, 0.01);
+  assert.equal(band.x + band.width, nov.view.goals[0].x2);
+  near(band.x + band.width, sparkX(nov.report, "2026-11-10"), 0.01);
+  near(sparkKg(nov.view, band.y), 79.8, 0.001);
+  near(sparkKg(nov.view, band.y + band.height), 79.2, 0.001);
+  // In October, from October 20 to the right edge.
+  const oct = sparkFor(entries, "2026-10", goals);
+  assert.equal(oct.view.ranges.length, 1);
+  near(oct.view.ranges[0].x, sparkX(oct.report, "2026-10-20"), 0.01);
+  near(oct.view.ranges[0].x + oct.view.ranges[0].width, SPARK_PLOT.right, 0.01);
+  // Both goals to stay around: a band each, meeting where the goals meet.
+  const both = sparkFor(entries, "2026-11", [goals[0], nowGoal(79.2, "2026-11-10", { stay: "around", stayRange: 0.2 })]).view;
+  assert.equal(both.ranges.length, 2);
+  assert.equal(both.ranges[0].x + both.ranges[0].width, both.ranges[1].x);
+  near(both.ranges[1].x + both.ranges[1].width, SPARK_PLOT.right, 0.01);
+});
+
+test("each goal is measured on its own: a far one is left out without changing the scale, and a near one still shows", () => {
+  const entries = weighIns(datesFrom("2026-09-01", "2026-11-15"));
+  const near79 = nowGoal(79.5, "2026-11-10");
+  const alone = sparkFor(entries, "2026-11", near79).view;
+  // A far past goal before a near goal now.
+  const pastFar = sparkFor(entries, "2026-11", [pastGoal(70, "2026-08-01", "2026-11-10", { stay: "around", stayRange: 1 }), near79]).view;
+  assert.deepEqual(pastFar, alone);
+  // A near past goal before a far goal now: the past one shows, on the scale it would have alone.
+  const pastNear = sparkFor(entries, "2026-11", [pastGoal(79, "2026-08-01", "2026-11-10"), nowGoal(90, "2026-11-10")]).view;
+  assert.equal(pastNear.goals.length, 1);
+  near(sparkKg(pastNear, pastNear.goals[0].y), 79, 0.001);
+  assert.deepEqual(pastNear, sparkFor(entries, "2026-11", [pastGoal(79, "2026-08-01", "2026-11-10")]).view);
+  // Two near goals on either side of the averages each pass on their own,
+  // though together they span more than either alone.
+  const sides = sparkFor(entries, "2026-11", [pastGoal(78.6, "2026-08-01", "2026-11-10"), nowGoal(81.4, "2026-11-10")]).view;
+  assert.equal(sides.goals.length, 2);
+  near(sides.low, 78.6, 0.001);
+  near(sides.high, 81.4, 0.001);
+  // A near goal that widens the scale doesn't pull in a far one: the far goal
+  // is measured against the month's own averages, not the widened scale.
+  const rising = weighIns(datesFrom("2026-09-01", "2026-11-15"), i => i < 61 ? 80 : 80 + (i - 61) * 0.3);
+  const plain = sparkFor(rising, "2026-11").view;
+  const spread = plain.high - plain.low;
+  assert.ok(spread > SPARK_MIN_SPAN, String(spread));
+  const lowGoal = Math.round((plain.low - spread + 0.2) * 10) / 10;
+  const highGoal = Math.round((plain.high + spread + 0.3) * 10) / 10;
+  const pulled = sparkFor(rising, "2026-11", [pastGoal(lowGoal, "2026-08-01", "2026-11-08"), nowGoal(highGoal, "2026-11-08")]).view;
+  assert.equal(pulled.goals.length, 1, "only the near past goal");
+  near(sparkKg(pulled, pulled.goals[0].y), lowGoal, 0.001);
+  near(pulled.high, plain.high, 0.001, "the far goal leaves the top of the scale alone");
+});
+
+test("with no past goals, the goals of a log draw exactly what its one goal draws", () => {
+  const entries = weighIns(datesFrom("2026-08-20", "2026-11-12"), i => 86 - i * 0.06 + (i % 3) * 0.2);
+  for (const goal of [null, nowGoal(81, "2026-10-12", { stay: "around", stayRange: 0.5 }), nowGoal(83, "2026-08-01"), nowGoal(70, "2026-09-01")]) {
+    for (const month of ["2026-08", "2026-09", "2026-10", "2026-11"]) {
+      const one = sparkFor(entries, month, goal).view;
+      assert.deepEqual(sparkFor(entries, month, goalsOf({ goal, pastGoals: [] })).view, one, month);
+      assert.ok(one.goals.length <= 1 && one.ranges.length <= 1);
+    }
+  }
+});
+
 // The yearly summary's small charts: the same sparklineView over a year's
 // `first` and `through` from yearlyReports, as showYears in app.mjs pairs them.
 function yearSparkFor(entries, year, goal = null, { today = SPARK_TODAY, unit = "kg" } = {}) {
   const report = yearlyReports(entries, today, unit, goal).find(item => item.year === year);
-  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, goal });
+  const view = report && sparklineView(calculateTrend(entries, today).days, { first: report.first, through: report.through, ...Array.isArray(goal) ? { goals: goal } : { goal } });
   return { report, view };
 }
 const yearGoal = (weight, startDate, extra = {}) => normalizeGoal({ weight, startDate, startWeight: 90, rate: null, milestones: 4, ...extra }, "kg");
@@ -616,27 +757,27 @@ test("a year's goal line starts with the goal, and is left out for a year that e
   const entries = weighIns(datesFrom("2025-01-01", "2026-11-15"), i => 82 - i * 0.005);
   // A goal set on 1 July 2026 is drawn from July 1 in 2026, and not in 2025.
   const mid = yearSparkFor(entries, "2026", yearGoal(78, "2026-07-01"));
-  near(mid.view.goal.x1, sparkX(mid.report, "2026-07-01"), 0.01);
-  near(mid.view.goal.x2, SPARK_PLOT.right, 0.01);
-  near(sparkKg(mid.view, mid.view.goal.y), 78, 0.001);
+  near(mid.view.goals[0].x1, sparkX(mid.report, "2026-07-01"), 0.01);
+  near(mid.view.goals[0].x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(mid.view, mid.view.goals[0].y), 78, 0.001);
   assert.ok(mid.view.low <= 78, "the scale takes the goal in");
   const before = yearSparkFor(entries, "2025", yearGoal(78, "2026-07-01")).view;
-  assert.equal(before.goal, null, "a year that ended before the goal's start");
-  assert.equal(before.range, null);
+  assert.deepEqual(before.goals, [], "a year that ended before the goal's start");
+  assert.deepEqual(before.ranges, []);
   assert.deepEqual(before, yearSparkFor(entries, "2025").view, "and its scale leaves it out");
   // A goal set on the year's last day counts, and one set before the year runs from its left edge.
-  assert.notEqual(yearSparkFor(entries, "2025", yearGoal(79, "2025-12-31")).view.goal, null);
-  near(yearSparkFor(entries, "2025", yearGoal(79, "2024-06-01")).view.goal.x1, SPARK_PLOT.left, 0.01);
+  assert.equal(yearSparkFor(entries, "2025", yearGoal(79, "2025-12-31")).view.goals.length, 1);
+  near(yearSparkFor(entries, "2025", yearGoal(79, "2024-06-01")).view.goals[0].x1, SPARK_PLOT.left, 0.01);
   // 2025's averages run from about 82 down to about 80.2, so a goal within
   // that spread below its lowest shows, and one further doesn't.
   const { view: plain } = yearSparkFor(entries, "2025");
   const spread = plain.high - plain.low;
   assert.ok(spread > SPARK_MIN_SPAN, String(spread));
-  assert.notEqual(yearSparkFor(entries, "2025", yearGoal(Math.round((plain.low - spread + 0.05) * 100) / 100, "2025-01-01")).view.goal, null);
+  assert.equal(yearSparkFor(entries, "2025", yearGoal(Math.round((plain.low - spread + 0.05) * 100) / 100, "2025-01-01")).view.goals.length, 1);
   for (const far of [Math.round((plain.low - spread - 0.05) * 100) / 100, 70, 90]) {
     const { view } = yearSparkFor(entries, "2025", yearGoal(far, "2025-01-01", { stay: "around", stayRange: 0.5 }));
-    assert.equal(view.goal, null, String(far));
-    assert.equal(view.range, null, String(far));
+    assert.deepEqual(view.goals, [], String(far));
+    assert.deepEqual(view.ranges, [], String(far));
     assert.deepEqual([view.low, view.high], [plain.low, plain.high], "a far goal leaves the scale alone");
   }
 });
@@ -645,16 +786,16 @@ test("a year's goal to stay around adds its band from the goal's start, cut to t
   const entries = weighIns(datesFrom("2025-01-01", "2026-11-15"));
   const goal = extra => yearGoal(79.5, "2026-03-01", { stay: "around", stayRange: 0.3, ...extra });
   const { report, view } = yearSparkFor(entries, "2026", goal());
-  assert.equal(view.range.x, view.goal.x1);
-  near(view.range.x, sparkX(report, "2026-03-01"), 0.01);
-  near(view.range.x + view.range.width, SPARK_PLOT.right, 0.01);
-  near(sparkKg(view, view.range.y), 79.8, 0.001);
-  near(sparkKg(view, view.range.y + view.range.height), 79.2, 0.001);
+  assert.equal(view.ranges[0].x, view.goals[0].x1);
+  near(view.ranges[0].x, sparkX(report, "2026-03-01"), 0.01);
+  near(view.ranges[0].x + view.ranges[0].width, SPARK_PLOT.right, 0.01);
+  near(sparkKg(view, view.ranges[0].y), 79.8, 0.001);
+  near(sparkKg(view, view.ranges[0].y + view.ranges[0].height), 79.2, 0.001);
   const wide = yearSparkFor(entries, "2026", goal({ stayRange: 3 })).view;
-  assert.equal(wide.range.y, SPARK_PLOT.ceiling);
-  near(wide.range.y + wide.range.height, SPARK_PLOT.floor, 0.01);
-  assert.equal(yearSparkFor(entries, "2026", goal({ stay: "at" })).view.range, null);
-  assert.equal(yearSparkFor(entries, "2025", goal()).view.range, null, "none in the year before the goal");
+  assert.equal(wide.ranges[0].y, SPARK_PLOT.ceiling);
+  near(wide.ranges[0].y + wide.ranges[0].height, SPARK_PLOT.floor, 0.01);
+  assert.deepEqual(yearSparkFor(entries, "2026", goal({ stay: "at" })).view.ranges, []);
+  assert.deepEqual(yearSparkFor(entries, "2025", goal()).view.ranges, [], "none in the year before the goal");
 });
 
 test("a year's small chart is the same in kg, pounds and stones", () => {
@@ -665,4 +806,33 @@ test("a year's small chart is the same in kg, pounds and stones", () => {
     assert.notEqual(kg, null);
     for (const unit of ["lb", "st"]) assert.deepEqual(yearSparkFor(entries, year, goal, { unit }).view, kg, year + " in " + unit);
   }
+});
+
+test("a year draws each goal over its own dates, past goals included", () => {
+  const entries = weighIns(datesFrom("2025-01-01", "2026-11-15"), i => 82 - i * 0.005);
+  const goals = [
+    { id: "goal-a", ...yearGoal(80.5, "2024-06-01", { stay: "around", stayRange: 0.4 }), endDate: "2026-03-01" },
+    { id: "goal-b", ...yearGoal(70, "2026-03-01"), endDate: "2026-07-01" },
+    yearGoal(79.5, "2026-07-01")
+  ];
+  // 2025 is inside the first goal's dates: its line and band across the year.
+  const y2025 = yearSparkFor(entries, "2025", goals);
+  assert.equal(y2025.view.goals.length, 1);
+  near(y2025.view.goals[0].x1, SPARK_PLOT.left, 0.01);
+  near(y2025.view.goals[0].x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(y2025.view, y2025.view.goals[0].y), 80.5, 0.001);
+  assert.equal(y2025.view.ranges.length, 1);
+  near(y2025.view.ranges[0].x + y2025.view.ranges[0].width, SPARK_PLOT.right, 0.01);
+  // 2026: the first goal until March 1, its band with it, nothing for the far
+  // second goal, and the goal now from July 1.
+  const y2026 = yearSparkFor(entries, "2026", goals);
+  assert.equal(y2026.view.goals.length, 2);
+  near(y2026.view.goals[0].x2, sparkX(y2026.report, "2026-03-01"), 0.01);
+  near(sparkKg(y2026.view, y2026.view.goals[0].y), 80.5, 0.001);
+  near(y2026.view.goals[1].x1, sparkX(y2026.report, "2026-07-01"), 0.01);
+  near(y2026.view.goals[1].x2, SPARK_PLOT.right, 0.01);
+  near(sparkKg(y2026.view, y2026.view.goals[1].y), 79.5, 0.001);
+  assert.equal(y2026.view.ranges.length, 1);
+  assert.equal(y2026.view.ranges[0].x + y2026.view.ranges[0].width, y2026.view.goals[0].x2);
+  assert.ok(y2026.view.low > 75, "the far goal leaves the scale alone");
 });
