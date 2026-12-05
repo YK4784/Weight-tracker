@@ -83,13 +83,20 @@ export function syncProblemOf(failure) {
 export const GIVE_UP_FAILURES = 5;
 export const GIVE_UP_AFTER = 60 * 60_000;
 
-const serverError = failure => failure instanceof Refused && failure.status >= 500;
+// A 503 says the server can't serve anything just now, not that it failed
+// this change: the API answers one when Clerk's signing keys can't be fetched
+// to check the session token, and a read may meanwhile succeed elsewhere. So
+// it never counts toward a change's run, and the change waits.
+const unavailable = failure => failure instanceof Refused && failure.status === 503;
+const serverError = failure => failure instanceof Refused && failure.status >= 500 && !unavailable(failure);
 
 // A change's run of server errors in a row, { count, since }, after a send
 // that ended with `failure` at the time `now` (in ms): one more than `failed`,
 // the run before it, if the server failed again, or null, which ends the run,
-// for any other outcome. Being offline or signed out never counts.
+// for any other outcome. Being offline or signed out never counts. A 503
+// leaves the run as it was.
 export function failedRun(failed, failure, now) {
+  if (unavailable(failure)) return failed ?? null;
   if (!serverError(failure)) return null;
   return failed ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now };
 }

@@ -12,7 +12,8 @@ const PUBLISHABLE_KEY = "pk_test_" + btoa(HOST + "$");
 const ORIGIN = "https://baseline.test";
 const KID = "ins_key_1";
 
-const signing = await generateKeyPair("RS256");
+// Extractable, so a key set of its private key can be served below.
+const signing = await generateKeyPair("RS256", { extractable: true });
 const other = await generateKeyPair("RS256");
 const elliptic = await generateKeyPair("ES256");
 const JWKS = { keys: [{ ...(await exportJWK(signing.publicKey)), kid: KID, alg: "RS256", use: "sig" }] };
@@ -93,7 +94,11 @@ test("a request with no bearer token is refused without touching the key set", a
 test("when the key set can't be had, verifyUser throws KeysUnavailable, whatever the token", async () => {
   const failures = {
     "a rejected fetch": () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }); },
-    "a timeout": init => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))),
+    // jose's AbortSignal.timeout doesn't keep the process alive, so a timer does.
+    "a timeout": init => new Promise((_, reject) => {
+      const keepAlive = setInterval(() => {}, 1000);
+      init.signal.addEventListener("abort", () => { clearInterval(keepAlive); reject(init.signal.reason); }, { once: true });
+    }),
     "a 500": () => new Response("upstream error", { status: 500 }),
     "a 503": () => new Response("", { status: 503 }),
     "a redirect": () => new Response(null, { status: 302, headers: { Location: "https://elsewhere.test/" } }),
@@ -116,6 +121,7 @@ test("when the key set can't be had, verifyUser throws KeysUnavailable, whatever
   assert.equal(codes["a 500"], "ERR_JOSE_GENERIC");
   assert.equal(codes["invalid JSON"], "ERR_JOSE_GENERIC");
   assert.equal(codes["a body that isn't a key set"], "ERR_JWKS_INVALID");
+  assert.equal(codes["a key set of private keys"], "ERR_JWKS_INVALID");
 });
 
 test("once the key set can be had again, tokens are checked again", async () => {

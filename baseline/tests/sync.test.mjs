@@ -124,10 +124,13 @@ test("the thresholds for a change the server keeps failing are five failures ove
 });
 
 test("a server error starts a change's run or adds to it, and any other outcome ends it", () => {
-  for (const name of ["server error", "bad gateway", "unavailable"]) {
+  for (const name of ["server error", "bad gateway"]) {
     assert.deepEqual(failedRun(null, FAILURES[name], START), { count: 1, since: START }, name);
     assert.deepEqual(failedRun(run(3), FAILURES[name], LATER), { count: 4, since: START }, name);
   }
+  // A 503 never counts and leaves the run as it was.
+  assert.equal(failedRun(null, FAILURES.unavailable, LATER), null);
+  assert.deepEqual(failedRun(run(3), FAILURES.unavailable, LATER), run(3));
   // Being offline or signed out, or any other outcome, never counts, and ends the run.
   for (const name of Object.keys(FAILURES).filter(name => !["server error", "bad gateway", "unavailable"].includes(name))) {
     assert.equal(failedRun(run(3), FAILURES[name], LATER), null, name);
@@ -136,7 +139,7 @@ test("a server error starts a change's run or adds to it, and any other outcome 
 });
 
 test("a change the server keeps failing stays until all three thresholds are met", () => {
-  for (const name of ["server error", "bad gateway", "unavailable"]) {
+  for (const name of ["server error", "bad gateway"]) {
     const failure = FAILURES[name];
     // Below the count.
     assert.deepEqual(syncOutcome({ failure, failed: run(GIVE_UP_FAILURES - 1), readAt: LATER, now: LATER + GIVE_UP_AFTER }), STOP, name);
@@ -153,18 +156,31 @@ test("a change the server keeps failing stays until all three thresholds are met
 });
 
 test("once it has failed five times over an hour and the log was read since, it's dropped and the user told", () => {
-  for (const name of ["server error", "bad gateway", "unavailable"]) {
+  for (const name of ["server error", "bad gateway"]) {
     for (const [count, now] of [[GIVE_UP_FAILURES, LATER], [GIVE_UP_FAILURES * 20, LATER + GIVE_UP_AFTER]]) {
       assert.deepEqual(syncOutcome({ failure: FAILURES[name], failed: run(count), readAt: READ, now }), { kind: "rejected", remove: true }, name);
     }
   }
 });
 
+test("a 503, as the API answers when sign-in can't be checked, never drops a change that waited, however long its run", () => {
+  // During an outage of Clerk's keys, one server can answer a read from its
+  // cached keys while another answers the change with a 503.
+  for (const [count, now] of [[GIVE_UP_FAILURES, LATER], [GIVE_UP_FAILURES * 20, LATER + GIVE_UP_AFTER]]) {
+    const failed = failedRun(run(count), FAILURES.unavailable, now);
+    for (const readAt of [null, READ]) {
+      assert.deepEqual(syncOutcome({ failure: FAILURES.unavailable, failed, readAt, now }), { kind: "stop", remove: false, problem: "server" }, `${count}, read at ${readAt}`);
+    }
+  }
+  // A change the user is waiting for is undone with Try again, as for any other server error.
+  assert.deepEqual(syncOutcome({ failure: FAILURES.unavailable, fresh: true }), { kind: "failed", remove: true });
+});
+
 test("a long run of server errors changes nothing for any other outcome", () => {
   const failed = run(GIVE_UP_FAILURES * 20);
   const now = LATER + GIVE_UP_AFTER;
   // A change the user is waiting for fails as before, with Try again.
-  for (const name of ["server error", "bad gateway", "unavailable"]) {
+  for (const name of ["server error", "bad gateway"]) {
     assert.deepEqual(syncOutcome({ failure: FAILURES[name], fresh: true, failed, readAt: READ, now }), { kind: "failed", remove: true }, name);
   }
   // A 422, as the server answers a change the database turned down, is dropped as other 4xx are.
