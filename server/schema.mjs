@@ -1,7 +1,38 @@
+// Adds `columns` to `table`, each a column definition as ADD COLUMN takes it,
+// but only while one of them is missing. ADD COLUMN IF NOT EXISTS takes the
+// table's AccessExclusiveLock before it finds the column is there, and holds
+// it until the cold start commits, so every request on the table would queue
+// behind it. Two cold starts that both find a column missing are still safe:
+// the second waits for the first, then skips what it added.
+const addColumns = (table, ...columns) => `DO $$
+  BEGIN
+    IF EXISTS (SELECT 1 FROM unnest(ARRAY[${columns.map(column => `'${column.split(" ")[0]}'`).join(", ")}]) AS wanted(name)
+               WHERE NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${table}') AND attname = wanted.name AND NOT attisdropped)) THEN
+      ALTER TABLE ${table}
+        ${columns.map(column => "ADD COLUMN IF NOT EXISTS " + column).join(",\n        ")};
+    END IF;
+  END $$`;
+
+// Makes the index `name` on `table`, only while it's missing: CREATE INDEX IF
+// NOT EXISTS takes the table's ShareLock, which blocks every write to it, even
+// when the index is there. An index another cold start has just made is left
+// as it is, and that error is ignored.
+const createIndex = (name, table, columns) => `DO $$
+  BEGIN
+    IF to_regclass('${name}') IS NULL THEN
+      CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${columns});
+    END IF;
+  EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;
+  END $$`;
+
 // The database tables. The API applies these on each cold start, so every
-// statement must be safe to run again against an existing database. Every
-// table holds rows keyed by the Clerk user_id, and deleting an account or its
-// data deletes them from each (see deleteRows in store.mjs).
+// statement must be safe to run again against an existing database, and on a
+// database that's up to date it must take no lock that blocks the app's reads
+// or writes: each change checks the catalog first and runs only when there's
+// something to do (npm test checks no statement starts with a bare ALTER TABLE
+// or CREATE INDEX). CREATE TABLE IF NOT EXISTS locks nothing when the table is
+// there. Every table holds rows keyed by the Clerk user_id, and deleting an
+// account or its data deletes them from each (see deleteRows in store.mjs).
 export const schema = [
   `CREATE TABLE IF NOT EXISTS profiles (
     user_id text PRIMARY KEY,
@@ -24,12 +55,12 @@ export const schema = [
   // its start weight and is checked in parseOp. A CHECK across both columns
   // would fail every later update to a profile that holds an older, faster
   // goal, including a change of units and the reminder run's reminded_on.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS goal_kg numeric(6, 2) CHECK (goal_kg > 0 AND goal_kg <= 2000),
-    ADD COLUMN IF NOT EXISTS goal_start_date date,
-    ADD COLUMN IF NOT EXISTS goal_start_kg numeric(6, 2) CHECK (goal_start_kg > 0 AND goal_start_kg <= 2000),
-    ADD COLUMN IF NOT EXISTS goal_rate_kg_week numeric(4, 3) CHECK (goal_rate_kg_week > 0 AND goal_rate_kg_week <= 5),
-    ADD COLUMN IF NOT EXISTS goal_milestones smallint CHECK (goal_milestones BETWEEN 1 AND 20)`,
+  addColumns("profiles",
+    "goal_kg numeric(6, 2) CHECK (goal_kg > 0 AND goal_kg <= 2000)",
+    "goal_start_date date",
+    "goal_start_kg numeric(6, 2) CHECK (goal_start_kg > 0 AND goal_start_kg <= 2000)",
+    "goal_rate_kg_week numeric(4, 3) CHECK (goal_rate_kg_week > 0 AND goal_rate_kg_week <= 5)",
+    "goal_milestones smallint CHECK (goal_milestones BETWEEN 1 AND 20)"),
   // Databases made before weights were kept to 0.01 kg (and rates to 0.001 kg a
   // week) had one decimal fewer. Widening keeps every value. It only runs while
   // a column is still narrow, so later cold starts don't lock the tables.
@@ -50,25 +81,25 @@ export const schema = [
   // model.mjs), and the range for "around" in kg to 0.01. Both null for a goal
   // saved before the choice existed, and for no goal. The range's CHECK is the
   // storage bound; set-goal in ops.mjs checks the 0.2 to 5 kg a goal can have.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS goal_stay text CHECK (goal_stay IN ('at', 'around', 'beyond')),
-    ADD COLUMN IF NOT EXISTS goal_stay_range_kg numeric(4, 2) CHECK (goal_stay_range_kg > 0 AND goal_stay_range_kg <= 10)`,
+  addColumns("profiles",
+    "goal_stay text CHECK (goal_stay IN ('at', 'around', 'beyond'))",
+    "goal_stay_range_kg numeric(4, 2) CHECK (goal_stay_range_kg > 0 AND goal_stay_range_kg <= 10)"),
   // An optional note on a weigh-in (see cleanNote in model.mjs). No note is
   // null, never "". char_length counts characters, as noteLength does.
-  `ALTER TABLE weigh_ins
-    ADD COLUMN IF NOT EXISTS note text CHECK (char_length(note) BETWEEN 1 AND 100)`,
+  addColumns("weigh_ins",
+    "note text CHECK (char_length(note) BETWEEN 1 AND 100)"),
   // The units the app shows (see normalizeUnits in model.mjs). "st" is stones
   // and pounds, and "ft" is feet and inches.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS weight_unit text NOT NULL DEFAULT 'kg' CHECK (weight_unit IN ('kg', 'lb', 'st')),
-    ADD COLUMN IF NOT EXISTS height_unit text NOT NULL DEFAULT 'cm' CHECK (height_unit IN ('cm', 'ft'))`,
+  addColumns("profiles",
+    "weight_unit text NOT NULL DEFAULT 'kg' CHECK (weight_unit IN ('kg', 'lb', 'st'))",
+    "height_unit text NOT NULL DEFAULT 'cm' CHECK (height_unit IN ('cm', 'ft'))"),
   // The daily reminder (see normalizeReminder in model.mjs): an hour in the
   // account's time zone, null when off. reminded_on is the local date of the
   // last reminder sent, so a day never gets two.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS reminder_hour smallint CHECK (reminder_hour BETWEEN 0 AND 23),
-    ADD COLUMN IF NOT EXISTS time_zone text CHECK (char_length(time_zone) BETWEEN 1 AND 64),
-    ADD COLUMN IF NOT EXISTS reminded_on date`,
+  addColumns("profiles",
+    "reminder_hour smallint CHECK (reminder_hour BETWEEN 0 AND 23)",
+    "time_zone text CHECK (char_length(time_zone) BETWEEN 1 AND 64)",
+    "reminded_on date"),
   // The devices that get reminders, one push subscription each (see
   // parseSubscription in push.mjs). A device belongs to the account that last
   // turned reminders on with it.
@@ -79,7 +110,7 @@ export const schema = [
     auth text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
-  `CREATE INDEX IF NOT EXISTS push_subscriptions_user_id ON push_subscriptions (user_id)`,
+  createIndex("push_subscriptions_user_id", "push_subscriptions", "user_id"),
   // Waist measurements at the navel for the body fat estimate (see bodyFat in
   // model.mjs), one a day at most. Centimeters to 0.01, so a waist entered in
   // inches reads back as entered (see roundWaist).
@@ -91,19 +122,19 @@ export const schema = [
     PRIMARY KEY (user_id, date)
   )`,
   // Which body fat formula applies. Null until the first waist is logged.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS sex text CHECK (sex IN ('male', 'female'))`,
+  addColumns("profiles",
+    "sex text CHECK (sex IN ('male', 'female'))"),
   // Choices about what the app shows, such as hiding BMI, as one JSON object
   // (see PREFERENCE_KEYS in model.mjs). A key that isn't set takes its default,
   // so a new key needs no migration. Changes merge into it (see store.mjs).
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS preferences jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(preferences) = 'object')`,
+  addColumns("profiles",
+    "preferences jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(preferences) = 'object')"),
   // The version of the health data policy the account agreed to (see
   // CONSENT_VERSION in model.mjs) and when the server received the agreement.
   // Both null until the account agrees. Deleting the data deletes them too.
-  `ALTER TABLE profiles
-    ADD COLUMN IF NOT EXISTS consent_version text CHECK (char_length(consent_version) BETWEEN 1 AND 32),
-    ADD COLUMN IF NOT EXISTS consented_at timestamptz`,
+  addColumns("profiles",
+    "consent_version text CHECK (char_length(consent_version) BETWEEN 1 AND 32)",
+    "consented_at timestamptz"),
   // Imports from a file (see merge-import in store.mjs), one row each, so one
   // can be undone: its id, which the app makes, where it came from and when it
   // was made. Each weigh-in an import added names it in weigh_ins.import_batch,
@@ -116,14 +147,14 @@ export const schema = [
     source text NOT NULL CHECK (source ~ '^[a-z0-9][a-z0-9-]{0,31}$'),
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
-  `CREATE INDEX IF NOT EXISTS import_batches_user_id ON import_batches (user_id)`,
-  `ALTER TABLE weigh_ins
-    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64),
-    ADD COLUMN IF NOT EXISTS source text CHECK (source ~ '^[a-z0-9][a-z0-9-]{0,31}$')`,
+  createIndex("import_batches_user_id", "import_batches", "user_id"),
+  addColumns("weigh_ins",
+    "import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)",
+    "source text CHECK (source ~ '^[a-z0-9][a-z0-9-]{0,31}$')"),
   // The import a waist measurement came from (see merge-waists in store.mjs),
   // as for weigh-ins: saving it again takes it out. Null for one saved in Baseline.
-  `ALTER TABLE waist_measurements
-    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
+  addColumns("waist_measurements",
+    "import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)"),
   // Goals the account has moved on from with "Start a new goal" (see
   // replace-goal in store.mjs), each kept whole, as the goal columns of
   // profiles held it, with the last day it was the goal (inclusive). The app
@@ -143,11 +174,11 @@ export const schema = [
     end_date date NOT NULL CHECK (end_date >= start_date),
     archived_at timestamptz NOT NULL DEFAULT now()
   )`,
-  `CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)`,
+  createIndex("past_goals_user_id", "past_goals", "user_id"),
   // The import a past goal came from (see merge-past-goals in store.mjs), as
   // for weigh-ins and waists. Null for one kept with "Start a new goal".
-  `ALTER TABLE past_goals
-    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
+  addColumns("past_goals",
+    "import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)"),
   // The first check of the agreement, which no longer runs: its FOR SHARE let
   // two changes for one account both hold the profile row and then deadlock
   // when each went on to update it. require_consent_locked below replaced it.
