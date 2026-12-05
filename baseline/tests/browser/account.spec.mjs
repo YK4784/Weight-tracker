@@ -201,6 +201,17 @@ test.describe("the avatar menu", () => {
     await expectClean(page, problems);
   });
 
+  test("in Clerk's multi-session mode, Sign out of all accounts is hidden too", async ({ page, problems }) => {
+    await page.addInitScript(() => { window.__fakeClerkMultiSession = true; });
+    await openOverview(page);
+    await openMenu(page);
+    await expect(page.locator("#user-button .cl-userButtonPopoverActionButton__signOutAll")).toHaveCount(1);
+    await expect(page.locator("#user-button .cl-userButtonPopoverActionButton__signOutAll")).toBeHidden();
+    await expect(clerkSignOut(page)).toBeHidden();
+    await expect(items(page)).toHaveCount(2);
+    await expectClean(page, problems);
+  });
+
   test("with changes waiting, asks first with the same warning as Settings' Sign out, and Cancel keeps everything", async ({ page, problems }) => {
     await openOverview(page);
     await leaveWaiting(page);

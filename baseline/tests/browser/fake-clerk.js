@@ -25,7 +25,9 @@
 // userButtonPopoverActionButton__signOut: { display: "none" } hides Sign out.
 // As in Clerk, a custom item with onClick needs mountIcon and unmountIcon, or
 // it's dropped with a console error. Choosing an item closes the menu, and so
-// do Escape and the avatar button, which then has focus again.
+// do Escape and the avatar button, which then has focus again. An init script
+// that sets window.__fakeClerkMultiSession = true adds, as Clerk's
+// multi-session mode does, its Sign out of all accounts after Sign out.
 (() => {
   const listeners = new Set();
   const SIGNED_IN_KEY = "fake-clerk.signed-in";
@@ -169,6 +171,9 @@
     // session has ended. Here the listeners hear of it, as they would after
     // the reload.
     add(styled(button("userButtonPopoverActionButton", "signOut", "Sign out"), "userButtonPopoverActionButton__signOut", elements), () => clerk.signOut());
+    if (window.__fakeClerkMultiSession === true) {
+      add(styled(button("userButtonPopoverActionButton", "signOutAll", "Sign out of all accounts"), "userButtonPopoverActionButton__signOutAll", elements), () => clerk.signOut());
+    }
     node.__fakeClerkUnmount = unmounts;
     node.replaceChildren(trigger, menu);
   }
