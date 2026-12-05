@@ -503,33 +503,85 @@ test.describe("a session that ends without Baseline's Sign out", () => {
     await expectClean(page, problems);
   });
 
-  test("when a write to the outbox fails, the copy left in storage goes rather than be kept, and the sign-in page says how many changes couldn't be kept", async ({ page, network, problems }, testInfo) => {
+  // Saves today's weigh-in from the entry form, or on a phone, the log sheet.
+  async function saveToday(page, weight, testInfo) {
+    const name = testInfo.project.name === "phone" ? "sheet" : "entry";
+    if (name === "sheet" && !await page.locator("#log-sheet").isVisible()) await page.locator("#log-bar-button").click();
+    await page.locator("#" + name + "-weight").fill(String(weight));
+    await page.locator("#" + name + "-save").click();
+  }
+
+  // Offline, a weigh-in is saved on this device, then writes to the outbox
+  // fail, as when storage is full, so the next one is kept only in the page,
+  // while storage still lists the first. `full(page, false)` lets writes
+  // through again.
+  const full = (page, on) => page.evaluate(([prefix, on]) => {
+    if (!window.__setItem) {
+      window.__setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (window.__outboxFull && String(key).startsWith(prefix)) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+        return window.__setItem.call(this, key, value);
+      };
+    }
+    window.__outboxFull = on;
+  }, [OUTBOX_PREFIX, on]);
+
+  async function oneStoredOneInPage(page, network, testInfo) {
     await openOverview(page);
     await network.offline();
-    // A change saved earlier, which storage still lists, then writes to the
-    // outbox fail, as when storage is full, so it lives only in the page.
-    await leaveKept(page, KEPT.slice(0, 1));
-    await page.evaluate(prefix => {
-      const setItem = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (String(key).startsWith(prefix)) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-        return setItem.call(this, key, value);
-      };
-    }, OUTBOX_PREFIX);
-    const name = testInfo.project.name === "phone" ? "sheet" : "entry";
-    if (name === "sheet") await page.locator("#log-bar-button").click();
-    await page.locator("#" + name + "-weight").fill("77.7");
-    await page.locator("#" + name + "-save").click();
+    await saveToday(page, 77.7, testInfo);
+    await expect.poll(() => outbox(page)).toHaveLength(1);
+    await full(page, true);
+    await saveToday(page, 77.6, testInfo);
     await expect(page.locator("#toast-message")).toContainText("Kept in this tab only");
+    const stored = await outbox(page);
+    expect(stored.map(item => item.change.weight)).toEqual([77.7]);
+    return stored;
+  }
 
+  // Offline, the app logs each change it couldn't send yet, and nothing else.
+  const offlineClean = (page, problems) => {
+    problems.consoleErrors = problems.consoleErrors.filter(text => !/^Unreachable:/.test(text));
+    return expectClean(page, problems);
+  };
+
+  test("once writes to the outbox fail, a session that ends keeps what storage holds and says how many changes only the tab held", async ({ page, network, changes, problems }, testInfo) => {
+    const stored = await oneStoredOneInPage(page, network, testInfo);
     await endSession(page);
     await expect(page.locator("#sign-in")).toBeVisible();
     await expect(page.locator("#auth-notice")).toHaveText(lostInPageNotice(1));
-    await expect(page.locator("#kept-notice")).toBeHidden();
-    expect(await rawOutbox(page)).toBeNull();
-    // Offline, the app logs the change it couldn't send yet, and nothing else.
-    problems.consoleErrors = problems.consoleErrors.filter(text => !/^Unreachable:/.test(text));
-    await expectClean(page, problems);
+    await expect(page.locator("#kept-notice-text")).toHaveText(keptNotice(1));
+    expect(await outbox(page)).toEqual(stored);
+    expect(changes).toEqual([]);
+    await offlineClean(page, problems);
+  });
+
+  test("once writes to the outbox fail, a session that ends drops from storage what the tab has synced since, and keeps what another tab added", async ({ page, network, changes, problems }, testInfo) => {
+    await oneStoredOneInPage(page, network, testInfo);
+    // Back online, the tab sends both from the page, and storage's copy of
+    // the first is out of date.
+    await network.online();
+    await expect.poll(() => changes.length).toBe(2);
+    await expect(page.locator("#log-status")).toBeHidden();
+    expect(changes.map(change => change.weight)).toEqual([77.7, 77.6]);
+    // Storage works again, and another tab adds a change of its own.
+    await full(page, false);
+    const other = await page.context().newPage();
+    await other.goto("/health-data-privacy.html");
+    const added = { id: "added", change: { op: "save-weight", date: "2026-12-12", weight: 77.5 } };
+    await other.evaluate(([key, item]) => {
+      const record = JSON.parse(localStorage.getItem(key));
+      record.changes.push(item);
+      localStorage.setItem(key, JSON.stringify(record));
+    }, [outboxKeyFor(USER_ID), added]);
+
+    await endSession(page);
+    await expect(page.locator("#sign-in")).toBeVisible();
+    await expect(page.locator("#kept-notice-text")).toHaveText(keptNotice(1));
+    await expect(page.locator("#auth-notice")).toBeHidden();
+    expect(await outbox(page)).toEqual([added]);
+    await other.close();
+    await offlineClean(page, problems);
   });
 
   // Where the browser blocks storage, changes wait only in the page (see

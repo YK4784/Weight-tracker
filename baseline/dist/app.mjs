@@ -1726,14 +1726,13 @@ function signOutIcon() {
 // account's changes that haven't synced, so they sync when it signs in again,
 // and the sign-in screen says how many wait (see showKeptChanges). Changes
 // kept only in the page, where storage is blocked or a write failed, can't
-// outlive the log, so the sign-in screen says how many went. Then whatever
-// storage still holds is an older copy of the outbox, which may list changes
-// that have synced since, so it goes too rather than be sent again.
+// outlive the log, so the sign-in screen says how many went, and storage's
+// older copy loses the ones that have synced since (see release in sync.mjs).
 function showSignedOut() {
   const signingOut = account !== null;
   const deliberate = ownSignOut || signingOut && marked(account.id);
-  const lost = !deliberate && outbox.inPage ? outbox.length : 0;
-  closeLog({ keepOutbox: !deliberate && !outbox.inPage });
+  const lost = deliberate ? 0 : outbox.release();
+  closeLog({ keepOutbox: !deliberate });
   if (lost) authNotice = lostInPageNotice(lost);
   // Clerk's sign-in steps live in the hash ("#/factor-one"), so drop the app's
   // own views from it. A #log link opened while signed out waits for sign-in

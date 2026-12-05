@@ -4,7 +4,7 @@
 // send comes from syncOutcome here, so each branch is tested in Node. Nothing
 // here reads the page: the Outbox is handed its storage.
 
-import { readOutbox, writeOutbox } from "./account.mjs";
+import { outboxKeyFor, readOutbox, writeOutbox } from "./account.mjs";
 import { Refused, Unreachable, lacksConsent, turnedDown } from "./request.mjs";
 
 // One user's outbox: every change that can wait, from the moment it's made
@@ -14,6 +14,10 @@ import { Refused, Unreachable, lacksConsent, turnedDown } from "./request.mjs";
 export class Outbox {
   items = []; // [{ id, change, failed? }], oldest first (see readOutbox).
   inPage = false; // Whether storage failed, so the outbox lives only in this page.
+  // The ids this page held as storage failed. Their copies in storage stop
+  // following the page from then on, so they're out of date once it sends
+  // or drops them (see release).
+  stale = new Set();
 
   // `storage` returns the Storage, localStorage in the page. It's called on
   // each use, since reading localStorage itself throws where storage is blocked.
@@ -31,13 +35,20 @@ export class Outbox {
   reset(userId = null) {
     this.items = [];
     this.inPage = false;
+    this.stale = new Set();
     this.userId = userId;
+  }
+
+  // From now on the outbox lives only in this page.
+  moveIntoPage() {
+    this.inPage = true;
+    this.stale = new Set(this.items.map(item => item.id));
   }
 
   // Reads the outbox again, in case another tab changed it.
   load() {
     if (this.inPage) return;
-    try { this.items = readOutbox(this.storage(), this.userId); } catch { this.inPage = true; }
+    try { this.items = readOutbox(this.storage(), this.userId); } catch { this.moveIntoPage(); }
   }
 
   // Changes the outbox in storage, or only in the page if storage fails.
@@ -51,7 +62,7 @@ export class Outbox {
         this.items = next;
         return;
       } catch {
-        this.inPage = true;
+        this.moveIntoPage();
       }
     }
     this.items = edit(this.items);
@@ -61,7 +72,36 @@ export class Outbox {
   // once the device's copy had gone. If that fails, they live only in the page.
   persist() {
     if (this.inPage) return;
-    try { writeOutbox(this.storage(), this.userId, this.items); } catch { this.inPage = true; }
+    try { writeOutbox(this.storage(), this.userId, this.items); } catch { this.moveIntoPage(); }
+  }
+
+  // Before a log whose outbox lives only in this page closes, keeping the
+  // outbox in storage (see showSignedOut in app.mjs): storage's copy loses the
+  // changes this page has sent or dropped since storage failed, and keeps the
+  // ones it still holds and any another tab added. Resolves to how many of
+  // this page's changes storage doesn't hold, which can't be kept. If storage
+  // can't be put right, its copy goes, so nothing sent is sent again.
+  release() {
+    if (!this.inPage) return 0;
+    let kept = [];
+    try {
+      const storage = this.storage();
+      const held = new Set(this.items.map(item => item.id));
+      const stored = readOutbox(storage, this.userId);
+      kept = stored.filter(item => !this.stale.has(item.id) || held.has(item.id));
+      if (kept.length < stored.length) {
+        try {
+          writeOutbox(storage, this.userId, kept);
+        } catch {
+          kept = [];
+          storage.removeItem(outboxKeyFor(this.userId));
+        }
+      }
+    } catch {
+      kept = [];
+    }
+    const inStorage = new Set(kept.map(item => item.id));
+    return this.items.filter(item => !inStorage.has(item.id)).length;
   }
 }
 
