@@ -4,8 +4,9 @@ import { TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations }
 
 // The service worker, sw.js, in a real browser: it keeps the app's files under
 // the enforced CSP, the app opens from them with no connection, a weigh-in
-// saved offline is sent once back online, and older caches go when it
-// activates. Only the offline-shell project runs this file, with the worker
+// saved offline is sent once back online, older caches go when it activates,
+// and after a deploy whose modules don't fit together, the page recovers once
+// from the copy (with start.js). Only the offline-shell project runs this file, with the worker
 // allowed (see playwright.config.mjs). Elements are found by id and number.
 
 // CACHE and SHELL as sw.js has them, read as worker.test.mjs reads them.
@@ -28,15 +29,27 @@ async function workerInControl(page) {
   await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
 }
 
-// The cache names this origin has, and the SHELL entries missing from CACHE.
+// The caches this origin has, with the set of files new pages open from
+// (named in CACHE's record, see sw.js) as "current set", and the SHELL
+// entries that set is missing.
 const cacheState = page => page.evaluate(async ([name, shell]) => {
   const names = await caches.keys();
-  if (!names.includes(name)) return { names, missing: shell };
-  const cache = await caches.open(name);
+  const record = names.includes(name) ? await (await caches.open(name)).match(new URL("__baseline/current", location.href).href) : null;
+  const current = record ? await record.text() : null;
   const missing = [];
-  for (const path of shell) if (!await cache.match(new URL(path, location.href).href)) missing.push(path);
-  return { names, missing };
+  const set = current && names.includes(current) ? await caches.open(current) : null;
+  for (const path of shell) if (!set || !await set.match(new URL(path, location.href).href)) missing.push(path);
+  return { names: names.map(cache => cache === current ? "current set" : cache).sort(), missing };
 }, [CACHE, SHELL]);
+// One whole set, and nothing from earlier versions.
+const WHOLE = { names: [CACHE, "current set"], missing: [] };
+
+// The current set's copy of a file.
+const copyOf = (page, path) => page.evaluate(async ([name, path]) => {
+  const record = await (await caches.open(name)).match(new URL("__baseline/current", location.href).href);
+  const copy = record && await (await caches.open(await record.text())).match(new URL(path, location.href).href);
+  return copy ? copy.text() : null;
+}, [CACHE, path]);
 
 // No connection at all: context.setOffline reaches the worker's own fetches,
 // and /api/log, which the test answers from the store, fails as with no
@@ -106,14 +119,14 @@ async function expectClean(page, problems) {
 
 test("the first load online caches every file the app needs, under the current name", async ({ page, problems }) => {
   await openOnline(page);
-  await expect.poll(() => cacheState(page)).toEqual({ names: [CACHE], missing: [] });
+  await expect.poll(() => cacheState(page)).toEqual(WHOLE);
   await expectClean(page, problems);
 });
 
 test("offline, a reload opens the app from the cache with the log kept on this device", async ({ page, problems }) => {
   const net = await connection(page);
   await openOnline(page);
-  await expect.poll(() => cacheState(page)).toEqual({ names: [CACHE], missing: [] });
+  await expect.poll(() => cacheState(page)).toEqual(WHOLE);
   await reloadOffline(page, net, problems);
   await expectClean(page, problems);
 });
@@ -121,7 +134,7 @@ test("offline, a reload opens the app from the cache with the log kept on this d
 test("a weigh-in saved offline, with the worker in control, is sent once back online", async ({ page, store, sent, problems }) => {
   const net = await connection(page);
   await openOnline(page);
-  await expect.poll(() => cacheState(page)).toEqual({ names: [CACHE], missing: [] });
+  await expect.poll(() => cacheState(page)).toEqual(WHOLE);
   await reloadOffline(page, net, problems);
 
   await page.locator("#entry-weight").fill("80.1");
@@ -156,6 +169,69 @@ test("a cache from an earlier version is deleted when the worker activates", asy
   expect(await page.evaluate(() => caches.keys())).toEqual([older]);
 
   await openOnline(page);
-  await expect.poll(() => cacheState(page)).toEqual({ names: [CACHE], missing: [] });
+  await expect.poll(() => cacheState(page)).toEqual(WHOLE);
   await expectClean(page, problems);
 });
+
+// Deploy B, served through the context's routes, which reach the worker's own
+// requests: its app.mjs imports an export only B's model.mjs has, and marks
+// the page with data-deploy="B". `model` says what B's model.mjs does:
+// "fails" (a 503), "hangs" (never answers) or "whole" (B's own file).
+async function deployB(page) {
+  const dist = new URL("../../dist/", import.meta.url);
+  const app = 'import { DEPLOY } from "./model.mjs";\n' + await readFile(new URL("app.mjs", dist), "utf8") + 'document.documentElement.dataset.deploy = DEPLOY;\n';
+  const model = await readFile(new URL("model.mjs", dist), "utf8") + 'export const DEPLOY = "B";\n';
+  const served = { model: "fails" };
+  const context = page.context();
+  await context.route(url => url.pathname === "/app.mjs", route => route.fulfill({ status: 200, contentType: "text/javascript", body: app }));
+  await context.route(url => url.pathname === "/model.mjs", route => {
+    if (served.model === "fails") return route.fulfill({ status: 503, contentType: "text/plain", body: "Service unavailable" });
+    if (served.model === "hangs") return; // Never answered.
+    return route.fulfill({ status: 200, contentType: "text/javascript", body: model });
+  });
+  return served;
+}
+
+for (const broken of ["fails", "hangs"]) {
+  test(`after a deploy whose model.mjs ${broken}, the page reloads once and runs all of the copy, and once the deploy is whole it runs all of it`, async ({ page, problems }) => {
+    test.setTimeout(60_000);
+    await openOnline(page);
+    await expect.poll(() => cacheState(page)).toEqual(WHOLE);
+    const before = await copyOf(page, "app.mjs");
+
+    const served = await deployB(page);
+    served.model = broken;
+    // The page's loads, by query string. The page that failed leaves its
+    // console errors behind, so only what the recovered page logs counts.
+    const loads = [];
+    page.on("request", request => {
+      if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+      const search = new URL(request.url()).search;
+      loads.push(search);
+      if (search.includes("recover")) problems.consoleErrors.length = problems.errors.length = 0;
+    });
+    await page.reload();
+    await expect(page.locator("#hero")).toBeVisible({ timeout: 30_000 });
+    expect(loads).toEqual(["", "?recover=1"]);
+    expect(new URL(page.url()).search).toBe("");
+    // All of deploy A: started, without B's mark, and the log on the page.
+    expect(await page.evaluate(() => [document.documentElement.hasAttribute("data-started"), document.documentElement.dataset.deploy ?? null])).toEqual([true, null]);
+    await expect.poll(() => numberIn(page.locator("#weight-value"))).toBeCloseTo(latest.weight, 1);
+    // The refresh that failed left the copy as it was.
+    expect(await copyOf(page, "app.mjs")).toBe(before);
+    await expectClean(page, problems);
+
+    // Deploy B whole: the next load runs all of it, from the network.
+    served.model = "whole";
+    loads.length = 0;
+    await page.reload();
+    await expect(page.locator("#hero")).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.deploy)).toBe("B");
+    expect(loads).toEqual([""]);
+    await expect.poll(() => numberIn(page.locator("#weight-value"))).toBeCloseTo(latest.weight, 1);
+    // A refresh that hangs holds the next one back (see REFRESH_TIMEOUT in
+    // sw.js), so only after a failure does B become the copy at once.
+    if (broken === "fails") await expect.poll(() => copyOf(page, "model.mjs")).toMatch(/export const DEPLOY = "B";/);
+    await expectClean(page, problems);
+  });
+}

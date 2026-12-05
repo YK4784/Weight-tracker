@@ -52,7 +52,7 @@ Everything below is calculated in the browser by `baseline/dist/model.mjs` from 
 - **The API** is one Vercel function, `/api/log`. `GET` returns the signed-in user's whole log. `POST` applies one change, named by its `op` (such as `save-weight`, `set-goal` or `merge-import`, all listed in `server/ops.mjs`), and returns the updated log. `api/remind.mjs` sends the hourly reminders on a Vercel schedule, and `api/csp-report.mjs` logs Content Security Policy reports.
 - **The database** is Postgres on [Neon](https://neon.com), with six tables keyed by the Clerk user ID: `profiles`, `weigh_ins`, `waist_measurements`, `push_subscriptions`, `import_batches` and `past_goals`. The API creates them on a cold start, so there are no migrations. Every query names the user, and row-level security enforces the same limit in the database.
 - **Reminders** are Web Push messages. `server/push.mjs` encrypts them (RFC 8291) and signs them (VAPID) itself, with no push library. The server's only runtime dependencies are `@neondatabase/serverless` and `jose`.
-- **Offline**, the service worker (`baseline/dist/sw.js`) keeps the app's own files. It tries the network first and falls back to its copy after 3 seconds. Changes wait in an outbox in `localStorage` (`sync.mjs`) and go to the server one at a time, in order.
+- **Offline**, the service worker (`baseline/dist/sw.js`) keeps the app's own files as one whole set from a single deploy. A page tries the network first and falls back to the copy after 3 seconds, then gets every file from wherever it came from, so it never runs a mix of two deploys. If the app still fails to start, `start.js` reloads the page once from the copy. Changes wait in an outbox in `localStorage` (`sync.mjs`) and go to the server one at a time, in order.
 
 ### Repository layout
 
@@ -82,6 +82,7 @@ baseline/
     auth.mjs               Clerk
     config.mjs             Clerk's publishable key and the VAPID public key
     sw.js                  The service worker
+    start.js               Reloads once from the worker's copy if the app doesn't start
     health-data-privacy.html  The health data privacy policy
   serve.mjs              Local server for the app and API, with vercel.json's headers
   tests/                 Node tests, and Playwright tests in browser/
@@ -131,7 +132,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | `weekly` | The weekly summary: Monday-to-Sunday weeks with their figures and milestones, weeks across a new year, runs of weeks without weigh-ins, Show all, the Log's tabs from the keyboard, and every weight unit |
 | `yearly` | The yearly summary: calendar years with their figures and milestones, each year's small chart with its goal line and band, a year without weigh-ins on one line, the Log's tabs from the keyboard, every weight unit, sign-out clearing it, and the chart's 1Y range with its dates and forecast |
 | `print` | Print summary and the browser's own Print filling the printed summary and its chart, print media showing it alone in both themes, and it fitting one A4 or US Letter page |
-| `shell` | The service worker: the app opening with no connection, and old caches being cleared (the `offline-shell` project) |
+| `shell` | The service worker: the app opening with no connection, old caches being cleared, and a page recovering once from the copy after a deploy whose modules don't fit together (the `offline-shell` project) |
 
 **Row-level security.** `server/tests/rls.test.mjs` runs inside `npm test` only when `TEST_DATABASE_URL` is set, and is skipped otherwise. To run it against Postgres in Docker:
 

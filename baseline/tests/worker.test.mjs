@@ -36,26 +36,28 @@ test("the cache is named with a version", () => {
   assert.match(source, /^const CACHE = "baseline-shell-v\d+";$/m);
 });
 
-// Runs sw.js with a fake network and cache. Time runs a thousand times faster,
-// so the network timeout passes in a few ms.
+// Runs sw.js with a fake network and caches. Time runs a thousand times
+// faster, so the timeouts pass in a few ms, and `now` is the clock the worker
+// reads. `stores` are the caches: a second worker over the same ones is the
+// browser starting the worker again after stopping it while idle. `clients`
+// are the pages and workers the browser lists as open.
 const ORIGIN = "https://baseline.test";
 const at = path => new URL(path, ORIGIN + "/").href;
+const CACHE = /^const CACHE = "([^"]+)";$/m.exec(source)[1];
+const offline = () => Promise.reject(new TypeError("Failed to fetch"));
 
-function startWorker({ network = () => Promise.reject(new TypeError("Failed to fetch")), windows = [], navigator = undefined, showNotification = null } = {}) {
+function startWorker({ network = offline, windows = [], clients = () => [], navigator = undefined, showNotification = null, stores = new Map(), now = () => Date.now() } = {}) {
   const listeners = {};
-  const stores = new Map();
   const claimed = [];
   const opened = [];
   const shown = [];
+  const keyOf = key => new URL(typeof key === "string" ? key : key.url).href;
   class FakeCache {
     constructor() { this.entries = new Map(); }
-    async add(request) {
-      const response = await worker.fetch(request);
-      if (!response.ok) throw new TypeError("Bad status " + response.status);
-      this.entries.set(request.url, response);
-    }
-    async put(key, response) { this.entries.set(new URL(key).href, response); }
-    async match(key) { return this.entries.get(new URL(key).href)?.clone(); }
+    async put(key, response) { this.entries.set(keyOf(key), response); }
+    async match(key) { return this.entries.get(keyOf(key))?.clone(); }
+    async keys() { return [...this.entries.keys()].map(url => new Request(url)); }
+    async delete(key) { return this.entries.delete(keyOf(key)); }
   }
   const worker = {
     fetch: (request, ...rest) => network(request, ...rest),
@@ -69,6 +71,7 @@ function startWorker({ network = () => Promise.reject(new TypeError("Failed to f
         if (!stores.has(name)) stores.set(name, new FakeCache());
         return stores.get(name);
       },
+      async has(name) { return stores.has(name); },
       async keys() { return [...stores.keys()]; },
       async delete(name) { return stores.delete(name); }
     }
@@ -86,7 +89,7 @@ function startWorker({ network = () => Promise.reject(new TypeError("Failed to f
       navigator,
       clients: {
         claim: async () => { claimed.push(true); },
-        matchAll: async options => options?.type === "window" ? windows : [],
+        matchAll: async options => options?.type === "window" ? windows : [...windows, ...clients()],
         openWindow: async url => { opened.push(url); }
       },
       skipWaiting() {},
@@ -100,6 +103,7 @@ function startWorker({ network = () => Promise.reject(new TypeError("Failed to f
     Response,
     URL,
     Promise,
+    Date: { now },
     setTimeout: (callback, ms) => setTimeout(callback, ms / 1000),
     console
   };
@@ -121,35 +125,88 @@ async function dispatch(worker, type, fields = {}) {
 const fetchEvent = (path, { method = "GET", mode = "cors", clientId = "page-1", resultingClientId = "" } = {}) => ({
   request: { method, mode, url: path.startsWith("http") ? path : at(path) }, clientId, resultingClientId
 });
+// Opening a page, which makes the client `page`, and a file that page (or a worker) asks for.
+const open = (worker, path, page) => dispatch(worker, "fetch", fetchEvent(path, { mode: "navigate", clientId: "", resultingClientId: page }));
+const file = (worker, path, clientId, resultingClientId = "") => dispatch(worker, "fetch", fetchEvent(path, { clientId, resultingClientId }));
 
 const ok = text => new Response(text, { status: 200, headers: { "Content-Type": "text/plain" } });
 // Node's Response can't say it was redirected or what type it is, so these stand in.
 const asServed = response => Object.defineProperties(response, { type: { value: "basic" }, redirected: { value: false } });
+const pathOf = request => new URL(request.url).pathname.slice(1) || "./";
 const serve = files => request => {
-  const path = new URL(request.url).pathname.slice(1) || "./";
+  const path = pathOf(request);
   return path in files ? Promise.resolve(asServed(ok(files[path]))) : Promise.resolve(asServed(new Response("Not found", { status: 404 })));
 };
+// Every file of one deploy, each saying which deploy and file it is.
+const deploy = name => Object.fromEntries(shell.map(path => [path, name + " " + path]));
 const body = async response => response && await response.text();
-const cacheOf = worker => worker.stores.get(/^const CACHE = "([^"]+)";$/m.exec(source)[1]);
+const text = async (worker, path, ...rest) => body((await file(worker, path, ...rest)).response);
+const page = async (worker, path, client) => body((await open(worker, path, client)).response);
 
-test("installing stores each file, and one that fails doesn't stop the rest", async () => {
-  const files = Object.fromEntries(shell.map(path => [path, "copy of " + path]));
-  delete files["mark.svg"];
-  const worker = startWorker({ network: serve(files) });
+// The sets of files, by cache name, the current one, and what a set holds.
+const setsOf = worker => [...worker.stores.keys()].filter(name => name.startsWith(CACHE + "/"));
+const currentName = async worker => (await body(await worker.stores.get(CACHE)?.match(at("__baseline/current")))) ?? null;
+const contents = async cache => Object.fromEntries(await Promise.all([...cache.entries].map(async ([key, response]) => [key, Buffer.from(await response.clone().arrayBuffer()).toString("base64")])));
+const deployOf = async cache => new Set(await Promise.all([...cache.entries.values()].map(async response => (await response.clone().text()).split(" ")[0])));
+
+test("installing fills one whole set from the network, revalidated, and makes it the copy", async () => {
+  const modes = new Set();
+  const worker = startWorker({ network: request => { modes.add(request.cache); return serve(deploy("A"))(request); } });
   await dispatch(worker, "install");
-  const cache = cacheOf(worker);
-  assert.equal(cache.entries.size, shell.length - 1);
-  assert.equal(await body(await cache.match(at("app.mjs"))), "copy of app.mjs");
-  assert.equal(await cache.match(at("mark.svg")), undefined);
+  assert.equal(setsOf(worker).length, 1);
+  assert.equal(await currentName(worker), setsOf(worker)[0]);
+  const copy = worker.stores.get(setsOf(worker)[0]);
+  assert.deepEqual([...copy.entries.keys()].sort(), shell.map(at).sort());
+  assert.deepEqual(await deployOf(copy), new Set(["A"]));
+  assert.deepEqual(modes, new Set(["no-cache"]));
 });
 
-test("activating deletes the caches of earlier versions and takes over open pages", async () => {
-  const worker = startWorker();
+test("installing with a file that fails or hangs leaves no copy at all, rather than part of one", async () => {
+  const partial = deploy("A");
+  delete partial["mark.svg"];
+  const failing = startWorker({ network: serve(partial) });
+  await dispatch(failing, "install");
+  assert.deepEqual(setsOf(failing), []);
+  assert.equal(await currentName(failing), null);
+  const hanging = startWorker({ network: request => pathOf(request) === "chart.mjs" ? new Promise(() => {}) : serve(deploy("A"))(request) });
+  await dispatch(hanging, "install");
+  assert.deepEqual(setsOf(hanging), []);
+});
+
+test("a refresh with one failing file leaves the copy exactly as it was, and the next whole one replaces it as a whole", async () => {
+  let served = deploy("A");
+  const worker = startWorker({ network: request => serve(served)(request) });
+  await dispatch(worker, "install");
+  const [first] = setsOf(worker);
+  const before = await contents(worker.stores.get(first));
+  // Deploy B, with one file that's an error page.
+  served = deploy("B");
+  delete served["model.mjs"];
+  assert.equal(await page(worker, "./", "page-1"), "B ./");
+  assert.deepEqual(setsOf(worker), [first]);
+  assert.equal(await currentName(worker), first);
+  assert.deepEqual(await contents(worker.stores.get(first)), before);
+  // Deploy B whole: the next load makes it the copy, all of it, and the
+  // earlier set, which no page uses, goes.
+  served = deploy("B");
+  assert.equal(await page(worker, "./", "page-2"), "B ./");
+  const [second] = setsOf(worker);
+  assert.notEqual(second, first);
+  assert.deepEqual(setsOf(worker), [second]);
+  assert.equal(await currentName(worker), second);
+  assert.equal(worker.stores.get(second).entries.size, shell.length);
+  assert.deepEqual(await deployOf(worker.stores.get(second)), new Set(["B"]));
+});
+
+test("activating deletes the caches of earlier versions, keeps this version's copy, and takes over open pages", async () => {
+  const worker = startWorker({ network: serve(deploy("A")) });
   await worker.caches.open("baseline-shell-v0");
+  await worker.caches.open("baseline-shell-v1/0-abc");
   await worker.caches.open("something-old");
   await dispatch(worker, "install");
   await dispatch(worker, "activate");
-  assert.deepEqual(await worker.caches.keys(), [/^const CACHE = "([^"]+)";$/m.exec(source)[1]]);
+  assert.deepEqual((await worker.caches.keys()).sort(), [CACHE, ...setsOf(worker)].sort());
+  assert.equal(setsOf(worker).length, 1);
   assert.equal(worker.claimed.length, 1);
 });
 
@@ -167,81 +224,174 @@ test("the API, other sites, other methods and files that aren't the app's never 
     fetchEvent("app.mjs?v=2"),
     fetchEvent("fonts/OFL.txt"),
     fetchEvent("sw.js"),
-    fetchEvent("settings", { mode: "navigate" })
+    fetchEvent("settings", { mode: "navigate" }),
+    fetchEvent("__baseline/current")
   ]) {
     const { answered } = await dispatch(worker, "fetch", event);
     assert.equal(answered, false, event.request.method + " " + event.request.url + " " + event.request.mode);
   }
 });
 
-test("online, files come from the network and replace the copy", async () => {
-  let version = "v1";
-  const worker = startWorker({ network: request => serve(Object.fromEntries(shell.map(path => [path, version + " " + path])))(request) });
+test("a page from the network gets every file from the network: one that fails, hangs or errors fails, and never comes from the copy", async () => {
+  let served = deploy("A");
+  let broken = {}; // Path → what the network does with it instead.
+  const worker = startWorker({
+    network: request => {
+      const instead = broken[pathOf(request)];
+      if (instead === "error page") return Promise.resolve(asServed(new Response("error page", { status: 503 })));
+      if (instead === "hang") return new Promise(() => {});
+      if (instead === "offline") return offline();
+      return serve(served)(request);
+    }
+  });
   await dispatch(worker, "install");
-  version = "v2";
-  const { response } = await dispatch(worker, "fetch", fetchEvent("app.mjs"));
-  assert.equal(await body(response), "v2 app.mjs");
-  assert.equal(await body(await cacheOf(worker).match(at("app.mjs"))), "v2 app.mjs");
+  served = deploy("B");
+  assert.equal(await page(worker, "./", "page-b"), "B ./");
+  assert.equal(await text(worker, "app.mjs", "page-b"), "B app.mjs");
+  broken = { "model.mjs": "error page", "chart.mjs": "hang", "words.mjs": "offline" };
+  const errorPage = (await file(worker, "model.mjs", "page-b")).response;
+  assert.equal(errorPage.status, 503);
+  assert.equal(await body(errorPage), "error page");
+  assert.equal((await file(worker, "chart.mjs", "page-b")).response.type, "error");
+  assert.equal((await file(worker, "words.mjs", "page-b")).response.type, "error");
+  // A worker the page starts is held to the network too.
+  broken = { "importers.mjs": "offline" };
+  assert.equal(await text(worker, "import-worker.mjs", "page-b", "worker-b"), "B import-worker.mjs");
+  assert.equal((await file(worker, "importers.mjs", "worker-b")).response.type, "error");
 });
 
-test("offline, files and the page come from the copy, whatever the page's query string", async () => {
+test("offline, the page and its files come from the copy, whatever the page's query string", async () => {
   let online = true;
-  const files = Object.fromEntries(shell.map(path => [path, "copy of " + path]));
-  const worker = startWorker({ network: request => online ? serve(files)(request) : Promise.reject(new TypeError("Failed to fetch")) });
+  const worker = startWorker({ network: request => online ? serve(deploy("A"))(request) : offline() });
   await dispatch(worker, "install");
   online = false;
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("styles.css"))).response), "copy of styles.css");
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("./?__clerk_handshake=1", { mode: "navigate" }))).response), "copy of ./");
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("index.html", { mode: "navigate" }))).response), "copy of index.html");
+  assert.equal(await page(worker, "./?__clerk_handshake=1", "page-1"), "A ./");
+  assert.equal(await text(worker, "styles.css", "page-1"), "A styles.css");
+  assert.equal(await page(worker, "index.html", "page-2"), "A index.html");
   // With only one copy of the page, either name gets it.
-  cacheOf(worker).entries.delete(at("index.html"));
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("index.html", { mode: "navigate" }))).response), "copy of ./");
+  worker.stores.get(await currentName(worker)).entries.delete(at("index.html"));
+  assert.equal(await page(worker, "index.html", "page-3"), "A ./");
 });
 
-test("offline with no copy, the request fails as it would without the worker", async () => {
+test("offline with no copy, the page and its files fail as they would without the worker", async () => {
   const worker = startWorker();
-  const { response } = await dispatch(worker, "fetch", fetchEvent("app.mjs"));
-  assert.equal(response.type, "error");
+  assert.equal((await open(worker, "./", "page-1")).response.type, "error");
+  assert.equal((await file(worker, "app.mjs", "page-1")).response.type, "error");
 });
 
-test("an error page from the network falls back to the copy, and isn't stored", async () => {
-  let status = 200;
-  const worker = startWorker({ network: () => Promise.resolve(asServed(new Response(status === 200 ? "good" : "error page", { status }))) });
-  await dispatch(worker, "fetch", fetchEvent("model.mjs"));
-  status = 503;
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("model.mjs"))).response), "good");
-  assert.equal(await body(await cacheOf(worker).match(at("model.mjs"))), "good");
-  // Without a copy, the error page is what there is.
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("chart.mjs"))).response), "error page");
-});
-
-test("a slow network gives way to the copy, and its answer still replaces the copy", async () => {
-  let release;
-  const files = Object.fromEntries(shell.map(path => [path, "old " + path]));
-  let slow = false;
-  const worker = startWorker({ network: request => slow ? new Promise(resolve => { release = () => resolve(asServed(ok("new"))); }) : serve(files)(request) });
+test("an error page for the page falls back to the copy, whose files the page then gets; without a copy, the error page is what there is", async () => {
+  let status = 503;
+  const worker = startWorker({ network: request => status === 200 ? serve(deploy("A"))(request) : Promise.resolve(asServed(new Response("error page", { status }))) });
+  assert.equal(await page(worker, "./", "page-0"), "error page");
+  status = 200;
   await dispatch(worker, "install");
-  slow = true;
+  status = 503;
+  assert.equal(await page(worker, "./", "page-1"), "A ./");
+  assert.equal(await text(worker, "model.mjs", "page-1"), "A model.mjs");
+});
+
+test("a slow network gives way to the copy, and its late answer refreshes the whole copy for the next load", async () => {
+  let served = deploy("A");
+  let hold = false;
+  const held = [];
+  const worker = startWorker({ network: request => hold && request.mode === "navigate" ? new Promise(resolve => held.push(() => resolve(serve(served)(request)))) : serve(served)(request) });
+  await dispatch(worker, "install");
+  hold = true;
+  served = deploy("B");
   const waits = [];
   let response;
-  worker.listeners.fetch({ ...fetchEvent("chart.mjs"), waitUntil: promise => waits.push(promise), respondWith: promise => { response = promise; } });
-  assert.equal(await body(await response), "old chart.mjs");
-  release();
+  worker.listeners.fetch({ ...fetchEvent("./", { mode: "navigate", clientId: "", resultingClientId: "page-slow" }), waitUntil: promise => waits.push(promise), respondWith: promise => { response = promise; } });
+  assert.equal(await body(await response), "A ./");
+  // The page runs on the copy, although the network now has deploy B.
+  assert.equal(await text(worker, "app.mjs", "page-slow"), "A app.mjs");
+  held.forEach(release => release());
   await Promise.all(waits);
-  assert.equal(await body(await cacheOf(worker).match(at("chart.mjs"))), "new");
+  assert.deepEqual(await deployOf(worker.stores.get(await currentName(worker))), new Set(["B"]));
+  // The slow page keeps its own set.
+  assert.equal(await text(worker, "model.mjs", "page-slow"), "A model.mjs");
 });
 
-test("a page that opened from the copy gets its modules from the copy, so it never mixes versions", async () => {
-  let online = false;
-  const worker = startWorker({ network: request => online ? Promise.resolve(asServed(ok("new " + new URL(request.url).pathname))) : Promise.reject(new TypeError("Failed to fetch")) });
-  const cache = await worker.caches.open(/^const CACHE = "([^"]+)";$/m.exec(source)[1]);
-  for (const path of ["./", "app.mjs"]) await cache.put(at(path), ok("old " + path));
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("./", { mode: "navigate", resultingClientId: "page-old" }))).response), "old ./");
+test("a page from the copy gets every file from that same set, even after a newer one takes over and the worker starts again", async () => {
+  const stores = new Map();
+  let online = true;
+  let served = deploy("A");
+  const network = request => online ? serve(served)(request) : offline();
+  const first = startWorker({ network, stores });
+  await dispatch(first, "install");
+  online = false;
+  assert.equal(await page(first, "./", "page-old"), "A ./");
+  // Deploy B arrives, and a page from the network makes it the copy.
   online = true;
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("app.mjs", { clientId: "page-old" }))).response), "old app.mjs");
-  // The network's answer is stored for the next load, and a page from the network gets it.
-  assert.equal(await body((await dispatch(worker, "fetch", fetchEvent("app.mjs", { clientId: "page-new" }))).response), "new /app.mjs");
+  served = deploy("B");
+  assert.equal(await page(first, "./", "page-new"), "B ./");
+  assert.deepEqual(await deployOf(stores.get(await currentName(first))), new Set(["B"]));
+  // The browser stops the idle worker, and starts it again over the same caches.
+  const second = startWorker({ network, stores, clients: () => [{ id: "page-old" }, { id: "page-new" }] });
+  for (const path of shell) assert.equal(await text(second, path, "page-old"), "A " + path);
+  // The importer's worker, started later by the old page, and its own imports.
+  assert.equal(await text(second, "import-worker.mjs", "page-old", "worker-old"), "A import-worker.mjs");
+  assert.equal(await text(second, "importers.mjs", "worker-old"), "A importers.mjs");
+  assert.equal(await text(second, "model.mjs", "worker-old"), "A model.mjs");
+  // The new page stays on the network.
+  assert.equal(await text(second, "app.mjs", "page-new"), "B app.mjs");
 });
+
+test("the reload start.js makes comes from the copy without waiting on the network, and keeps to it", async () => {
+  let served = deploy("A");
+  const pages = [];
+  const worker = startWorker({ network: request => { if (request.mode === "navigate") pages.push(request.url); return serve(served)(request); } });
+  await dispatch(worker, "install");
+  served = deploy("B");
+  assert.equal(await page(worker, "./?recover=1", "page-r"), "A ./");
+  assert.deepEqual(pages, []);
+  assert.equal(await text(worker, "app.mjs", "page-r"), "A app.mjs");
+  // With no copy yet, it's an ordinary load.
+  const fresh = startWorker({ network: serve(deploy("B")) });
+  assert.equal(await page(fresh, "./?recover=1", "page-r"), "B ./");
+});
+
+test("once a newer set is in place, a set no open page uses is deleted, and records of closed pages are forgotten", async () => {
+  let now = 0;
+  let open = [{ id: "page-old" }];
+  let online = true;
+  let served = deploy("A");
+  const worker = startWorker({ network: request => online ? serve(served)(request) : offline(), clients: () => open, now: () => now });
+  await dispatch(worker, "install");
+  const [a] = setsOf(worker);
+  online = false;
+  await page(worker, "./", "page-old");
+  online = true;
+  served = deploy("B");
+  await page(worker, "./", "page-b");
+  const b = await currentName(worker);
+  assert.deepEqual(setsOf(worker).sort(), [a, b].sort());
+  // Later, with page-old still open: set A stays for it, and set B, which
+  // no page opened from, goes once a newer one is in place.
+  now += 5 * 60_000;
+  await page(worker, "./", "page-c");
+  const c = await currentName(worker);
+  assert.deepEqual(setsOf(worker).sort(), [a, c].sort());
+  assert.equal(await text(worker, "app.mjs", "page-old"), "A app.mjs");
+  // page-old closes: its record and set go.
+  open = [];
+  now += 5 * 60_000;
+  await page(worker, "./", "page-d");
+  assert.deepEqual(setsOf(worker), [await currentName(worker)]);
+  const records = (await worker.stores.get(CACHE).keys()).map(request => request.url);
+  assert.deepEqual(records, [at("__baseline/current"), at("__baseline/page/page-d")]);
+});
+
+test("a page the worker has no record of, as one opened before it took over, gets the network, or the copy when there's none", async () => {
+  let online = true;
+  let served = deploy("A");
+  const worker = startWorker({ network: request => online ? serve(served)(request) : offline() });
+  await dispatch(worker, "install");
+  served = deploy("B");
+  assert.equal(await text(worker, "app.mjs", "page-before"), "B app.mjs");
+  online = false;
+  assert.equal(await text(worker, "app.mjs", "page-before"), "A app.mjs");
+});
+
 
 // A window the worker can find, which records what it's asked to do.
 function openWindow(path) {
