@@ -15,11 +15,14 @@ const addColumns = (table, ...columns) => `DO $$
 
 // Makes the index `name` on `table`, only while it's missing: CREATE INDEX IF
 // NOT EXISTS takes the table's ShareLock, which blocks every write to it, even
-// when the index is there. An index another cold start has just made is left
-// as it is, and that error is ignored.
+// when the index is there. It looks in the table's own schema, where the index
+// goes, so a relation of that name in another schema can't stand in for it.
+// An index another cold start has just made is left as it is, and that error
+// is ignored.
 const createIndex = (name, table, columns) => `DO $$
   BEGIN
-    IF to_regclass('${name}') IS NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = '${name}'
+                     AND relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('${table}'))) THEN
       CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${columns});
     END IF;
   EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;

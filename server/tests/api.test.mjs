@@ -603,8 +603,9 @@ test("on an up-to-date database the schema checks the catalog before each change
   const indexes = schema.filter(text => /CREATE INDEX/.test(text));
   assert.equal(indexes.length, 3);
   for (const text of indexes) {
-    const [, name] = /CREATE INDEX IF NOT EXISTS (\w+)/.exec(text);
-    assert.match(text, new RegExp("IF to_regclass\\('" + name + "'\\) IS NULL THEN"));
+    const [, name, table] = /CREATE INDEX IF NOT EXISTS (\w+) ON (\w+)/.exec(text);
+    // In the table's own schema, where the index goes.
+    assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT relnamespace FROM pg_class WHERE oid = to_regclass\\('" + table + "'\\)\\)\\) THEN"));
     assert.match(text, /EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL/);
   }
 });

@@ -208,14 +208,20 @@ test("applying the schema again changes nothing", { skip }, async () => {
 
 test("a database made before later columns and indexes gets them, and ends the same as a new one", { skip }, async () => {
   // A schema of its own, so the app's tables keep every column throughout.
+  // Behind it on the search path, a schema with a table named like one of the
+  // indexes, which mustn't pass for the index.
   const scratch = "rls_schema_test_" + tag;
-  const inScratch = queries => owner.transaction([owner`SELECT set_config('search_path', ${scratch}, true)`, ...queries])
+  const decoy = "rls_schema_decoy_" + tag;
+  const inScratch = queries => owner.transaction([owner`SELECT set_config('search_path', ${scratch + ", " + decoy}, true)`, ...queries])
     .then(results => results.slice(1));
   await owner.query("CREATE SCHEMA " + scratch);
+  await owner.query("CREATE SCHEMA " + decoy);
+  await owner.query("CREATE TABLE " + decoy + ".import_batches_user_id (id int)");
   try {
     await inScratch(applySchema());
     const [fresh] = await inScratch([shape()]);
     assert.ok(fresh.some(row => row.name === "past_goals.import_batch"));
+    assert.ok(fresh.some(row => row.kind === "index" && row.name === "import_batches_user_id"), "made, despite the decoy");
     await inScratch(applySchema());
     assert.deepEqual((await inScratch([shape()]))[0], fresh, "applying it again changes nothing");
     // As a database made before these existed: one column of a pair, a
@@ -223,7 +229,7 @@ test("a database made before later columns and indexes gets them, and ends the s
     await inScratch([
       owner.query("ALTER TABLE profiles DROP COLUMN goal_stay_range_kg, DROP COLUMN preferences"),
       owner.query("ALTER TABLE past_goals DROP COLUMN import_batch"),
-      owner.query("DROP INDEX import_batches_user_id")
+      owner.query("DROP INDEX " + scratch + ".import_batches_user_id")
     ]);
     const [older] = await inScratch([shape()]);
     assert.ok(!older.some(row => ["profiles.goal_stay_range_kg", "profiles.preferences", "past_goals.import_batch", "import_batches_user_id"].includes(row.name)));
@@ -231,6 +237,7 @@ test("a database made before later columns and indexes gets them, and ends the s
     assert.deepEqual((await inScratch([shape()]))[0], fresh);
   } finally {
     await owner.query("DROP SCHEMA " + scratch + " CASCADE");
+    await owner.query("DROP SCHEMA " + decoy + " CASCADE");
   }
 });
 
