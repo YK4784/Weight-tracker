@@ -263,6 +263,16 @@ const inRange = (value, min, max) => typeof value === "number" && Number.isFinit
 // checked as set-goal checks it too, and an export made before the choice
 // existed, without them, comes back with none. Null if the goal can't be saved.
 function exportedGoal(goal) {
+  const stored = storedGoal(goal);
+  if (!stored) return null;
+  const allowed = stored.rate === null || goalRateAllowed(stored.rate, stored.startWeight);
+  return { goal: { ...stored, rate: allowed ? stored.rate : null }, rateLeftOut: allowed ? null : stored.rate };
+}
+
+// A goal in Baseline's export as the server stores one: checked as
+// exportedGoal checks it, but with its target rate kept within the storage
+// bound (GOAL_STORED_MAX_RATE), however fast. Null if it can't be stored.
+function storedGoal(goal) {
   if (!inRange(goal?.weightKg, .1, 2000) || !inRange(goal.startWeightKg, .1, 2000) || !validDate(goal.startDate)) return null;
   if (!Number.isInteger(goal.milestones) || goal.milestones < 1 || goal.milestones > GOAL_MAX_MILESTONES) return null;
   const rate = goal.rateKgPerWeek ?? null;
@@ -272,15 +282,30 @@ function exportedGoal(goal) {
   if (stay !== null && !GOAL_STAY_CHOICES.includes(stay)) return null;
   if (stay === "beyond" && !goalHasDirection(goal.weightKg, goal.startWeightKg)) return null;
   if (range !== null && (stay !== "around" || goalStayRange(range) === null)) return null;
-  const startWeight = roundWeight(goal.startWeightKg);
-  const allowed = rate === null || goalRateAllowed(rate, startWeight);
   return {
-    goal: {
-      weight: roundWeight(goal.weightKg), startDate: goal.startDate, startWeight, rate: allowed && rate !== null ? roundRate(rate) : null, milestones: goal.milestones,
-      stay, stayRange: range === null ? null : goalStayRange(range)
-    },
-    rateLeftOut: allowed ? null : roundRate(rate)
+    weight: roundWeight(goal.weightKg), startDate: goal.startDate, startWeight: roundWeight(goal.startWeightKg), rate: rate === null ? null : roundRate(rate),
+    milestones: goal.milestones, stay, stayRange: range === null ? null : goalStayRange(range)
   };
+}
+
+// A past goal's id, as the server checks it (see validId in server/ops.mjs).
+const validId = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+
+// The past goals in Baseline's export (see normalizePastGoals in model.mjs),
+// each as merge-past-goals sends one: its id, the goal as storedGoal has it,
+// so a rate from before the cap comes back as replace-goal kept it, and its
+// end date, no earlier than its start. Oldest first. An id that comes twice
+// keeps its first. A file without them, from before Baseline kept past goals,
+// has none. Also how many were left out.
+function exportedPastGoals(items) {
+  const byId = new Map();
+  let left = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    const goal = storedGoal(item);
+    if (!goal || !validId(item.id) || byId.has(item.id) || !validDate(item.endDate) || item.endDate < goal.startDate) left++;
+    else byId.set(item.id, { id: item.id, ...goal, endDate: item.endDate });
+  }
+  return { pastGoals: [...byId.values()].sort((a, b) => a.endDate.localeCompare(b.endDate) || a.startDate.localeCompare(b.startDate)), left };
 }
 
 // The waist measurements in Baseline's export, each { date, waist } in cm to
@@ -300,11 +325,11 @@ function exportedWaists(items) {
 // Baseline's own JSON export (exportJson in export.mjs), version 1: its
 // weigh-ins, with their notes and sources, and in `restore` its height (in
 // cm) and goal (as set-goal sends it), each null if the file has none, its
-// waist measurements (`waists`, see exportedWaists) and the body fat
-// formula (`sex`, or null). `restore.goalRateLeftOut` is the target rate a
-// goal comes back without, or null. A height, goal, waist or formula the
-// server would turn down is left out with a warning. The reminder isn't
-// imported.
+// waist measurements (`waists`, see exportedWaists), the body fat formula
+// (`sex`, or null) and its past goals (`pastGoals`, see exportedPastGoals).
+// `restore.goalRateLeftOut` is the target rate a goal comes back without, or
+// null. A height, goal, waist, formula or past goal the server would turn
+// down is left out with a warning. The reminder isn't imported.
 function readBaselineJson(data) {
   if (data.version !== 1) {
     throw new ImportError(Number(data.version) > 1 ? "This export comes from a newer version of Baseline. Reload Baseline, then try again."
@@ -340,8 +365,15 @@ function readBaselineJson(data) {
     if (SEXES.includes(data.sex)) sex = data.sex;
     else warnings.push("The file’s body fat formula isn’t one Baseline knows, so it isn’t restored.");
   }
+  const past = exportedPastGoals(data.pastGoals);
+  if (past.left) {
+    warnings.push(plural(past.left, "past goal") + " in the file " + (past.left === 1 ? "isn’t one" : "aren’t ones") + " Baseline can save, so " +
+      (past.left === 1 ? "it isn’t" : "they aren’t") + " restored.");
+  }
   if (data.reminder) warnings.push("The file also has a reminder, which isn’t imported.");
-  const restore = heightCm !== null || goal || waists.length ? { heightCm, goal: goal?.goal ?? null, goalRateLeftOut: goal?.rateLeftOut ?? null, waists, sex } : null;
+  const pastGoals = past.pastGoals;
+  const restore = heightCm !== null || goal || waists.length || pastGoals.length
+    ? { heightCm, goal: goal?.goal ?? null, goalRateLeftOut: goal?.rateLeftOut ?? null, waists, sex, pastGoals } : null;
   return read("baseline", readings, { warnings, restore });
 }
 
@@ -664,11 +696,11 @@ export async function readImportFiles(files, options) {
     results.push(result);
   }
   if (new Set(results.map(result => result.source)).size > 1) throw new ImportError("These files come from different apps. Choose files from one app at a time.");
-  // A height, a goal and waist measurements are restored only from a single
-  // export, since several could each have their own.
+  // A height, a goal, waist measurements and past goals are restored only
+  // from a single export, since several could each have their own.
   const warnings = results.flatMap(result => result.warnings);
   if (list.length > 1 && results.some(result => result.restore)) {
-    warnings.push("A height, a goal and waist measurements are restored only from one export at a time. To restore them, import one file on its own.");
+    warnings.push("A height, a goal, waist measurements and past goals are restored only from one export at a time. To restore them, import one file on its own.");
   }
   return {
     ...results[0],
@@ -864,9 +896,10 @@ export const REJECT_REASONS = {
 //   imported, `collapsed` the readings left out for another on the same day,
 //   `unit` the unit the weights were read in ("kg", "lb", "st" or "mixed"),
 //   and `warnings`, sentences about the file.
-// - `restore`: the height, goal, waist measurements and body fat formula
-//   Baseline's export can restore (see readBaselineJson), or null. A goal
-//   that starts after `today` is left out, and so are waists after `today`.
+// - `restore`: the height, goal, waist measurements, body fat formula and
+//   past goals Baseline's export can restore (see readBaselineJson), or null.
+//   A goal that starts after `today` is left out, and so are waists after
+//   `today` and past goals that end after it.
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
   const dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
@@ -894,7 +927,13 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
     result.warnings.push(plural(later, "waist measurement is", "waist measurements are") + " dated after today, so " + (later === 1 ? "it isn’t" : "they aren’t") + " restored.");
     restore = { ...restore, waists: waists.filter(item => item.date <= today) };
   }
-  if (restore && (restore.heightCm !== null || restore.goal || restore.waists?.length)) result.restore = restore;
+  const pastGoals = restore?.pastGoals ?? [];
+  const ending = pastGoals.filter(item => item.endDate > today).length;
+  if (ending) {
+    result.warnings.push(plural(ending, "past goal ends", "past goals end") + " after today, so " + (ending === 1 ? "it isn’t" : "they aren’t") + " restored.");
+    restore = { ...restore, pastGoals: pastGoals.filter(item => item.endDate <= today) };
+  }
+  if (restore && (restore.heightCm !== null || restore.goal || restore.waists?.length || restore.pastGoals?.length)) result.restore = restore;
   if (!result.ready) return result;
 
   const plainUnit = unit === "kg" || unit === "lb" ? unit : guess;
@@ -995,6 +1034,45 @@ export function waistRestore(restore, log) {
   const sex = fresh.length && log?.sex == null && SEXES.includes(restore?.sex) ? restore.sex : null;
   return { fresh, kept, sex };
 }
+
+// The past goals an import restores (`restore`, from resolveImport), sorted
+// against `log`, a normalized log: `kept` where the log has a past goal with
+// the same id, which stays as it is; `fresh`, the ones sent with
+// merge-past-goals, where the goals still run in order once each is added:
+// each ends no later than the next one starts, and a shared handover day is
+// fine, as "Start a new goal" allows. The order covers the log's past goals
+// and its goal, or, where the log has none, the goal this import restores
+// (see restoreChanges). `overlapping` are the ones left out for breaking it.
+// The server checks the same (see merge-past-goals in server/store.mjs).
+export function pastGoalRestore(restore, log) {
+  const ids = new Set((log?.pastGoals ?? []).map(item => item.id));
+  const current = log?.goal ?? restore?.goal ?? null;
+  const placed = [...log?.pastGoals ?? []];
+  const fresh = [];
+  const kept = [];
+  const overlapping = [];
+  for (const item of restore?.pastGoals ?? []) {
+    if (ids.has(item.id)) kept.push(item);
+    else if (current && current.startDate < item.endDate || placed.some(other => other.startDate < item.endDate && item.startDate < other.endDate)) overlapping.push(item);
+    else {
+      fresh.push(item);
+      placed.push(item);
+    }
+  }
+  return { fresh, kept, overlapping };
+}
+
+// The sentence for the past goals pastGoalRestore leaves out for overlapping
+// the log's goals, the goal the import restores or one another in the file,
+// or null for none.
+export function overlapWarning(overlapping) {
+  const count = overlapping.length;
+  return count ? plural(count, "past goal") + " in the file would overlap " + (count === 1 ? "another goal, so it isn’t" : "other goals, so they aren’t") + " restored." : null;
+}
+
+// The past goals as merge-past-goals sends them (see server/ops.mjs).
+export const pastGoalImport = pastGoals => pastGoals.map(({ id, weight, startDate, startWeight, rate, milestones, stay, stayRange, endDate }) =>
+  ({ id, weight, startDate, startWeight, rate, milestones, stay, stayRange, endDate }));
 
 // The waist measurements as merge-waists sends them (see server/ops.mjs), in
 // parts of at most `size`. The body fat formula goes with each part: the

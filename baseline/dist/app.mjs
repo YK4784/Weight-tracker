@@ -1,4 +1,4 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalsOf, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, sparklineView, svg } from "./chart.mjs";
 import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
@@ -6,7 +6,7 @@ import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourForm
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
-import { Outbox, syncOutcome } from "./sync.mjs";
+import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
 import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell, yearEntries, yearView } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
@@ -44,6 +44,7 @@ const outbox = new Outbox(() => localStorage);
 const madeHere = new Map();
 let sending = []; // Changes that skip the outbox, sent and not yet answered: [{ change }].
 let syncing = null; // The running syncOutbox, or null.
+let waitingTurn = null; // The open log while its syncOutbox waits for another tab to finish sending the outbox (see sendOutbox), or null.
 let syncProblem = null; // Why the outbox stopped: "offline", "server", "sign-in" or "consent". Null when it didn't.
 let syncTimer; // Tries the outbox again while the device seems to have a connection.
 const SYNC_RETRY = 60_000;
@@ -62,6 +63,7 @@ let waistAutoFill = true; // The waist dialog shows the measurement on its date 
 let deletingWaist = null; // The date of the waist measurement waiting for the user to confirm its deletion.
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
 let startWeightFrom = "average"; // Where the goal dialog's start weight came from: "average", "saved" or "typed".
+let startingGoal = false; // Whether the goal dialog starts a new goal, keeping the one there is in the history.
 let range = "30";
 // Whether the chart shows the trend forecast. It starts hidden on every visit,
 // until Show forecast is pressed.
@@ -208,23 +210,84 @@ function forgetConsent() {
 // order, and tries again on the next sign-in, `online` event, return to the
 // tab or SYNC_RETRY. A change the server turns down is dropped. Resolves once
 // it has stopped; while it runs, calling it again returns the same promise.
+// While it waits for another tab to finish sending, a change made here is
+// saved on this device at once, so the user isn't left waiting for it.
 function syncOutbox() {
   if (!syncing && account && !deleting) {
     const current = session;
+    let read = false;
     // It starts once `syncing` is set, so the status line says it's syncing.
-    const run = syncing = Promise.resolve().then(() => sendOutbox(current)).finally(() => {
+    const run = syncing = Promise.resolve().then(() => sendOutbox(current)).then(again => { read = again; }).finally(() => {
       if (syncing === run) syncing = null;
-      if (session === current) showLogStatus();
+      if (session !== current) return;
+      showLogStatus();
+      // Now that it has stopped, the log can be read again (see refreshLog).
+      if (read) refreshLog();
     });
+  } else if (syncing && waitingTurn === session) {
+    announceKept("tab");
   }
   return syncing;
 }
 
+// One tab at a time sends a user's outbox: the one holding its Web Lock (see
+// outboxLock in sync.mjs), for as long as it sends. A tab that finds the lock
+// taken leaves the sending to that tab, tells the user the changes made here
+// are saved on this device, and waits its turn. Once the lock is free, it
+// sends whatever is left, which is often nothing, since the other tab sends
+// every change in the outbox, this tab's too, and then reads the log again
+// for what that tab sent (see sentElsewhere).
+// A page that closes releases its lock, and one whose log has closed returns
+// at once, so no tab waits forever. Where there are no Web Locks, the tab
+// sends without one, as before them, and so it does where the browser refuses
+// them, as it does where it blocks storage. An outbox that lives only in this
+// page (see Outbox in sync.mjs) isn't shared, so it needs no lock either.
+// Resolves to whether to read the log again once it has stopped.
 async function sendOutbox(current) {
+  const locks = navigator.locks;
+  if (!locks || outbox.inPage) return sendItems(current);
+  const name = outboxLock(account.id);
+  let turn = false;
+  try {
+    const again = await locks.request(name, { ifAvailable: true }, lock => {
+      if (!lock || session !== current) return false;
+      turn = true;
+      return sendItems(current);
+    });
+    if (turn || session !== current) return again;
+  } catch (error) {
+    if (turn) throw error;
+    return session === current && sendItems(current);
+  }
+  waitingTurn = current;
+  announceKept("tab");
+  turn = false;
+  try {
+    return await locks.request(name, () => {
+      if (waitingTurn === current) waitingTurn = null;
+      if (session !== current) return false;
+      turn = true;
+      return sendItems(current);
+    });
+  } catch (error) {
+    if (turn) throw error;
+    if (waitingTurn === current) waitingTurn = null;
+    return session === current && sendItems(current);
+  }
+}
+
+// Sends the outbox, holding its lock where there is one (see sendOutbox).
+// Resolves to whether to read the log again once it has stopped: after
+// changes reached the server, here or from another tab.
+async function sendItems(current) {
   const userId = account.id;
   clearTimeout(syncTimer);
   syncProblem = null;
   let synced = false; // Whether a change that had waited on this device reached the server.
+  // The changes this page knew were waiting, and those it took out of the
+  // outbox itself, to tell the ones another tab sent meanwhile.
+  const known = [...outbox.items.map(item => item.id), ...madeHere.keys()];
+  const removed = new Set();
   showLogStatus();
   for (;;) {
     outbox.load();
@@ -235,7 +298,7 @@ async function sendOutbox(current) {
     let result = null;
     let failure = null;
     try { result = await enqueue(() => sendLog(item.change, userId)); } catch (error) { failure = error; }
-    if (session !== current) return;
+    if (session !== current) return false;
     const outcome = syncOutcome({ result, failure, fresh });
     if (outcome.kind === "consent") {
       outbox.load();
@@ -250,6 +313,7 @@ async function sendOutbox(current) {
     if (outcome.remove) {
       outbox.edit(items => items.filter(other => other.id !== item.id));
       madeHere.delete(item.id);
+      removed.add(item.id);
     }
     if (outcome.kind === "saved") {
       receive(result.log);
@@ -275,22 +339,33 @@ async function sendOutbox(current) {
     syncProblem = outcome.problem;
     break;
   }
+  // Changes that another tab sent while this one waited its turn are no
+  // longer waiting here: the server's copy comes with the log read below.
+  const elsewhere = sentElsewhere(known.filter(id => !removed.has(id)), outbox.items);
+  for (const id of elsewhere) {
+    const local = madeHere.get(id);
+    if (!local) continue;
+    madeHere.delete(id);
+    if (!local.announced) local.kept?.();
+    local.resolve(null);
+  }
   if (syncProblem) {
     announceKept();
     // Without the agreement, trying again changes nothing until the user agrees (see agree).
     if (navigator.onLine !== false && syncProblem !== "consent") syncTimer = setTimeout(reconnect, SYNC_RETRY);
-    return;
+    return false;
   }
-  if (!synced) return;
+  if (!synced && !elsewhere.length) return false;
   // The last reply was the whole log, and reading it again picks up anything
   // another tab sent from this outbox.
-  notify("Synced.");
-  setTimeout(refreshLog);
+  if (synced) notify("Synced.");
+  return true;
 }
 
 // Tells the user that changes made in this page that the server doesn't have
-// yet are saved on this device, once each.
-function announceKept() {
+// yet are saved on this device, once each. `reason` is why they're waiting
+// (see keptMessage).
+function announceKept(reason = syncProblem) {
   let told = false;
   let offer = null; // What one of them offers, if any (see changeState).
   for (const item of outbox.items) {
@@ -304,11 +379,7 @@ function announceKept() {
     told = true;
     offer = local.offer ?? offer;
   }
-  if (told) {
-    notify(syncProblem === "offline" ? "Saved on this device. It’ll sync when you’re back online."
-      : syncProblem === "consent" ? "Saved on this device. It’ll sync once you agree to the health data policy."
-      : "Saved on this device. It’ll sync once Baseline can reach your account.", offered(offer));
-  }
+  if (told) notify(keptMessage(reason), offered(offer));
   showLogStatus();
 }
 
@@ -839,8 +910,8 @@ function periodItem(view, spark = null) {
 // number it shows.
 function sparkline(view) {
   const chart = svg("svg", { class: "month-spark", viewBox: view.viewBox, "aria-hidden": "true", focusable: "false" });
-  if (view.range) chart.append(svg("rect", { class: "spark-goal-range", ...view.range }));
-  if (view.goal) chart.append(svg("line", { class: "spark-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
+  for (const range of view.ranges) chart.append(svg("rect", { class: "spark-goal-range", ...range }));
+  for (const goal of view.goals) chart.append(svg("line", { class: "spark-goal", x1: goal.x1, x2: goal.x2, y1: goal.y, y2: goal.y }));
   for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "spark-avg is-thin" : "spark-avg", d: piece.d }));
   for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "spark-single is-thin" : "spark-single", cx: point.cx, cy: point.cy, r: 1.75 }));
   chart.append(svg("circle", { class: "spark-end", cx: view.end.cx, cy: view.end.cy, r: 2.75 }));
@@ -859,11 +930,11 @@ function unclearValue(text) {
 // (see monthEntries in log-views.mjs). Each month's small chart reads the
 // days of today's trend, worked out once in render.
 function showMonths() {
-  const reports = monthlyReports(state.entries, today, unit(), state.goal);
+  const reports = monthlyReports(state.entries, today, unit(), goalsOf(state));
   $("month-list").replaceChildren(...monthEntries(reports).map(entry => {
     if (entry.kind === "month") {
-      const view = monthView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
-      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+      const view = monthView(entry.report, { unit: unit() });
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goals: goalsOf(state) }) : null);
     }
     return gapItem(entry.text);
   }));
@@ -883,11 +954,11 @@ function gapItem(text) {
 // Newest week first, as the monthly summary lists months, showing the newest
 // WEEK_ROWS entries until Show all (see weekEntries in log-views.mjs).
 function showWeeks() {
-  const reports = weeklyReports(state.entries, today, unit(), state.goal);
+  const reports = weeklyReports(state.entries, today, unit(), goalsOf(state));
   const entries = weekEntries(reports, today);
   const shown = allWeeks ? entries : entries.slice(0, WEEK_ROWS);
   $("week-list").replaceChildren(...shown.map(entry => entry.kind === "week"
-    ? periodItem(weekView(entry.report, { today, unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal }))
+    ? periodItem(weekView(entry.report, { today, unit: unit() }))
     : gapItem(entry.text)));
   $("week-list").hidden = !reports.length;
   $("weeks-empty").hidden = reports.length > 0;
@@ -902,11 +973,11 @@ function showWeeks() {
 // log-views.mjs). Years are few, so all of them show. Each year's small chart
 // reads the days of today's trend, as each month's does.
 function showYears() {
-  const reports = yearlyReports(state.entries, today, unit(), state.goal);
+  const reports = yearlyReports(state.entries, today, unit(), goalsOf(state));
   $("year-list").replaceChildren(...yearEntries(reports).map(entry => {
     if (entry.kind === "year") {
-      const view = yearView(entry.report, { unit: unit(), milestoneCount: progress?.milestones.length, goal: progress?.goal });
-      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goal: state.goal }) : null);
+      const view = yearView(entry.report, { unit: unit() });
+      return periodItem(view, entry.report.count ? sparklineView(trend.days, { first: entry.report.first, through: entry.report.through, goals: goalsOf(state) }) : null);
     }
     return gapItem(entry.text);
   }));
@@ -975,6 +1046,8 @@ function printChart(view) {
     if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
     chart.append(text(date, { "text-anchor": "middle" }));
   }
+  // Past goals are gray hairlines over their own days, under the goal's line.
+  for (const line of view.pastGoals) chart.append(svg("line", { class: "print-goal-past", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }));
   if (view.goal) chart.append(svg("line", { class: "print-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
   for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "print-avg is-thin" : "print-avg", d: piece.d }));
   for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "print-avg-single is-thin" : "print-avg-single", cx: point.cx, cy: point.cy, r: 2.5 }));
@@ -1170,7 +1243,7 @@ function drawChart(announce = false) {
   const span = dayOf(today) - rangeStart(trend, range, today) + 1;
   const forecast = trendForecast ? forecastTrend(state.entries, today, forecastReach(span), unit()) : null;
   showTrendForecast(forecast, announce);
-  chart.update(trend, range, today, state.goal, unit(), forecast);
+  chart.update(trend, range, today, goalsOf(state), unit(), forecast);
 }
 
 // The first weeks of a loss often include water, which makes the pace look
@@ -1387,6 +1460,7 @@ function forgetChanges() {
   outbox.reset();
   sending = [];
   syncing = null;
+  waitingTurn = null;
   syncProblem = null;
   clearTimeout(syncTimer);
 }
@@ -1528,8 +1602,43 @@ function showSignedIn(user) {
   }
   if (mounted === "user") return;
   if (mounted === "sign-in") clerk.unmountSignIn($("sign-in-card"));
-  clerk.mountUserButton($("user-button"), { appearance: { elements: { userButtonAvatarBox: { width: "2rem", height: "2rem" } } } });
+  clerk.mountUserButton($("user-button"), userButtonOptions);
   mounted = "user";
+}
+
+// The avatar's menu. Clerk's own Sign out (and, with several accounts, Sign
+// out of all accounts) would end the session without signOut()'s checks, and
+// the changes that haven't synced would go with the device's copy, so both
+// are hidden and the menu's Sign out is signOut(). The option names are in
+// @clerk/shared's types, which @clerk/clerk-js@6 and @clerk/ui@1 use:
+// UserButtonProps.customMenuItems, and the userButtonPopoverActionButton
+// element's "signOut" and "signOutAll" ids. Clerk drops an item with onClick
+// that hasn't both mountIcon and unmountIcon.
+const userButtonOptions = {
+  appearance: {
+    elements: {
+      userButtonAvatarBox: { width: "2rem", height: "2rem" },
+      userButtonPopoverActionButton__signOut: { display: "none" },
+      userButtonPopoverActionButton__signOutAll: { display: "none" }
+    }
+  },
+  customMenuItems: [{
+    label: "Sign out",
+    onClick: () => signOut(),
+    mountIcon: node => node.replaceChildren(signOutIcon()),
+    unmountIcon: node => node?.replaceChildren()
+  }]
+};
+
+// A door with an arrow leaving it, drawn as icons.svg draws its icons, sized
+// by the box Clerk gives a menu item's icon.
+function signOutIcon() {
+  const icon = svg("svg", {
+    viewBox: "0 0 24 24", width: "100%", height: "100%", fill: "none", stroke: "currentColor",
+    "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", focusable: "false"
+  });
+  icon.append(svg("path", { d: "M9.5 20.5H6A2.5 2.5 0 0 1 3.5 18V6A2.5 2.5 0 0 1 6 3.5h3.5M15.5 16.5 20 12l-4.5-4.5M20 12H9.5" }));
+  return icon;
 }
 
 function showSignedOut() {
@@ -1932,11 +2041,25 @@ function openProfile() {
   $("profile-height").focus();
 }
 
-function openGoal(focusId = "goal-weight") {
-  const goal = state.goal;
-  $("goal-title").textContent = goal ? "Edit your goal" : "Set a goal";
+// The goal dialog edits the goal there is, or sets one. With `starting`, and a
+// goal, it starts a new goal instead, as setting one does: from today, at the
+// 10-day average, with no target. The goal there is goes into the history
+// (see replace-goal in server/store.mjs), so it starts no earlier than that
+// goal did.
+function openGoal(focusId = "goal-weight", starting = false) {
+  startingGoal = starting && Boolean(state.goal);
+  const goal = startingGoal ? null : state.goal;
+  $("goal-title").textContent = startingGoal ? "Start a new goal" : goal ? "Edit your goal" : "Set a goal";
+  $("goal-mode-note").hidden = !startingGoal;
+  $("goal-mode-switch").textContent = startingGoal ? "Edit your current goal instead" : "Start a new goal";
+  $("save-goal").textContent = startingGoal ? "Start goal" : "Save goal";
   writeWeight("goal-weight", goal?.weight);
   $("goal-start-date").max = today;
+  // A goal starts no earlier than the one before it ended, so no two goals
+  // credit the same days in the summaries.
+  const floor = startingGoal ? state.goal.startDate : state.pastGoals.at(-1)?.endDate;
+  if (floor) $("goal-start-date").min = floor;
+  else $("goal-start-date").removeAttribute("min");
   $("goal-start-date").value = goal?.startDate ?? today;
   writeRate(goal?.rate);
   $("goal-milestones").value = goal?.milestones ?? GOAL_MILESTONES;
@@ -1952,13 +2075,19 @@ function openGoal(focusId = "goal-weight") {
   showGoalForm();
   showStartHint();
   updateGoalForm();
-  $("goal-dialog").showModal();
+  if (!$("goal-dialog").open) $("goal-dialog").showModal();
   $(focusId).focus();
 }
+
+// What the goal dialog's fields fall back on, and keep where they show it
+// unchanged: the goal being edited, or none for a new one.
+const goalBase = () => startingGoal ? null : state.goal;
 
 // The goal dialog shows its form, or asks before removing the goal.
 function showGoalForm(confirming = false) {
   $("goal-detail").hidden = confirming;
+  // Starting a new goal, or going back to editing, needs a goal to keep.
+  $("goal-mode").hidden = confirming || !state.goal;
   $("goal-form").hidden = confirming;
   $("goal-confirm").hidden = !confirming;
 }
@@ -1979,7 +2108,7 @@ function showStartHint() {
 }
 
 function readGoal() {
-  const saved = state.goal;
+  const saved = goalBase();
   return normalizeGoal({
     weight: readWeight("goal-weight", saved?.weight),
     startDate: $("goal-start-date").value,
@@ -1996,7 +2125,7 @@ function readGoal() {
 // loss goal, a rate above 1% of the start weight a week brings a note.
 function checkRate() {
   const input = $("goal-rate");
-  const saved = state.goal;
+  const saved = goalBase();
   const start = roundWeight(readWeight("goal-start-weight", saved?.startWeight));
   const target = roundWeight(readWeight("goal-weight", saved?.weight));
   const rate = readRate(saved?.rate);
@@ -2304,14 +2433,16 @@ function showYourData() {
 
 // Import: weigh-ins from a file, in Settings. The file is read on this
 // device, off the page's thread (import-worker.mjs), and only the weigh-ins
-// in it are sent, with the waist measurements, height, goal and body fat
-// formula of Baseline's own export. Before anything is saved, a preview
-// compares them with the log on screen (see importers.mjs). Importing adds
-// weigh-ins, then waists, only on dates the log doesn't have, in parts of
-// MERGE_PART, all under one batch, which the recent imports list can undo. It
-// needs a connection, and never waits on this device (see merge-import,
-// merge-waists and undo-import in server/ops.mjs).
+// in it are sent, with the waist measurements, height, goal, body fat formula
+// and past goals of Baseline's own export. Before anything is saved, a
+// preview compares them with the log on screen (see importers.mjs). Importing
+// adds weigh-ins, then waists, only on dates the log doesn't have, in parts
+// of MERGE_PART, then past goals the log doesn't have, all under one batch,
+// which the recent imports list can undo. It needs a connection, and never
+// waits on this device (see merge-import, merge-waists, merge-past-goals and
+// undo-import in server/ops.mjs).
 const MERGE_PART = 5000; // MAX_MERGE_ENTRIES and MAX_MERGE_WAISTS in server/ops.mjs.
+const PAST_GOAL_PART = 200; // MAX_MERGE_PAST_GOALS in server/ops.mjs.
 const IMPORT_EXAMPLES = 3; // Weigh-ins shown from each group in the preview.
 // The import on screen, or null: { names, stage, progress, error, file,
 // answers, resolved, key, send }. `stage` is "reading", "error", "preview",
@@ -2468,9 +2599,10 @@ function showImport() {
       const fresh = preview.fresh.length;
       const restores = importLib.restoreChanges(resolved.restore, log);
       const waists = importLib.waistRestore(resolved.restore, log).fresh.length;
-      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + importedWords(fresh, waists)
-        : restores.length || waists ? "Restore your " + restoredWords(restores, waists) : "Nothing to import";
-      ready = (fresh > 0 || restores.length > 0 || waists > 0) && job.stage !== "sending";
+      const pastGoals = importLib.pastGoalRestore(resolved.restore, log).fresh.length;
+      submit = job.stage === "failed" ? "Try again" : fresh ? "Import " + importedWords(fresh, waists, pastGoals)
+        : restores.length || waists || pastGoals ? "Restore your " + restoredWords(restores, waists, pastGoals) : "Nothing to import";
+      ready = (fresh > 0 || restores.length > 0 || waists > 0 || pastGoals > 0) && job.stage !== "sending";
       if (!resolved.rows.length && !resolved.rejected.length) status = "There are no weigh-ins in this file.";
       else if (!fresh && resolved.rows.length) status = "Every date in this file is already in your log.";
     } else {
@@ -2547,20 +2679,23 @@ function showImportPreview(resolved, preview, log) {
   }
   $("import-groups").replaceChildren(...groups);
   listOf("import-restores", restoreLines(resolved.restore, log));
-  listOf("import-warnings", resolved.warnings);
+  const overlap = importLib.overlapWarning(importLib.pastGoalRestore(resolved.restore, log).overlapping);
+  listOf("import-warnings", overlap ? [...resolved.warnings, overlap] : resolved.warnings);
 }
 
-// "a, b and c".
-const listed = items => items.join(", ").replace(/, ([^,]*)$/, " and $1");
+// "a, b and c". An item may hold a comma itself, as in "1,200 weigh-ins".
+const listed = items => items.length > 1 ? items.slice(0, -1).join(", ") + " and " + items.at(-1) : items.join("");
 
 // "height", "goal", "height and goal", or with "waist measurements" when
-// `waists` is more than 0, for what `changes` (from restoreChanges) restore.
-const restoredWords = (changes, waists = 0) =>
-  listed([...changes.map(change => change.op === "set-height" ? "height" : "goal"), ...waists ? [waists === 1 ? "waist measurement" : "waist measurements"] : []]);
+// `waists` is more than 0 and "past goals" when `pastGoals` is, for what
+// `changes` (from restoreChanges) restore.
+const restoredWords = (changes, waists = 0, pastGoals = 0) =>
+  listed([...changes.map(change => change.op === "set-height" ? "height" : "goal"), ...waists ? [waists === 1 ? "waist measurement" : "waist measurements"] : [],
+    ...pastGoals ? [pastGoals === 1 ? "past goal" : "past goals"] : []]);
 
-// "340 weigh-ins and 12 waist measurements", leaving out a count of 0.
-const importedWords = (weighIns, waists = 0) =>
-  [weighIns && count(weighIns, "weigh-in"), waists && count(waists, "waist measurement")].filter(Boolean).join(" and ");
+// "340 weigh-ins, 12 waist measurements and 2 past goals", leaving out a count of 0.
+const importedWords = (weighIns, waists = 0, pastGoals = 0) =>
+  listed([weighIns && count(weighIns, "weigh-in"), waists && count(waists, "waist measurement"), pastGoals && count(pastGoals, "past goal")].filter(Boolean));
 
 // A line for each part of the log that Baseline's export can restore: what it
 // restores, in the account's units, where `log` has none, or that the log
@@ -2591,6 +2726,16 @@ function restoreLines(restore, log) {
   if (waists.kept.length) {
     lines.push("Keeps your waist " + (waists.kept.length === 1 ? "measurement on 1 date. The file’s isn’t imported." : "measurements on " + count(waists.kept.length, "date") + ". The file’s aren’t imported."));
   }
+  // Past goals keep the summaries' "Reached …" notes from before each new goal.
+  const pastGoals = importLib.pastGoalRestore(restore, log);
+  if (pastGoals.fresh.length) {
+    const latest = pastGoals.fresh.at(-1);
+    lines.push("Restores " + count(pastGoals.fresh.length, "past goal") + (pastGoals.fresh.length > 1 ? ", the latest " : ", ") + weight(latest.weight) +
+      ", ended " + shortDate(latest.endDate) + ".");
+  }
+  if (pastGoals.kept.length) {
+    lines.push(pastGoals.kept.length === 1 ? "Keeps 1 past goal your log already has." : "Keeps " + count(pastGoals.kept.length, "past goal") + " your log already has.");
+  }
   return lines;
 }
 
@@ -2606,7 +2751,7 @@ function showRecentImports(offline) {
     name.className = "import-source";
     name.textContent = sourceName(item.source);
     const detail = document.createElement("p");
-    detail.textContent = importedWords(item.count, item.waists) + " · imported " + shortDate(localToday(new Date(item.createdAt)));
+    detail.textContent = importedWords(item.count, item.waists, item.pastGoals) + " · imported " + shortDate(localToday(new Date(item.createdAt)));
     text.append(name, detail);
     const actions = document.createElement("div");
     actions.className = "setting-actions";
@@ -2632,10 +2777,12 @@ async function sendImport() {
   if (job.stage === "preview") {
     const { resolved, preview } = resolveImporting();
     const waists = importLib.waistRestore(resolved.restore, state);
-    if (!preview || !preview.fresh.length && !importLib.restoreChanges(resolved.restore, state).length && !waists.fresh.length) return;
+    const pastGoals = importLib.pastGoalRestore(resolved.restore, state).fresh.length;
+    if (!preview || !preview.fresh.length && !importLib.restoreChanges(resolved.restore, state).length && !waists.fresh.length && !pastGoals) return;
     job.send = {
       batch: crypto.randomUUID(), source: resolved.source, parts: importLib.importParts(preview.fresh, MERGE_PART), next: 0, sent: 0, total: preview.fresh.length,
       waistParts: importLib.waistImportParts(waists.fresh, waists.sex, MERGE_PART), waistNext: 0, waistTotal: waists.fresh.length,
+      pastGoalTotal: pastGoals, pastGoalParts: null, pastGoalNext: 0, pastGoalsSent: 0, restored: null,
       restore: resolved.restore, shown: { resolved, preview, log: state }
     };
   }
@@ -2659,7 +2806,8 @@ async function sendImport() {
         showState();
         return false;
       }
-      const sofar = send.sent ? " " + send.sent.toLocaleString("en-US") + " of " + count(send.total, "weigh-in") + " are in your log, and Recent imports can undo them." : "";
+      const sofar = (send.sent ? " " + send.sent.toLocaleString("en-US") + " of " + count(send.total, "weigh-in") + " are in your log, and Recent imports can undo them." : "") +
+        (send.restored?.restores.length ? " Your " + restoredWords(send.restored.restores) + (send.restored.restores.length > 1 ? " are" : " is") + " restored." : "");
       Object.assign(job, { stage: "failed", error: (turnedDown(failure) ? "Baseline didn’t accept part of this file." : failure instanceof Unreachable ? "Couldn’t reach Baseline. Check your connection and try again." : "Couldn’t import. Try again.") + sofar });
       showImport();
       return false;
@@ -2682,9 +2830,9 @@ async function sendImport() {
     showState();
   }
   // Without anything to send, no reply has brought the log as the server has
-  // it now, so it's read first, and a height or goal saved on another device
-  // since this page last read the log stays.
-  if (!send.parts.length && !send.waistParts.length) {
+  // it now, so it's read first, and a height, goal or past goal saved on
+  // another device since this page last read the log stays.
+  if (!send.parts.length && !send.waistParts.length && !send.restored) {
     let result = null;
     let failure = null;
     try { result = await enqueue(() => sendLog(null, userId)); } catch (error) { failure = error; }
@@ -2698,26 +2846,52 @@ async function sendImport() {
     receive(result.log);
     showState();
   }
-  importing = null;
-  const batch = saved.imports.find(item => item.id === send.batch);
-  const added = importedWords(batch?.count ?? 0, batch?.waists ?? 0);
   // The height and goal go only where the log still has none, as it is now:
   // one set since the preview stays. Each is an ordinary change, which waits
   // on this device and is sent again like any other. Only those saved, on the
   // server or on this device, count as restored: one the server turns down is
-  // undone, and its own message offers Try again.
-  const wanted = importLib.restoreChanges(send.restore, state);
-  const restores = [];
-  await Promise.all(wanted.map(change => {
-    let kept = false;
-    return changeState(change, null, () => { kept = true; }).then(() => { if (kept) restores.push(change); });
-  }));
-  if (session !== current) return;
-  restores.sort((a, b) => wanted.indexOf(a) - wanted.indexOf(b));
-  if (added && restores.length) importRestores.set(send.batch, restores);
-  const restored = restores.length ? "your " + restoredWords(restores) : "";
+  // undone, and its own message offers Try again. Once they're saved, a
+  // second try after the past goals failed doesn't make them again.
+  if (!send.restored) {
+    const wanted = importLib.restoreChanges(send.restore, state);
+    const restores = [];
+    await Promise.all(wanted.map(change => {
+      let kept = false;
+      return changeState(change, null, () => { kept = true; }).then(() => { if (kept) restores.push(change); });
+    }));
+    if (session !== current) return;
+    restores.sort((a, b) => wanted.indexOf(a) - wanted.indexOf(b));
+    send.restored = { wanted, restores };
+    // For the undo question to say they stay, even if a later part fails.
+    if (restores.length) importRestores.set(send.batch, restores);
+    if (importing !== job) return;
+  }
+  // The past goals go last, after a goal the import restores, so they land
+  // in order with it, in parts of PAST_GOAL_PART, and only those the log, as
+  // it is now, doesn't have and that don't overlap its goals (see
+  // pastGoalRestore).
+  send.pastGoalParts ??= importLib.pastGoalImport(importLib.pastGoalRestore(send.restore, state).fresh).reduce((parts, item, index) =>
+    (index % PAST_GOAL_PART ? parts.at(-1).push(item) : parts.push([item]), parts), []);
+  while (send.pastGoalNext < send.pastGoalParts.length) {
+    const part = send.pastGoalParts[send.pastGoalNext];
+    if (!await sendPart({ op: "merge-past-goals", batch: send.batch, source: send.source, pastGoals: part })) return;
+    send.pastGoalNext++;
+    send.pastGoalsSent += part.length;
+    showState();
+  }
+  importing = null;
+  const { wanted, restores } = send.restored;
+  const batch = saved.imports.find(item => item.id === send.batch);
+  const added = importedWords(batch?.count ?? 0, batch?.waists ?? 0);
+  const pastGoals = batch?.pastGoals ?? 0;
+  const restoredItems = [...restores.map(change => change.op === "set-height" ? "height" : "goal"), ...pastGoals ? [count(pastGoals, "past goal")] : []];
+  const restored = restoredItems.length ? "your " + listed(restoredItems) : "";
   const unsaved = wanted.filter(change => !restores.includes(change));
-  const failed = unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "";
+  // A past goal the server left out: one saved since the preview overlaps
+  // it, or its ID is another account's, from importing the same export there.
+  const skipped = Math.max(0, send.pastGoalsSent - pastGoals);
+  const failed = (unsaved.length ? " Your " + restoredWords(unsaved) + " couldn’t be restored." : "") +
+    (skipped ? " " + count(skipped, "past goal") + " couldn’t be restored, as " + (skipped === 1 ? "it overlaps a goal saved since or belongs to another account." : "they overlap goals saved since or belong to another account.") : "");
   if (added) importResult = "Imported " + added + " from " + sourcePhrase(send.source) + (restored ? ", and restored " + restored : "") + "." + failed;
   else if (restored) importResult = "Restored " + restored + " from " + sourcePhrase(send.source) + "." + failed;
   else if (failed) importResult = "Nothing was imported." + failed;
@@ -2725,7 +2899,8 @@ async function sendImport() {
   else importResult = "Nothing was imported. Your log already has " + importLib.restoreChanges(send.restore, {}).map(change => change.op === "set-height" ? "a height" : "a goal").join(" and ") + ".";
   showImport();
   $("import-choose").focus({ preventScroll: true });
-  if (added) notify(importResult, offered({ label: "Undo", duration: UNDO_DURATION, run: () => undoImport(send.batch) }));
+  // Undo removes what the batch added: its weigh-ins, waists and past goals.
+  if (added || pastGoals) notify(importResult, offered({ label: "Undo", duration: UNDO_DURATION, run: () => undoImport(send.batch) }));
   else if (restored) notify(importResult);
 }
 
@@ -2764,9 +2939,12 @@ async function undoImport(batch) {
     return;
   }
   importResult = null;
+  // An import that failed partway can't go on once undone: Try again would
+  // start the batch again without what the undo removed.
+  if (importing?.send?.batch === batch && importing.stage === "failed") importing = null;
   receive(result.log);
   showState();
-  const removed = importedWords(result.removed ?? 0, result.removedWaists ?? 0);
+  const removed = importedWords(result.removed ?? 0, result.removedWaists ?? 0, result.removedPastGoals ?? 0);
   notify("Import undone. " + (removed ? removed + " removed." : "Nothing was left to remove.") + restoresStay(batch));
 }
 
@@ -2775,8 +2953,10 @@ function openUndoImport(batch) {
   const item = state?.imports.find(entry => entry.id === batch);
   if (!item) return;
   undoImportTarget = batch;
-  const edited = item.count && item.waists ? "Weigh-ins and waist measurements" : item.waists ? "Waist measurements" : "Weigh-ins";
-  $("undo-import-text").textContent = "Remove the " + importedWords(item.count, item.waists) + " this import added? " + edited + " you’ve edited since will stay." + restoresStay(batch);
+  // Past goals can't be edited, so only weigh-ins and waists can have left the import.
+  const edited = item.count && item.waists ? "Weigh-ins and waist measurements" : item.waists ? "Waist measurements" : item.count ? "Weigh-ins" : null;
+  $("undo-import-text").textContent = "Remove the " + importedWords(item.count, item.waists, item.pastGoals) + " this import added?" +
+    (edited ? " " + edited + " you’ve edited since will stay." : "") + restoresStay(batch);
   $("undo-import-dialog").showModal();
   $("undo-import-cancel").focus();
 }
@@ -3104,16 +3284,19 @@ function saveWeighIn({ date, weight, note }, kept = null, offer = null) {
 // long it stays if not OFFER_DURATION.
 const offered = offer => offer ? { action: offer, duration: offer.duration ?? OFFER_DURATION } : undefined;
 
-// Deletes a weigh-in or a waist measurement, or removes the goal, at once, as
-// any change is made (see changeState). The message that says it's done, or
-// that it's saved on this device, offers Undo for UNDO_DURATION. Undo makes
-// the change that puts back what was there, built from the log on screen just
-// before (see inverseOf in model.mjs). It's sent like any other change, so it
-// works however far the deletion has got, offline included. Deleting the whole
-// log or the account, and turning reminders off, have no Undo. Once Undo
-// has put it back, focus goes from the toast to what `back()` returns, such
-// as the restored row's pencil.
-function deleteWithUndo(change, message, restored, back) {
+// Deletes a weigh-in or a waist measurement, removes the goal or starts a new
+// one, at once, as any change is made (see changeState). The message that
+// says it's done, or that it's saved on this device, offers Undo for
+// UNDO_DURATION. Undo makes the change that puts back what was there, built
+// from the log on screen just before (see inverseOf in model.mjs). It's sent
+// like any other change, so it works however far the deletion has got,
+// offline included. Deleting the whole log or the account, and turning
+// reminders off, have no Undo. Once Undo has put it back, focus goes from the
+// toast to what `back()` returns, such as the restored row's pencil. With
+// `skipped`, { when(reply), message, undoWhen(reply), undoMessage }, a server
+// that made no change, as when the log changed on another device, gets its own
+// message, and for the change, no Undo.
+function deleteWithUndo(change, message, restored, back, skipped = null) {
   const inverse = inverseOf(change, state);
   const userId = account.id;
   const offer = inverse && {
@@ -3122,10 +3305,10 @@ function deleteWithUndo(change, message, restored, back) {
     run: () => {
       if (!state || account?.id !== userId) return null;
       setToastReturn(back);
-      return changeState(inverse, () => notify(restored));
+      return changeState(inverse, reply => notify(skipped?.undoWhen?.(reply) ? skipped.undoMessage : restored));
     }
   };
-  changeState(change, () => notify(message, offered(offer)), null, offer);
+  changeState(change, reply => skipped?.when(reply) ? notify(skipped.message) : notify(message, offered(offer)), null, offer);
 }
 
 // The question Baseline asks under a weight field before it saves a weigh-in
@@ -3389,9 +3572,34 @@ $("goal-form").addEventListener("submit", event => {
   syncDay();
   const goal = readGoal();
   if (!goal || goal.startDate > today) return;
+  const current = state.goal;
+  if (startingGoal && (!current || goal.startDate < current.startDate)) return;
+  if (!startingGoal && goal.startDate < (state.pastGoals.at(-1)?.endDate ?? "")) return;
   // Dialogs close at once. If the save fails, "Try again" sends exactly what was typed.
   $("goal-dialog").close();
-  changeState({ op: "set-goal", goal }, () => notify("Goal saved."));
+  if (!startingGoal) {
+    changeState({ op: "set-goal", goal }, () => notify("Goal saved."));
+    return;
+  }
+  // The goal there is ends the day the new one starts, and keeps a milestone
+  // reached that day. Undo puts it back as it was.
+  // A goal removed or changed on another device in the meantime is left as it
+  // is there, and the server keeps no past goal for this change.
+  const change = { op: "replace-goal", archiveId: newId(), endedOn: goal.startDate, goal };
+  const same = (a, b) => JSON.stringify(normalizeGoal(a)) === JSON.stringify(normalizeGoal(b));
+  deleteWithUndo(change, "New goal started.", "Previous goal restored.", () => firstShown(goalControls()), {
+    when: reply => !reply.log.pastGoals?.some(item => item.id === change.archiveId),
+    message: "Your goal changed on another device, so no new goal was started.",
+    // Undo finds the past goal gone, as after Delete my data on another device.
+    undoWhen: reply => !same(reply.log.goal, current),
+    undoMessage: "Your previous goal is no longer in your history, so it wasn’t restored."
+  });
+});
+// Switches the goal dialog between editing the goal and starting a new one.
+// Starting one goes to its empty target; going back stays on the switch.
+$("goal-mode-switch").addEventListener("click", () => {
+  const starting = !startingGoal;
+  openGoal(starting ? "goal-weight" : "goal-mode-switch", starting);
 });
 // Removing the goal asks first, in the dialog, as deleting a weigh-in does,
 // then offers Undo. A goal saved before the cap on the target rate can't be
@@ -3584,7 +3792,10 @@ $("confirm-delete").addEventListener("click", () => {
   $("edit-dialog").close();
   deleteWithUndo({ op: "delete-weight", date }, "Weigh-in deleted.", "Weigh-in restored.", () => rowButton($("entry-table"), "data-edit", date));
 });
+// The close event comes a moment after the dialog closes, so a dialog opened
+// again at once, as with Escape and then Enter on a pencil, is left as it is.
 $("edit-dialog").addEventListener("close", () => {
+  if ($("edit-dialog").open) return;
   editingDate = null;
   closeCheck("edit");
 });
@@ -3597,6 +3808,13 @@ $("sign-out").addEventListener("click", signOut);
 $("confirm-sign-out").addEventListener("click", () => {
   $("sign-out-dialog").close();
   finishSignOut();
+});
+// Opened from the avatar's menu, the dialog has no button to give focus back
+// to, as the menu closed behind it, so the avatar gets it. Focus is then
+// still in the closed dialog, or on the page itself.
+$("sign-out-dialog").addEventListener("close", () => {
+  const active = document.activeElement;
+  if (!active || active === document.body || $("sign-out-dialog").contains(active)) $("user-button").querySelector("button")?.focus();
 });
 $("import-choose").addEventListener("click", () => {
   $("import-file").value = "";
@@ -3760,3 +3978,5 @@ window.addEventListener("focus", syncDay);
 startAuth();
 startWorker();
 scheduleMidnight();
+// The app has started, so start.js leaves the page alone (see there).
+document.documentElement.dataset.started = "";

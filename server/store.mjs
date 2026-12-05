@@ -52,13 +52,18 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
   });
 
   // Every row that belongs to a user, in every table. A new table keyed by
-  // user_id must be added here too (npm test checks).
+  // user_id must be added here too (npm test checks). The profile goes first:
+  // a change already under way holds it (see require_consent_locked in schema.mjs),
+  // so the deletion waits for that change to commit, and each later statement
+  // then sees, and deletes, the rows it added. A change that starts after
+  // finds no profile and is turned down.
   const deleteRows = userId => [
+    sql`DELETE FROM profiles WHERE user_id = ${userId}`,
     sql`DELETE FROM weigh_ins WHERE user_id = ${userId}`,
     sql`DELETE FROM waist_measurements WHERE user_id = ${userId}`,
     sql`DELETE FROM push_subscriptions WHERE user_id = ${userId}`,
     sql`DELETE FROM import_batches WHERE user_id = ${userId}`,
-    sql`DELETE FROM profiles WHERE user_id = ${userId}`
+    sql`DELETE FROM past_goals WHERE user_id = ${userId}`
   ];
 
   function writes(userId, change) {
@@ -127,17 +132,52 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
             )
             SELECT count(*)::int AS added FROM added`
         ];
+      // Adds the past goals from Baseline's export under the import's batch,
+      // never changing one the account has (ON CONFLICT on the id). A past goal
+      // goes in only where the goals still run in order: it ends no later than
+      // the goal the profile has now starts, and overlaps no past goal of the
+      // account beyond a shared handover day (see goalsOverlap in ops.mjs,
+      // which keeps the ones sent together apart). The profile's upsert comes
+      // first and holds its row until the change commits, so a second import
+      // of past goals at once waits for this one, and its insert, a later
+      // statement under READ COMMITTED, sees what this one added. The last
+      // query counts what went in.
+      case "merge-past-goals": {
+        const goals = change.pastGoals;
+        return [
+          sql`INSERT INTO profiles (user_id, started) VALUES (${userId}, true)
+              ON CONFLICT (user_id) DO UPDATE SET started = true, updated_at = now()`,
+          sql`INSERT INTO import_batches (id, user_id, source) VALUES (${change.batch}, ${userId}, ${change.source}) ON CONFLICT (id) DO NOTHING`,
+          sql`
+            WITH added AS (
+              INSERT INTO past_goals (id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date, import_batch)
+              SELECT t.id, ${userId}, t.weight, t.start_date, t.start_weight, t.rate, t.milestones, t.stay, t.stay_range, t.end_date, ${change.batch}
+              FROM unnest(${goals.map(item => item.id)}::text[], ${goals.map(item => item.weight)}::numeric[], ${goals.map(item => item.startDate)}::date[],
+                          ${goals.map(item => item.startWeight)}::numeric[], ${goals.map(item => item.rate)}::numeric[], ${goals.map(item => item.milestones)}::smallint[],
+                          ${goals.map(item => item.stay)}::text[], ${goals.map(item => item.stayRange)}::numeric[], ${goals.map(item => item.endDate)}::date[])
+                AS t(id, weight, start_date, start_weight, rate, milestones, stay, stay_range, end_date)
+              WHERE EXISTS (SELECT 1 FROM import_batches WHERE id = ${change.batch} AND user_id = ${userId})
+                AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.user_id = ${userId} AND p.goal_kg IS NOT NULL AND p.goal_start_date < t.end_date)
+                AND NOT EXISTS (SELECT 1 FROM past_goals g WHERE g.user_id = ${userId} AND g.start_date < t.end_date AND t.start_date < g.end_date)
+              ON CONFLICT (id) DO NOTHING
+              RETURNING 1
+            )
+            SELECT count(*)::int AS added FROM added`
+        ];
+      }
       // Removes the import's weigh-ins and waist measurements that haven't been
-      // saved since, and the import itself. It leaves the body fat formula, as
-      // it leaves a height or goal restored with the import. The last query
-      // counts what was removed.
+      // saved since, its past goals, and the import itself. It leaves the body
+      // fat formula, as it leaves a height or goal restored with the import.
+      // The last query counts what was removed.
       case "undo-import":
         return [
           sql`DELETE FROM import_batches WHERE user_id = ${userId} AND id = ${change.batch}`,
           sql`
             WITH removed AS (DELETE FROM weigh_ins WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1),
-                 removed_waists AS (DELETE FROM waist_measurements WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1)
-            SELECT (SELECT count(*)::int FROM removed) AS removed, (SELECT count(*)::int FROM removed_waists) AS removed_waists`
+                 removed_waists AS (DELETE FROM waist_measurements WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1),
+                 removed_past_goals AS (DELETE FROM past_goals WHERE user_id = ${userId} AND import_batch = ${change.batch} RETURNING 1)
+            SELECT (SELECT count(*)::int FROM removed) AS removed, (SELECT count(*)::int FROM removed_waists) AS removed_waists,
+                   (SELECT count(*)::int FROM removed_past_goals) AS removed_past_goals`
         ];
       case "delete-weight":
         return [sql`DELETE FROM weigh_ins WHERE user_id = ${userId} AND date = ${change.date}::date`];
@@ -164,6 +204,40 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
             goal_milestones = excluded.goal_milestones, goal_stay = excluded.goal_stay,
             goal_stay_range_kg = excluded.goal_stay_range_kg, updated_at = now()`];
       }
+      // "Start a new goal": the goal the profile has goes into past_goals as
+      // it is, then the new one takes its place. There must be a goal that
+      // started by `endedOn`, or nothing changes. The new goal is set only
+      // when this request kept the old one, so the same change sent again, as
+      // the outbox does when a reply is lost, changes nothing: it can't
+      // overwrite a later edit, or bring back a goal removed since.
+      case "replace-goal": {
+        const { weight, startDate, startWeight, rate, milestones, stay, stayRange } = change.goal;
+        return [sql`
+          WITH kept AS (
+            INSERT INTO past_goals (id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date)
+            SELECT ${change.archiveId}, user_id, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg, ${change.endedOn}::date
+            FROM profiles WHERE user_id = ${userId} AND goal_kg IS NOT NULL AND goal_start_date <= ${change.endedOn}::date
+            ON CONFLICT (id) DO NOTHING
+            RETURNING 1
+          )
+          UPDATE profiles SET started = true, goal_kg = ${weight}, goal_start_date = ${startDate}::date, goal_start_kg = ${startWeight},
+            goal_rate_kg_week = ${rate}, goal_milestones = ${milestones}, goal_stay = ${stay}, goal_stay_range_kg = ${stayRange}, updated_at = now()
+          WHERE user_id = ${userId} AND EXISTS (SELECT 1 FROM kept)
+          RETURNING 1`];
+      }
+      // Undoes "Start a new goal": the past goal leaves past_goals and becomes
+      // the goal again exactly as it was kept, so a rate faster than a new
+      // goal can have comes back too. Without that past goal, nothing changes.
+      case "restore-goal":
+        return [sql`
+          WITH restored AS (DELETE FROM past_goals WHERE user_id = ${userId} AND id = ${change.id} RETURNING *)
+          INSERT INTO profiles (user_id, started, goal_kg, goal_start_date, goal_start_kg, goal_rate_kg_week, goal_milestones, goal_stay, goal_stay_range_kg)
+          SELECT ${userId}, true, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg FROM restored
+          ON CONFLICT (user_id) DO UPDATE SET started = true, goal_kg = excluded.goal_kg, goal_start_date = excluded.goal_start_date,
+            goal_start_kg = excluded.goal_start_kg, goal_rate_kg_week = excluded.goal_rate_kg_week,
+            goal_milestones = excluded.goal_milestones, goal_stay = excluded.goal_stay,
+            goal_stay_range_kg = excluded.goal_stay_range_kg, updated_at = now()
+          RETURNING 1`];
       case "set-units":
         return [sql`INSERT INTO profiles (user_id, started, weight_unit, height_unit) VALUES (${userId}, true, ${change.units.weight}, ${change.units.height})
                     ON CONFLICT (user_id) DO UPDATE SET started = true, weight_unit = excluded.weight_unit, height_unit = excluded.height_unit,
@@ -262,7 +336,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       // user_id. The `true` keeps the setting to this transaction, so it never
       // carries over to another request on the same connection.
       const account = [sql`SELECT set_config('app.user_id', ${userId}, true)`];
-      const guard = needsConsent(change) ? [sql`SELECT require_consent(${userId}, ${CONSENT_VERSION})`] : [];
+      const guard = needsConsent(change) ? [sql`SELECT require_consent_locked(${userId}, ${CONSENT_VERSION})`] : [];
       const queries = writes(userId, change);
       let results;
       try {
@@ -273,21 +347,28 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           sql`SELECT started, height_cm::float8 AS height, goal_kg::float8 AS goal_weight,
                      to_char(goal_start_date, 'YYYY-MM-DD') AS goal_start_date, goal_start_kg::float8 AS goal_start_weight,
                      goal_rate_kg_week::float8 AS goal_rate, goal_milestones, goal_stay, goal_stay_range_kg::float8 AS goal_stay_range, weight_unit, height_unit, preferences, reminder_hour, time_zone, sex,
-                     consent_version, to_char(consented_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS consented_at
+                     consent_version, to_char(consented_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS consented_at,
+                     -- The past goals, oldest first (see normalizePastGoals in model.mjs).
+                     (SELECT coalesce(json_agg(json_build_object('id', g.id, 'weight', g.goal_kg::float8, 'startDate', to_char(g.start_date, 'YYYY-MM-DD'),
+                               'startWeight', g.start_kg::float8, 'rate', g.rate_kg_week::float8, 'milestones', g.milestones, 'stay', g.stay,
+                               'stayRange', g.stay_range_kg::float8, 'endDate', to_char(g.end_date, 'YYYY-MM-DD'))
+                             ORDER BY g.end_date, g.archived_at, g.id), '[]'::json)
+                      FROM past_goals g WHERE g.user_id = profiles.user_id) AS past_goals
               FROM profiles WHERE user_id = ${userId}`,
           sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, weight_kg::float8 AS weight, note, source
               FROM weigh_ins WHERE user_id = ${userId} ORDER BY date`,
           sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, waist_cm::float8 AS waist
               FROM waist_measurements WHERE user_id = ${userId} ORDER BY date`,
           sql`SELECT endpoint FROM push_subscriptions WHERE user_id = ${userId} ORDER BY created_at, endpoint`,
-          // The recent imports with weigh-ins or waist measurements left to
-          // undo (see normalizeImports in model.mjs).
+          // The recent imports with weigh-ins, waist measurements or past
+          // goals left to undo (see normalizeImports in model.mjs).
           sql`SELECT * FROM (
                 SELECT b.id, b.source, to_char(b.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at, b.created_at AS made,
                        (SELECT count(*)::int FROM weigh_ins w WHERE w.user_id = b.user_id AND w.import_batch = b.id) AS count,
-                       (SELECT count(*)::int FROM waist_measurements m WHERE m.user_id = b.user_id AND m.import_batch = b.id) AS waists
+                       (SELECT count(*)::int FROM waist_measurements m WHERE m.user_id = b.user_id AND m.import_batch = b.id) AS waists,
+                       (SELECT count(*)::int FROM past_goals g WHERE g.user_id = b.user_id AND g.import_batch = b.id) AS past_goals
                 FROM import_batches b WHERE b.user_id = ${userId}
-              ) AS t WHERE count > 0 OR waists > 0
+              ) AS t WHERE count > 0 OR waists > 0 OR past_goals > 0
               ORDER BY made DESC, id LIMIT ${IMPORTS_LISTED}`
         ]);
       } catch (error) {
@@ -309,19 +390,24 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
         : { hour: profile.reminder_hour, timeZone: profile.time_zone, devices: devices.map(device => device.endpoint) };
       const consent = normalizeConsent({ version: profile?.consent_version, at: profile?.consented_at });
       const result = { log: {
-        started: Boolean(profile?.started), consent, height: profile?.height ?? null, sex: profile?.sex ?? null, goal, units, preferences, reminder,
+        started: Boolean(profile?.started), consent, height: profile?.height ?? null, sex: profile?.sex ?? null, goal,
+        pastGoals: Array.isArray(profile?.past_goals) ? profile.past_goals : [], units, preferences, reminder,
         // A weigh-in typed in Baseline has no source, so the reply leaves it out.
         entries: entries.map(({ source, ...entry }) => source ? { ...entry, source } : entry),
         waists,
-        imports: imports.map(row => ({ id: row.id, source: row.source, createdAt: row.created_at, count: row.count, waists: row.waists }))
+        imports: imports.map(row => ({ id: row.id, source: row.source, createdAt: row.created_at, count: row.count, waists: row.waists, pastGoals: row.past_goals ?? 0 }))
       } };
       if (change?.op === "update-weight") result.found = written.length > 0;
+      if (change?.op === "replace-goal") result.replaced = written.length > 0;
+      if (change?.op === "restore-goal") result.restored = written.length > 0;
       if (change?.op === "import") result.imported = written[0]?.imported > 0;
       if (change?.op === "merge-import") result.added = written[0]?.added ?? 0;
       if (change?.op === "merge-waists") result.addedWaists = written[0]?.added ?? 0;
+      if (change?.op === "merge-past-goals") result.addedPastGoals = written[0]?.added ?? 0;
       if (change?.op === "undo-import") {
         result.removed = written[0]?.removed ?? 0;
         result.removedWaists = written[0]?.removed_waists ?? 0;
+        result.removedPastGoals = written[0]?.removed_past_goals ?? 0;
       }
       return result;
     },

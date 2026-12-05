@@ -55,6 +55,59 @@ export function goalRangeWords(goal, unit = "kg") {
   return goalRange(goal) ? ", staying within " + formatAmount(goal.stayRange, unit) + " of it" : "";
 }
 
+// The shortest the current goal's line gets, in px, so a goal started on the
+// chart's last day still shows a line before its label.
+export const GOAL_MIN_PX = 24;
+
+// Which goals the weight chart and the printed chart draw, and over which
+// days, from `goals`: every goal of the log, oldest first, as goalsOf in
+// model.mjs returns them (past goals with their inclusive `endDate`, then the
+// current one, which has none). `start` and `end` are the plot's first and
+// last days, and `bottom` and `top` its y-axis range in the unit `scale`
+// turns kg into, worked out without the past goals. All in days and kg; the
+// caller maps them to px (see goalLineStart). Returns:
+// - `current`: the current goal as { goal, weight, band, from, to }, or null
+//   without one. It runs to `end`, from `start`, or from the handover, the
+//   newest past goal's end date, when that falls after `start`. Its band (see
+//   goalRange), or null, covers the same days.
+// - `past`: the past goals drawn, as { goal, weight, from, to }, oldest first,
+//   each from its start date or `start` through its end date or `end`, so it
+//   meets the next goal on the handover day. One with no width left in the
+//   plot is left out, and so is one outside `bottom` to `top`, so a past goal
+//   never widens the axis. Past goals have no band and no label.
+export function goalSegments(goals, { start, end, bottom = -Infinity, top = Infinity, scale = 1 }) {
+  const valid = (goals ?? []).filter(goal => Number.isFinite(goal?.weight));
+  const current = valid.findLast(goal => typeof goal.endDate !== "string") ?? null;
+  const ended = valid.filter(goal => typeof goal.endDate === "string");
+  const handover = ended.reduce((latest, goal) => Math.max(latest, dayOf(goal.endDate)), -Infinity);
+  const inside = weight => weight * scale >= bottom - 1e-9 && weight * scale <= top + 1e-9;
+  const past = [];
+  for (const goal of ended) {
+    const from = typeof goal.startDate === "string" ? Math.max(start, dayOf(goal.startDate)) : start;
+    const to = Math.min(end, dayOf(goal.endDate));
+    if (to > from && inside(goal.weight)) past.push({ goal, weight: goal.weight, from, to });
+  }
+  return {
+    current: current && { goal: current, weight: current.weight, band: goalRange(current), from: Math.min(end, Math.max(start, handover)), to: end },
+    past
+  };
+}
+
+// Where the current goal's line starts, in px, from its `from` day (see
+// goalSegments): the plot's `left` edge without a handover in the plot, as
+// before there were past goals, and otherwise the handover's `x`, but at least
+// GOAL_MIN_PX before the plot's `right` edge, so a goal started on the last
+// day still shows.
+export function goalLineStart(from, start, x, left, right) {
+  return from > start ? Math.min(x(from), right - GOAL_MIN_PX) : left;
+}
+
+// A past goal's own dates, for an accessible name: "Jun 1 through Nov 20,
+// 2026", or "Dec 1, 2025 through Jan 20, 2026" across a new year.
+export function goalDates(goal) {
+  return prettyDate(goal.startDate, goal.startDate.slice(0, 4) === goal.endDate.slice(0, 4) ? "short" : "full") + " through " + prettyDate(goal.endDate, "full");
+}
+
 // Grid steps in pounds for stones: whole pounds, then half a stone and stones.
 export const STONE_STEPS = [0.5, 1, 2, 7, 14, 28, 70, 140];
 
@@ -205,13 +258,22 @@ const SPARK_PAD = { top: 5, right: 5, bottom: 5, left: 3 };
 //   one day, as { thin, cx, cy }. No weigh-ins, notes, weekends or forecast.
 // - Up: the card's own averages, at least SPARK_MIN_SPAN kg tall. It's all in
 //   kg, so the shape is the same in every unit.
-// - `goal` (as normalizeGoal returns it, or null) is a dashed line, as
-//   { x1, x2, y }, only from its start date on, so a month before it has none,
-//   and only when it's near enough to keep the line legible: within the larger
-//   of SPARK_MIN_SPAN or the month's own spread of its lowest or highest
-//   average. A goal to stay around adds its band (see goalRange), cut to the
-//   plot, as `range` { x, y, width, height }. Both are null otherwise.
-export function sparklineView(days, { first, through, goal = null }) {
+// - The `goals` passed in are every goal of the log, oldest first, as goalsOf
+//   in model.mjs returns them: past goals with their inclusive `endDate`, then
+//   the current one, which has none. (`goal`, one goal or null, is the same as
+//   `goals` of that goal alone.) The view's `goals` has a dashed line for each
+//   goal drawn, as { x1, x2, y }, only over its own dates: from its start date,
+//   or the day before `first`, through its end date, or the plot's right edge
+//   for the current goal. So a month before a goal has none of it, and where
+//   one goal hands over to the next, on the next one's start date, their lines
+//   meet there. A past goal with no width left in the period draws nothing.
+//   Each is drawn only when it's near enough to keep the line legible: within
+//   the larger of SPARK_MIN_SPAN or the month's own spread of its lowest or
+//   highest average, each goal measured on its own, and only the goals drawn
+//   widen the scale. A goal to stay around adds its band (see goalRange) over
+//   the same days, cut to the plot, to `ranges` as { x, y, width, height }.
+//   Both lists are empty without a goal to draw.
+export function sparklineView(days, { first, through, goal = null, goals = goal ? [goal] : [] }) {
   const firstDay = dayOf(first);
   const lastDay = dayOf(through);
   const before = firstDay - 1;
@@ -228,12 +290,22 @@ export function sparklineView(days, { first, through, goal = null }) {
     low = Math.min(low, point.average);
     high = Math.max(high, point.average);
   }
-  const goalWeight = Number.isFinite(goal?.weight) && typeof goal.startDate === "string" && goal.startDate <= through ? goal.weight : null;
-  const off = goalWeight === null ? Infinity : Math.max(0, low - goalWeight, goalWeight - high);
-  const withGoal = off <= Math.max(SPARK_MIN_SPAN, high - low);
-  if (withGoal) {
-    low = Math.min(low, goalWeight);
-    high = Math.max(high, goalWeight);
+  // Each goal over its own days in the period, as [goal, from, to] in days,
+  // when it's near enough. The current goal (no `endDate`) runs to the right
+  // edge from any start through `through`; a past goal needs some width.
+  const near = Math.max(SPARK_MIN_SPAN, high - low);
+  const drawn = [];
+  for (const item of goals) {
+    if (!Number.isFinite(item?.weight) || typeof item.startDate !== "string" || item.startDate > through) continue;
+    const past = typeof item.endDate === "string";
+    const from = Math.max(before, dayOf(item.startDate));
+    const to = past ? Math.min(lastDay, dayOf(item.endDate)) : lastDay;
+    if (past && to <= from) continue;
+    if (Math.max(0, low - item.weight, item.weight - high) <= near) drawn.push([item, from, to]);
+  }
+  for (const [item] of drawn) {
+    low = Math.min(low, item.weight);
+    high = Math.max(high, item.weight);
   }
   if (high - low < SPARK_MIN_SPAN) {
     const middle = (low + high) / 2;
@@ -256,15 +328,16 @@ export function sparklineView(days, { first, through, goal = null }) {
     else pieces.push({ thin: part.thin, d: part.points.map((point, i) => (i ? "L" : "M") + coord(x(point.day)) + " " + coord(y(point.average))).join(" ") });
   }
   const last = line.at(-1);
-  let goalLine = null;
-  let range = null;
-  if (withGoal) {
-    const x1 = coord(x(Math.max(before, dayOf(goal.startDate))));
-    goalLine = { x1, x2: coord(right), y: coord(y(goalWeight)) };
-    const band = goalRange(goal);
+  const goalLines = [];
+  const ranges = [];
+  for (const [item, from, to] of drawn) {
+    const x1 = coord(x(from));
+    const x2 = coord(x(to));
+    goalLines.push({ x1, x2, y: coord(y(item.weight)) });
+    const band = goalRange(item);
     if (band) {
       const bandTop = coord(Math.max(ceiling, y(band.high)));
-      range = { x: x1, y: bandTop, width: coord(right - x1), height: coord(Math.min(floor, y(band.low)) - bandTop) };
+      ranges.push({ x: x1, y: bandTop, width: coord(x2 - x1), height: coord(Math.min(floor, y(band.low)) - bandTop) });
     }
   }
   return {
@@ -272,8 +345,8 @@ export function sparklineView(days, { first, through, goal = null }) {
     pieces,
     points,
     end: { cx: coord(x(last.day)), cy: coord(y(last.average)) },
-    goal: goalLine,
-    range,
+    goals: goalLines,
+    ranges,
     low,
     high
   };
@@ -554,22 +627,27 @@ export class TrendChart extends Chart {
     this.weekendKey = document.getElementById("legend-weekend");
     // Null on a page from before the band, which a cached copy can still be.
     this.goalRangeKey = document.getElementById("legend-goal-range");
+    this.pastGoalKey = document.getElementById("legend-past-goal");
     this.noted = []; // The points with a note, which have a mark under the plot.
   }
 
-  // `goal` is the goal as normalizeGoal returns it, its weight in kg alone, or
-  // null without one. A goal to stay around gets its band (see goalRange). The
-  // chart plots in `unit`, with stones on a scale of pounds. `forecast` is the
-  // trend forecast from the last weigh-in (forecastTrend in model.mjs), or
-  // null to show none.
-  update(trend, range, today, goal = null, unit = "kg", forecast = null) {
+  // `goals` are every goal of the log, oldest first, as goalsOf in model.mjs
+  // returns them, and each is drawn over its own days (see goalSegments). One
+  // goal as normalizeGoal returns it, its weight in kg alone, or null are the
+  // same as a list of that goal alone, or none. A goal to stay around gets its
+  // band (see goalRange). The chart plots in `unit`, with stones on a scale of
+  // pounds. `forecast` is the trend forecast from the last weigh-in
+  // (forecastTrend in model.mjs), or null to show none.
+  update(trend, range, today, goals = null, unit = "kg", forecast = null) {
     this.trend = trend;
     this.range = range;
     this.today = today;
-    const weight = typeof goal === "object" ? goal?.weight : goal;
-    this.goal = Number.isFinite(weight) ? weight : null;
-    this.goalBand = this.goal === null || typeof goal !== "object" ? null : goalRange(goal);
-    this.goalWords = this.goalBand ? goalRangeWords(goal, unit) : "";
+    const list = Array.isArray(goals) ? goals : goals === null || goals === undefined ? [] : [typeof goals === "object" ? goals : { weight: goals }];
+    this.goals = list.filter(goal => Number.isFinite(goal?.weight));
+    const current = this.goals.findLast(goal => typeof goal.endDate !== "string") ?? null;
+    this.goal = current ? current.weight : null;
+    this.goalBand = goalRange(current);
+    this.goalWords = this.goalBand ? goalRangeWords(current, unit) : "";
     this.unit = unit;
     this.forecast = forecast;
     this.draw();
@@ -597,6 +675,7 @@ export class TrendChart extends Chart {
     this.weekendKey.hidden = true;
     // The goal's range shows in the legend while the chart has its band, as the goal does.
     if (this.goalRangeKey) this.goalRangeKey.hidden = !this.goalBand;
+    if (this.pastGoalKey) this.pastGoalKey.hidden = true;
     this.empty.hidden = points.length > 0;
     this.wrap.tabIndex = points.length ? 0 : -1;
     if (!points.length) {
@@ -643,6 +722,12 @@ export class TrendChart extends Chart {
     const x = day => start === end ? (left + right) / 2 : left + (day - start) / (end - start) * (right - left);
     const y = kg => floor - (kg * scale - bottom) / (top - bottom) * (floor - ceiling);
     this.axes = { start, end, left, right, ceiling, floor, x, y };
+    // Each goal over its own days. Past goals within the axis the rest of the
+    // chart needs are quieter hairlines, and the current goal's line and band
+    // start at the handover from the last of them.
+    const segments = goalSegments(this.goals, { start, end, bottom, top, scale });
+    const goalX1 = segments.current ? coord(goalLineStart(segments.current.from, start, x, left, right)) : left;
+    if (this.pastGoalKey) this.pastGoalKey.hidden = !segments.past.length;
     const fragment = document.createDocumentFragment();
 
     // Weekends are a faint wash under everything else, from the middle of
@@ -674,11 +759,11 @@ export class TrendChart extends Chart {
     }
     fragment.append(...dayMarks(this.noted.map(p => p.day), x, floor, "note-mark"));
 
-    // A goal to stay around has a quiet band across the plot, from the bottom
-    // of its range to the top, under the forecast's band and the goal's line.
+    // A goal to stay around has a quiet band over the goal's days, from the
+    // bottom of its range to the top, under the forecast's band and the goal's line.
     if (goalBand) {
       const bandTop = coord(y(goalBand.high));
-      fragment.append(svg("rect", { class: "goal-range", x: coord(left), y: bandTop, width: coord(right - left), height: coord(coord(y(goalBand.low)) - bandTop) }));
+      fragment.append(svg("rect", { class: "goal-range", x: goalX1, y: bandTop, width: coord(right - goalX1), height: coord(coord(y(goalBand.low)) - bandTop) }));
     }
 
     // The forecast's likely range is a band under the data, from a
@@ -697,10 +782,16 @@ export class TrendChart extends Chart {
       );
     }
 
+    // Past goals are quieter dashed hairlines over their own days, without a
+    // value, under the current goal's line.
+    for (const segment of segments.past) {
+      const pastY = coord(y(segment.weight)) + .5;
+      fragment.append(svg("line", { class: "goal-past", x1: coord(x(segment.from)), x2: coord(x(segment.to)), y1: pastY, y2: pastY }));
+    }
     // The goal is a dashed hairline under the data, ending with its value.
     if (goal !== null) {
       const goalY = coord(y(goal)) + .5;
-      fragment.append(svg("line", { class: "goal", x1: left, x2: coord(right), y1: goalY, y2: goalY }));
+      fragment.append(svg("line", { class: "goal", x1: goalX1, x2: coord(right), y1: goalY, y2: goalY }));
     }
 
     // Daily weigh-ins sit underneath; the average line is the figure. When
@@ -777,6 +868,7 @@ export class TrendChart extends Chart {
       (parts.some(part => part.thin) ? " The line is dashed where it rests on fewer than " + THIN_COUNT + " weigh-ins, or holds the last weigh-in’s average after it." : "") +
       (final ? " " + forecastWording(this.forecast, final, unit).summary : "") +
       (goal === null ? "" : " Goal " + spokenWeight(goal, unit) + this.goalWords + ".") +
+      segments.past.map(segment => " Earlier goal " + spokenWeight(segment.weight, unit) + ", " + goalDates(segment.goal) + ".").join("") +
       (this.noted.length ? " Days with notes are marked below the chart." : ""));
   }
 

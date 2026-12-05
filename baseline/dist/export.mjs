@@ -42,7 +42,7 @@ export function weighInsCsv(state, unit = "kg") {
 
 // Everything in the log, as Baseline stores it, in metric units: the units
 // shown, what the overview shows, height, the body fat formula, the goal with
-// what happens once it's reached, the
+// what happens once it's reached, the past goals, the
 // reminder's hour and time zone, the weigh-ins with their notes and where each
 // came from (`source`, null for one typed in Baseline), the waist
 // measurements, and which version of the health data policy the account agreed
@@ -50,18 +50,19 @@ export function weighInsCsv(state, unit = "kg") {
 // user ID, email, or push subscription. `now` is when it was exported.
 export function exportJson(state, now = new Date()) {
   const log = normalizeState(state);
-  const goal = log.goal && {
-    weightKg: log.goal.weight,
-    startDate: log.goal.startDate,
-    startWeightKg: log.goal.startWeight,
-    rateKgPerWeek: log.goal.rate,
-    milestones: log.goal.milestones,
+  const goalOf = goal => ({
+    weightKg: goal.weight,
+    startDate: goal.startDate,
+    startWeightKg: goal.startWeight,
+    rateKgPerWeek: goal.rate,
+    milestones: goal.milestones,
     // What happens once the goal is reached: "at", "around" (within
     // `stayRangeKg` of it) or "beyond" (below a loss goal, above a gain goal),
     // or null for no choice (see normalizeGoal in model.mjs).
-    stay: log.goal.stay,
-    stayRangeKg: log.goal.stayRange
-  };
+    stay: goal.stay,
+    stayRangeKg: goal.stayRange
+  });
+  const goal = log.goal && goalOf(log.goal);
   return JSON.stringify({
     format: EXPORT_FORMAT,
     version: EXPORT_VERSION,
@@ -71,6 +72,9 @@ export function exportJson(state, now = new Date()) {
     heightCm: log.height,
     sex: log.sex,
     goal,
+    // The goals moved on from with "Start a new goal", oldest first, each with
+    // the last day it was the goal (see normalizePastGoals in model.mjs).
+    pastGoals: log.pastGoals.map(item => ({ id: item.id, ...goalOf(item), endDate: item.endDate })),
     reminder: log.reminder && { hour: log.reminder.hour, timeZone: log.reminder.timeZone },
     // `agreedAt` is null while an agreement made on this device hasn't synced.
     consent: log.consent && { version: log.consent.version, agreedAt: log.consent.at },

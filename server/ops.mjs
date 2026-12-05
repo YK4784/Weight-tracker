@@ -9,6 +9,9 @@ export const MAX_MERGE_ENTRIES = 5000;
 // The most waist measurements one merge-waists request carries. The app sends
 // more in parts of this size with the same batch, as it does weigh-ins.
 export const MAX_MERGE_WAISTS = 5000;
+// The most past goals one merge-past-goals request carries. An account starts
+// a new goal by hand, so a file holds far fewer, and the app sends them in one.
+export const MAX_MERGE_PAST_GOALS = 200;
 // An import's batch id, which the app makes with crypto.randomUUID().
 const BATCH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // What a deletion's `confirm` must be. The app sends it once the user has typed it.
@@ -20,10 +23,10 @@ export const DELETE_WORD = "delete";
 export const OPS_WITHOUT_CONSENT = ["consent", "delete-weight", "delete-waist", "clear-goal", "clear-reminder", "delete-data", "delete-account"];
 
 // Whether a change needs the account's agreement to the current policy (see
-// require_consent in schema.mjs). Reading the log never does.
+// require_consent_locked in schema.mjs). Reading the log never does.
 export const needsConsent = change => Boolean(change) && !OPS_WITHOUT_CONSENT.includes(change.op);
 
-// The SQLSTATE require_consent raises, and the error the store turns it into.
+// The SQLSTATE require_consent_locked raises, and the error the store turns it into.
 export const CONSENT_ERROR_CODE = "BL403";
 export class ConsentRequired extends Error {
   constructor() {
@@ -51,6 +54,47 @@ function weighIn(item, latest) {
   const note = cleanNote(item.note);
   return note && noteLength(note) > NOTE_MAX_LENGTH ? null : { ...entry, note };
 }
+
+// A past goal's id, which the app makes (see newId in request.mjs).
+const validId = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+
+// A new or edited goal, as set-goal and replace-goal send it, cleaned. Its
+// target rate can be no faster than the cap for its start weight (see
+// maxGoalRate in model.mjs), unless `legacyRate` is set: a past goal restored
+// from an export keeps a rate saved before the cap, within the storage bound
+// (GOAL_STORED_MAX_RATE), as replace-goal archived it. `stay`, what happens
+// once the goal is reached (see GOAL_STAY_CHOICES), is optional, and a range
+// goes only with "around". Null if it is invalid.
+function newGoal(goal, latest, { legacyRate = false } = {}) {
+  const stay = goal?.stay ?? null;
+  const range = goal?.stayRange ?? null;
+  const valid = inRange(goal?.weight, 0.1, 2000) && inRange(goal.startWeight, 0.1, 2000)
+    && validDate(goal.startDate) && goal.startDate <= latest
+    && (goal.rate == null || inRange(goal.rate, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE) && (legacyRate || goalRateAllowed(goal.rate, roundWeight(goal.startWeight))))
+    && Number.isInteger(goal.milestones) && goal.milestones >= 1 && goal.milestones <= GOAL_MAX_MILESTONES
+    && (stay === null || GOAL_STAY_CHOICES.includes(stay))
+    && (stay !== "beyond" || goalHasDirection(goal.weight, goal.startWeight))
+    && (range === null || stay === "around" && goalStayRange(range) !== null);
+  return valid ? {
+    weight: roundWeight(goal.weight), startDate: goal.startDate, startWeight: roundWeight(goal.startWeight),
+    rate: goal.rate == null ? null : roundRate(goal.rate), milestones: goal.milestones,
+    stay, stayRange: range === null ? null : goalStayRange(range)
+  } : null;
+}
+
+// A past goal as merge-past-goals sends it: an id the app made, a goal checked
+// as newGoal checks one, with a rate from before the cap kept, and the last
+// day it was the goal, a real date no earlier than its start and no later
+// than `latest`. Null if any of it is wrong.
+function pastGoal(item, latest) {
+  const goal = newGoal(item, latest, { legacyRate: true });
+  return goal && validId(item.id) && validDate(item.endDate) && item.endDate >= goal.startDate && item.endDate <= latest
+    ? { id: item.id, ...goal, endDate: item.endDate } : null;
+}
+
+// Whether two goals' dates overlap beyond a shared handover day: one may end
+// on the day the next starts, as replace-goal allows.
+export const goalsOverlap = (a, b) => a.startDate < b.endDate && b.startDate < a.endDate;
 
 // Checks a change sent by the app. Returns the cleaned change, or null if it is invalid.
 export function parseOp(body, now = new Date()) {
@@ -103,8 +147,25 @@ export function parseOp(body, now = new Date()) {
       }
       return { op: body.op, batch: body.batch, source: body.source, waists, sex: body.sex ?? null };
     }
-    // Removes the weigh-ins and waist measurements an import added that
-    // haven't been saved again since.
+    // Past goals from Baseline's own export, under the same `batch` and
+    // `source` as the import's weigh-ins, so undoing the import removes them
+    // too. A file whose weigh-ins and waists are all in the log can still
+    // send its past goals, and the batch starts here. Each is checked as
+    // pastGoal checks one, no id comes twice, and no two overlap. The store
+    // checks them against the account's own goals (see store.mjs).
+    case "merge-past-goals": {
+      if (typeof body.batch !== "string" || !BATCH.test(body.batch) || !validSource(body.source)) return null;
+      if (!Array.isArray(body.pastGoals) || !body.pastGoals.length || body.pastGoals.length > MAX_MERGE_PAST_GOALS) return null;
+      const pastGoals = [];
+      for (const item of body.pastGoals) {
+        const goal = pastGoal(item, latest);
+        if (!goal || pastGoals.some(other => other.id === goal.id || goalsOverlap(other, goal))) return null;
+        pastGoals.push(goal);
+      }
+      return { op: body.op, batch: body.batch, source: body.source, pastGoals };
+    }
+    // Removes the weigh-ins, waist measurements and past goals an import
+    // added that haven't been saved again since.
     case "undo-import":
       return typeof body.batch === "string" && BATCH.test(body.batch) ? { op: body.op, batch: body.batch } : null;
     case "delete-weight":
@@ -118,29 +179,28 @@ export function parseOp(body, now = new Date()) {
         ? { op: body.op, date: body.date, waist: roundWaist(body.waist), sex: body.sex } : null;
     case "delete-waist":
       return validDate(body.date) ? { op: body.op, date: body.date } : null;
-    // A new or edited goal's target rate can be no faster than the cap for its
-    // start weight (see maxGoalRate in model.mjs). Goals stored before the cap
-    // keep their rate until they are saved again. `stay`, what happens once the
-    // goal is reached (see GOAL_STAY_CHOICES), is optional, and a range goes
-    // only with "around". set-goal sets the whole goal, so a goal sent without
-    // `stay`, as an app from before the choice sends it, stores none.
+    // A new or edited goal (see newGoal). Goals stored before the cap on the
+    // target rate keep their rate until they are saved again. set-goal sets
+    // the whole goal, so a goal sent without `stay`, as an app from before the
+    // choice sends it, stores none.
     case "set-goal": {
-      const goal = body.goal;
-      const stay = goal?.stay ?? null;
-      const range = goal?.stayRange ?? null;
-      const valid = inRange(goal?.weight, 0.1, 2000) && inRange(goal.startWeight, 0.1, 2000)
-        && validDate(goal.startDate) && goal.startDate <= latest
-        && (goal.rate == null || inRange(goal.rate, GOAL_MIN_RATE, GOAL_STORED_MAX_RATE) && goalRateAllowed(goal.rate, roundWeight(goal.startWeight)))
-        && Number.isInteger(goal.milestones) && goal.milestones >= 1 && goal.milestones <= GOAL_MAX_MILESTONES
-        && (stay === null || GOAL_STAY_CHOICES.includes(stay))
-        && (stay !== "beyond" || goalHasDirection(goal.weight, goal.startWeight))
-        && (range === null || stay === "around" && goalStayRange(range) !== null);
-      return valid ? { op: body.op, goal: {
-        weight: roundWeight(goal.weight), startDate: goal.startDate, startWeight: roundWeight(goal.startWeight),
-        rate: goal.rate == null ? null : roundRate(goal.rate), milestones: goal.milestones,
-        stay, stayRange: range === null ? null : goalStayRange(range)
-      } } : null;
+      const goal = newGoal(body.goal, latest);
+      return goal && { op: body.op, goal };
     }
+    // "Start a new goal": the goal the account has now goes into its past
+    // goals under `archiveId`, ending on `endedOn` (inclusive), and `goal`,
+    // checked as set-goal checks one, takes its place. The new goal starts no
+    // earlier than the old one ends. The store checks the rest: that there is
+    // a goal to keep, and that it started by `endedOn`.
+    case "replace-goal": {
+      const goal = newGoal(body.goal, latest);
+      return goal && validId(body.archiveId) && validDate(body.endedOn) && body.endedOn <= goal.startDate
+        ? { op: body.op, archiveId: body.archiveId, endedOn: body.endedOn, goal } : null;
+    }
+    // Undoes "Start a new goal": the past goal `id` becomes the goal again,
+    // exactly as it was kept, and leaves the past goals.
+    case "restore-goal":
+      return validId(body.id) ? { op: body.op, id: body.id } : null;
     // The units the app shows. Weights are always stored in kg and heights in cm.
     case "set-units": {
       const units = body.units;

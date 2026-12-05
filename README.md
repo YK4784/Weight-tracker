@@ -12,11 +12,11 @@ It's an installable web app that works offline and keeps one log in sync across 
 - **Finding notes** in the weight log: search them, ignoring case and accents, or list only the weigh-ins with a note.
 - **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days, a year or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
-- **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace.
+- **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace. **Start a new goal** keeps the old one in your history, so earlier summaries still show the milestones it reached, and the weight chart and the printed chart draw it over its own dates.
 - **A chart forecast** that carries the average forward at the current trend, with an 80% band.
-- **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones, and a small chart of its 10-day average with the goal line once the goal has started.
+- **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones, and a small chart of its 10-day average with each goal's line over its own dates, past goals included.
 - **A weekly summary** of each Monday-to-Sunday week, with the same figures.
-- **A yearly summary** of each calendar year: its start, end, change, lowest weigh-in and milestones, and a small chart of its 10-day average with the goal line once the goal has started.
+- **A yearly summary** of each calendar year: its start, end, change, lowest weigh-in and milestones, and a small chart of its 10-day average with each goal's line over its own dates, past goals included.
 - **Body fat** from a waist measurement, by the U.S. Army's one-site tape formula, plus BMI from your height.
 - **Reminders** by push notification at an hour you choose, only on days you haven't weighed in.
 - **Offline use.** Changes made without a connection wait on the device and sync in order later.
@@ -39,7 +39,7 @@ Everything below is calculated in the browser by `baseline/dist/model.mjs` from 
 
 **The forecast.** On request, a dotted line carries the average forward at the weekly trend for up to 12 weeks. If the trend holds, the average should land inside the band around it 8 times in 10. In simulated logs, the band held the real average 79–83% of the time.
 
-**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date. A goal also stores what happens once it's reached: stay at it, stay within a range of it, or stay below it (above, for a gain goal). Once the average has reached the goal, the overview and the printed summary say where it is against that choice, such as "Holding at your goal of 70.0 kg" or "0.6 kg above your range around 70.0 kg", in place of how far there is to go, and leave out the bar and the forecast. A goal to stay around it also shows its range on the weight chart and the printed chart, as a light band from the bottom of the range to the top, behind the goal's dashed line.
+**Goals.** A goal has a goal weight, a start date and a start weight, and is split into milestones (10 by default). Progress is measured on the average, so one light day doesn't count. A target rate is capped at 1.5 kg a week or 1.5% of the start weight a week, whichever is lower, because the risk of gallstones rises steeply with faster loss. Each milestone's date can come from the target rate, from the last three weeks, or from the change since the start date. A goal also stores what happens once it's reached: stay at it, stay within a range of it, or stay below it (above, for a gain goal). Once the average has reached the goal, the overview and the printed summary say where it is against that choice, such as "Holding at your goal of 70.0 kg" or "0.6 kg above your range around 70.0 kg", in place of how far there is to go, and leave out the bar and the forecast. A goal to stay around it also shows its range on the weight chart and the printed chart, as a light band from the bottom of the range to the top, behind the goal's dashed line. **Start a new goal** keeps the goal you had as a past goal, ending the day the new one starts, so the monthly, weekly and yearly summaries and the printout still credit its milestones within its own dates; **Undo** puts it back exactly. Editing or removing a goal keeps no history. Goals changed before this history existed can't be recovered. Importing a JSON export restores its past goals, merged by ID, and leaves out any that would overlap your goals; **Undo import** removes them again.
 
 **Body fat.** This uses the formula in Army Directive 2023-11 (equations in ALARACT 046/2023): a waist measured at the navel, and the 10-day average on the day it was measured.
 
@@ -50,9 +50,9 @@ Everything below is calculated in the browser by `baseline/dist/model.mjs` from 
 - **No build step.** The app is plain HTML, CSS and ES modules in `baseline/dist/`, deployed as they are. There's no framework, no bundler and no client-side package. Fonts and icons are served from the repository.
 - **Sign-in** uses [Clerk](https://clerk.com), with email and Google. Clerk's prebuilt components load from the Clerk app's Frontend API. The server checks session tokens against Clerk's published signing keys with `jose`, so it holds no Clerk secret.
 - **The API** is one Vercel function, `/api/log`. `GET` returns the signed-in user's whole log. `POST` applies one change, named by its `op` (such as `save-weight`, `set-goal` or `merge-import`, all listed in `server/ops.mjs`), and returns the updated log. `api/remind.mjs` sends the hourly reminders on a Vercel schedule, and `api/csp-report.mjs` logs Content Security Policy reports.
-- **The database** is Postgres on [Neon](https://neon.com), with five tables keyed by the Clerk user ID: `profiles`, `weigh_ins`, `waist_measurements`, `push_subscriptions` and `import_batches`. The API creates them on a cold start, so there are no migrations. Every query names the user, and row-level security enforces the same limit in the database.
+- **The database** is Postgres on [Neon](https://neon.com), with six tables keyed by the Clerk user ID: `profiles`, `weigh_ins`, `waist_measurements`, `push_subscriptions`, `import_batches` and `past_goals`. The API creates them on a cold start, so there are no migrations. Every query names the user, and row-level security enforces the same limit in the database.
 - **Reminders** are Web Push messages. `server/push.mjs` encrypts them (RFC 8291) and signs them (VAPID) itself, with no push library. The server's only runtime dependencies are `@neondatabase/serverless` and `jose`.
-- **Offline**, the service worker (`baseline/dist/sw.js`) keeps the app's own files. It tries the network first and falls back to its copy after 3 seconds. Changes wait in an outbox in `localStorage` (`sync.mjs`) and go to the server one at a time, in order.
+- **Offline**, the service worker (`baseline/dist/sw.js`) keeps the app's own files as one whole set from a single deploy. A page tries the network first and falls back to the copy after 3 seconds, then gets every file from wherever it came from, so it never runs a mix of two deploys. If the app still fails to start, `start.js` reloads the page once from the copy. Changes wait in an outbox in `localStorage` (`sync.mjs`) and go to the server one at a time, in order.
 
 ### Repository layout
 
@@ -82,6 +82,7 @@ baseline/
     auth.mjs               Clerk
     config.mjs             Clerk's publishable key and the VAPID public key
     sw.js                  The service worker
+    start.js               Reloads once from the worker's copy if the app doesn't start
     health-data-privacy.html  The health data privacy policy
   serve.mjs              Local server for the app and API, with vercel.json's headers
   tests/                 Node tests, and Playwright tests in browser/
@@ -131,7 +132,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | `weekly` | The weekly summary: Monday-to-Sunday weeks with their figures and milestones, weeks across a new year, runs of weeks without weigh-ins, Show all, the Log's tabs from the keyboard, and every weight unit |
 | `yearly` | The yearly summary: calendar years with their figures and milestones, each year's small chart with its goal line and band, a year without weigh-ins on one line, the Log's tabs from the keyboard, every weight unit, sign-out clearing it, and the chart's 1Y range with its dates and forecast |
 | `print` | Print summary and the browser's own Print filling the printed summary and its chart, print media showing it alone in both themes, and it fitting one A4 or US Letter page |
-| `shell` | The service worker: the app opening with no connection, and old caches being cleared (the `offline-shell` project) |
+| `shell` | The service worker: the app opening with no connection, old caches being cleared, and a page recovering once from the copy after a deploy whose modules don't fit together (the `offline-shell` project) |
 
 **Row-level security.** `server/tests/rls.test.mjs` runs inside `npm test` only when `TEST_DATABASE_URL` is set, and is skipped otherwise. To run it against Postgres in Docker:
 

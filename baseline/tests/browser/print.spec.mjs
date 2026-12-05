@@ -75,6 +75,14 @@ async function expectChart(page, log) {
     expect(await chart.evaluate(svg => svg.firstElementChild.getAttribute("class"))).toBe("print-goal-range");
   }
   if (view.goal) await expect(chart.locator(".print-goal-label")).toHaveText(view.goal.label.text);
+  // Past goals are lines over their own days, under the goal's line.
+  await expect(chart.locator("line.print-goal-past")).toHaveCount(view.pastGoals.length);
+  for (const [i, line] of view.pastGoals.entries()) {
+    for (const [name, value] of [["x1", line.x1], ["x2", line.x2], ["y1", line.y], ["y2", line.y]]) await expect(chart.locator("line.print-goal-past").nth(i)).toHaveAttribute(name, String(value));
+  }
+  if (view.goal) {
+    for (const [name, value] of [["x1", view.goal.x1], ["x2", view.goal.x2]]) await expect(chart.locator("line.print-goal")).toHaveAttribute(name, String(value));
+  }
   await expect(chart.locator(".print-end-label")).toHaveText(view.end.label.text);
   const dashes = await chart.evaluate(svg => [...svg.querySelectorAll("path.print-avg")].map(path => getComputedStyle(path).strokeDasharray));
   expect(dashes).toEqual(view.pieces.map(piece => piece.thin ? "3px, 3px" : "none"));
@@ -353,5 +361,55 @@ test("signing out empties the summary, so no copy of the log stays on the page",
   await expect(page.locator("#sign-in")).toBeVisible();
   await expect(page.locator("#print-summary")).toBeEmpty();
   expect(await page.evaluate(() => document.documentElement.dataset.print)).toBeUndefined();
+  await expectClean(page, problems);
+});
+
+// The made-up log with a past goal that handed over to its goal 30 days
+// before today, inside the chart's 90 days.
+function handedOverLog() {
+  const log = syntheticLog();
+  const handover = dateOf(dayOf(TODAY) - 30);
+  return {
+    ...log,
+    goal: { ...log.goal, startDate: handover },
+    pastGoals: [{ id: "goal-earlier", weight: log.goal.weight + 1, startDate: log.goal.startDate, startWeight: log.goal.startWeight, rate: null, milestones: 4, stay: null, stayRange: null, endDate: handover }]
+  };
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`a past goal within the 90 days prints as a gray line up to the handover, in the ${theme} theme`, async ({ page, store, problems }) => {
+    await stubPrint(page, theme);
+    const log = handedOverLog();
+    const view = printChartView(normalizeState(log), TODAY);
+    expect(view.pastGoals).toHaveLength(1);
+    expect(view.pastGoals[0].x2).toBe(view.goal.x1);
+    store.seed(USER_ID, log);
+    await page.goto("/#your-data");
+    await page.locator("#print-data").click();
+    await page.emulateMedia({ media: "print" });
+    await expectChart(page, log);
+    const chart = page.locator("#print-summary svg.print-chart");
+    await expect(chart.locator("line.print-goal-past")).toHaveCount(1);
+    // Under the goal's line, in a gray lighter than it.
+    expect(await chart.evaluate(svg => [...svg.children].indexOf(svg.querySelector(".print-goal-past")) < [...svg.children].indexOf(svg.querySelector(".print-goal")))).toBe(true);
+    const stroke = await chart.locator("line.print-goal-past").evaluate(line => getComputedStyle(line).stroke);
+    expect(stroke).toBe("rgb(163, 163, 156)");
+    const scan = await new AxeBuilder({ page }).include("#print-summary").withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+    expect(scan.violations.map(violation => violation.id)).toEqual([]);
+    await expectClean(page, problems);
+  });
+}
+
+test("a past goal that ended before the 90 days prints nothing", async ({ page, store, problems }) => {
+  await stubPrint(page);
+  const log = handedOverLog();
+  const ended = dateOf(dayOf(TODAY) - 120);
+  const early = { ...log, goal: { ...log.goal, startDate: ended }, pastGoals: [{ ...log.pastGoals[0], startDate: dateOf(dayOf(TODAY) - 200), endDate: ended }] };
+  store.seed(USER_ID, early);
+  await page.goto("/#your-data");
+  await page.locator("#print-data").click();
+  await page.emulateMedia({ media: "print" });
+  await expectChart(page, early);
+  await expect(page.locator("#print-summary line.print-goal-past")).toHaveCount(0);
   await expectClean(page, problems);
 });

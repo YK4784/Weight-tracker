@@ -37,7 +37,7 @@ if (OWNER_URL && new URL(OWNER_URL).hostname === LOCAL_HOST) {
   neonConfig.fetchEndpoint = host => host === LOCAL_HOST ? LOCAL_PROXY : `https://${host}/sql`;
 }
 
-const TABLES = ["profiles", "weigh_ins", "waist_measurements", "push_subscriptions", "import_batches"];
+const TABLES = ["profiles", "weigh_ins", "waist_measurements", "push_subscriptions", "import_batches", "past_goals"];
 const ROLE = "baseline_rls_test";
 const NOW = new Date();
 const today = NOW.toISOString().slice(0, 10);
@@ -48,6 +48,10 @@ const B = "rls_test_b_" + tag;
 const C = "rls_test_c_" + tag;
 const D = "rls_test_d_" + tag;
 const E = "rls_test_e_" + tag;
+const F = "rls_test_f_" + tag;
+const G = "rls_test_g_" + tag;
+const H = "rls_test_h_" + tag;
+const I = "rls_test_i_" + tag;
 
 // The endpoint's host without "-pooler": a Neon branch has hosts of its own.
 const endpointOf = url => {
@@ -85,6 +89,10 @@ const asUser = (userId, ...queries) => app.transaction([
   ...queries
 ]).then(results => results.slice(userId === null ? 0 : 1));
 const quote = name => '"' + name.replaceAll('"', '""') + '"';
+// What went wrong in a Promise.allSettled, for an assertion's message: each
+// failure's name, SQLSTATE and message, such as a deadlock's 40P01.
+const failures = results => JSON.stringify(results.filter(result => result.status === "rejected")
+  .map(({ reason }) => [reason?.name, reason?.code, reason?.message]));
 
 before(async () => {
   if (skip) return;
@@ -119,7 +127,7 @@ before(async () => {
 after(async () => {
   if (skip || !owner) return;
   await owner.transaction([
-    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E]]))
+    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E, F, G, H, I]]))
   ]);
   if (createdRole) {
     const [[{ schema }]] = await owner.transaction([owner`SELECT current_schema() AS schema`]);
@@ -270,6 +278,164 @@ test("an import's waists go in only on new dates, into a batch of this account's
   assert.equal(none.log.sex, null);
 });
 
+test("an import's past goals go in once, in order with the account's goals, into a batch of this account's, and undo with it", { skip }, async () => {
+  await store.run(F, change({ op: "consent", version: CONSENT_VERSION }));
+  // F's own history: a past goal from 60 to 30 days ago, and the goal since.
+  await store.run(F, change({ op: "set-goal", goal: { weight: 85, startDate: daysAgo(60), startWeight: 90, rate: null, milestones: 5 } }));
+  const own = randomUUID();
+  await store.run(F, change({ op: "replace-goal", archiveId: own, endedOn: daysAgo(30), goal: { weight: 80, startDate: daysAgo(30), startWeight: 86, rate: null, milestones: 5 } }));
+  const batch = randomUUID();
+  // From before the cap: 2.5 kg a week from 98 kg, which a new goal can't have.
+  const earlier = { id: randomUUID(), weight: 92, startDate: daysAgo(120), startWeight: 98, rate: 2.5, milestones: 5, stay: null, stayRange: null, endDate: daysAgo(90) };
+  // Ends the day F's own past goal starts: a shared handover day.
+  const handover = { id: randomUUID(), weight: 90, startDate: daysAgo(90), startWeight: 92, rate: .5, milestones: 4, stay: "around", stayRange: 1.5, endDate: daysAgo(60) };
+  const merge = pastGoals => change({ op: "merge-past-goals", batch, source: "baseline", pastGoals });
+  const added = await store.run(F, merge([earlier, handover]));
+  assert.equal(added.addedPastGoals, 2);
+  assert.deepEqual(added.log.pastGoals.map(item => item.id), [earlier.id, handover.id, own], "oldest first");
+  assert.deepEqual(added.log.pastGoals[0], earlier, "kept exactly, its rate included");
+  assert.deepEqual(added.log.imports.map(item => [item.id, item.count, item.waists, item.pastGoals]), [[batch, 0, 0, 2]], "an import of only past goals is listed");
+  // Sent again, it adds nothing.
+  assert.equal((await store.run(F, merge([earlier, handover]))).addedPastGoals, 0);
+  // The store keeps the order even when a client sends one that breaks it:
+  // overlapping F's own past goal, or ending after F's goal starts.
+  const overlapping = { ...handover, id: randomUUID(), startDate: daysAgo(65), endDate: daysAgo(55) };
+  const late = { ...handover, id: randomUUID(), startDate: daysAgo(29), endDate: daysAgo(25) };
+  for (const item of [overlapping, late]) assert.equal((await store.run(F, merge([item]))).addedPastGoals, 0, item.endDate);
+  // B can't add to F's batch, can't take F's ids, sees none of F's past goals, and can't undo F's import.
+  await store.run(B, change({ op: "clear-goal" }));
+  const borrowed = await store.run(B, merge([{ ...earlier, id: randomUUID() }]));
+  assert.equal(borrowed.addedPastGoals, 0);
+  assert.deepEqual(borrowed.log.imports, []);
+  const taken = await store.run(B, change({ op: "merge-past-goals", batch: randomUUID(), source: "baseline", pastGoals: [earlier] }));
+  assert.equal(taken.addedPastGoals, 0);
+  assert.ok(!taken.log.pastGoals.some(item => item.id === earlier.id));
+  assert.deepEqual((await store.run(B, change({ op: "undo-import", batch }))).removedPastGoals, 0);
+  const [rows] = await asUser(B, app`SELECT id FROM past_goals WHERE import_batch = ${batch}`);
+  assert.deepEqual(rows, [], "B can't read F's imported rows");
+  // Undo removes only the batch's past goals.
+  const undone = await store.run(F, change({ op: "undo-import", batch }));
+  assert.deepEqual([undone.removed, undone.removedWaists, undone.removedPastGoals], [0, 0, 2]);
+  assert.deepEqual(undone.log.pastGoals.map(item => item.id), [own]);
+  assert.deepEqual(undone.log.imports, []);
+  // Two imports at once whose past goals overlap: both succeed, and only one's goes in.
+  await store.run(G, change({ op: "consent", version: CONSENT_VERSION }));
+  const racing = await Promise.allSettled([0, 1].map(index => store.run(G, change({
+    op: "merge-past-goals", batch: randomUUID(), source: "baseline", pastGoals: [{ ...earlier, id: randomUUID(), startDate: daysAgo(20 + index), endDate: daysAgo(10 + index) }]
+  }))));
+  assert.deepEqual(racing.map(result => result.status), ["fulfilled", "fulfilled"], failures(racing));
+  assert.deepEqual(racing.map(result => result.value.addedPastGoals).sort(), [0, 1]);
+  assert.equal((await store.run(G)).log.pastGoals.length, 1);
+  // Deleting the data deletes imported past goals too.
+  await store.run(F, merge([earlier]));
+  const emptied = await store.run(F, change({ op: "delete-data", confirm: "delete" }));
+  assert.deepEqual([emptied.log.pastGoals, emptied.log.imports], [[], []]);
+});
+
+test("several changes at once for one account all succeed and are all saved", { skip }, async () => {
+  // Two tabs, or a phone and a laptop sending their outboxes together. Each
+  // locks the account's profile row, so they take turns instead of deadlocking.
+  await store.run(H, change({ op: "consent", version: CONSENT_VERSION }));
+  // The store calls require_consent_locked. The first check stays in the
+  // database for a deployment still running the older code.
+  const [functions] = await owner.transaction([owner`SELECT proname FROM pg_proc WHERE proname IN ('require_consent', 'require_consent_locked') ORDER BY proname`]);
+  assert.deepEqual(functions.map(row => row.proname), ["require_consent", "require_consent_locked"]);
+  const units = ["lb", "st", "kg", "lb"];
+  for (const [round, weight] of units.entries()) {
+    const dates = [0, 1, 2, 3].map(index => daysAgo(round * 4 + index));
+    const weightOn = index => (800 + round * 10 + index) / 10;
+    const goal = { weight: 70 + round, startDate: daysAgo(40), startWeight: 85, rate: null, milestones: 5 };
+    const changes = [
+      ...dates.map((date, index) => ({ op: "save-weight", date, weight: weightOn(index) })),
+      { op: "set-units", units: { weight, height: round % 2 ? "ft" : "cm" } },
+      { op: "set-preferences", preferences: { showBmi: round % 2 === 0 } },
+      { op: "set-goal", goal },
+      { op: "set-height", height: 170 + round }
+    ];
+    const results = await Promise.allSettled(changes.map(body => store.run(H, change(body))));
+    assert.deepEqual(results.map(result => result.status), changes.map(() => "fulfilled"), "round " + round + ": " + failures(results));
+    const { log } = await store.run(H);
+    for (const [index, date] of dates.entries()) {
+      assert.deepEqual(log.entries.find(entry => entry.date === date), { date, weight: weightOn(index), note: null }, "round " + round + ", " + date);
+    }
+    assert.deepEqual(log.units, { weight, height: round % 2 ? "ft" : "cm" });
+    assert.equal(log.preferences.showBmi, round % 2 === 0);
+    assert.equal(log.goal.weight, goal.weight);
+    assert.equal(log.height, 170 + round);
+  }
+  assert.equal((await store.run(H)).log.entries.length, units.length * 4);
+});
+
+test("deleting the data while changes are under way leaves none of them behind", { skip }, async () => {
+  await store.run(I, change({ op: "consent", version: CONSENT_VERSION }));
+  const saves = [0, 1, 2, 3, 4, 5].map(index => ({ op: "save-weight", date: daysAgo(index), weight: (800 + index) / 10 }));
+  const deletion = { op: "delete-data", confirm: "delete" };
+  const results = await Promise.allSettled([...saves.slice(0, 3), deletion, ...saves.slice(3)].map(body => store.run(I, change(body))));
+  // A change either commits before the deletion, which then deletes it, or
+  // comes after it and is turned down for want of the agreement.
+  for (const result of results) {
+    if (result.status === "rejected") assert.equal(result.reason?.name, "ConsentRequired", failures([result]));
+  }
+  assert.equal(results[3].status, "fulfilled", failures([results[3]]));
+  const [weighIns] = await owner.transaction([owner`SELECT 1 FROM weigh_ins WHERE user_id = ${I}`]);
+  assert.deepEqual(weighIns, [], "no weigh-in outlives the deletion");
+  assert.equal((await store.run(I)).log.consent, null);
+});
+
+test("starting a new goal keeps the old one once, undoing restores it exactly, and neither reaches another account", { skip }, async () => {
+  // A goal saved before the cap on the target rate, which only the owner can write now.
+  const legacy = { weight: 70, startDate: daysAgo(40), startWeight: 80, rate: 2.2, milestones: 5, stay: "around", stayRange: 1.5 };
+  await owner.transaction([owner`UPDATE profiles SET goal_kg = 70, goal_start_date = ${daysAgo(40)}::date, goal_start_kg = 80, goal_rate_kg_week = 2.2,
+                                   goal_milestones = 5, goal_stay = 'around', goal_stay_range_kg = 1.5 WHERE user_id = ${A}`]);
+  const next = { weight: 68, startDate: daysAgo(1), startWeight: 79.4, rate: null, milestones: 10, stay: "at" };
+  const archiveId = randomUUID();
+  const replace = { op: "replace-goal", archiveId, endedOn: daysAgo(1), goal: next };
+  const first = await store.run(A, change(replace));
+  assert.equal(first.replaced, true);
+  assert.deepEqual(first.log.goal, { ...next, stayRange: null });
+  assert.deepEqual(first.log.pastGoals, [{ id: archiveId, ...legacy, endDate: daysAgo(1) }]);
+  const again = await store.run(A, change(replace));
+  assert.equal(again.replaced, false);
+  assert.deepEqual([again.log.pastGoals, again.log.goal], [first.log.pastGoals, first.log.goal], "sent again, it adds no second row");
+  // Sent again after an edit, or after the goal was removed, it changes nothing.
+  await store.run(A, change({ op: "set-goal", goal: { ...next, weight: 67 } }));
+  const late = await store.run(A, change(replace));
+  assert.deepEqual([late.replaced, late.log.goal.weight, late.log.pastGoals.length], [false, 67, 1]);
+  await store.run(A, change({ op: "clear-goal" }));
+  const removed = await store.run(A, change(replace));
+  assert.deepEqual([removed.replaced, removed.log.goal, removed.log.pastGoals.length], [false, null, 1]);
+  // B sees none of it, can't restore it, and can't set a goal through A's archive.
+  await store.run(B, change({ op: "set-goal", goal: { weight: 75, startDate: daysAgo(3), startWeight: 80, rate: null, milestones: 4 } }));
+  const borrowed = await store.run(B, change({ op: "restore-goal", id: archiveId }));
+  assert.equal(borrowed.restored, false);
+  assert.deepEqual(borrowed.log.pastGoals, []);
+  assert.equal(borrowed.log.goal.weight, 75);
+  const reused = await store.run(B, change(replace));
+  assert.equal(reused.replaced, false);
+  assert.equal(reused.log.goal.weight, 75);
+  assert.deepEqual(reused.log.pastGoals, []);
+  // Without a goal that started by the end date, nothing changes.
+  const early = await store.run(B, change({ ...replace, archiveId: randomUUID(), endedOn: daysAgo(5), goal: { ...next, startDate: daysAgo(5) } }));
+  assert.deepEqual([early.replaced, early.log.goal.weight, early.log.pastGoals], [false, 75, []]);
+  await store.run(B, change({ op: "clear-goal" }));
+  const none = await store.run(B, change({ ...replace, archiveId: randomUUID() }));
+  assert.deepEqual([none.replaced, none.log.goal, none.log.pastGoals], [false, null, []]);
+  // Undo brings back the exact goal, its old rate included, and leaves no history.
+  const restored = await store.run(A, change({ op: "restore-goal", id: archiveId }));
+  assert.equal(restored.restored, true);
+  assert.deepEqual(restored.log.goal, legacy);
+  assert.deepEqual(restored.log.pastGoals, []);
+  const gone = await store.run(A, change({ op: "restore-goal", id: archiveId }));
+  assert.deepEqual([gone.restored, gone.log.goal, gone.log.pastGoals], [false, legacy, []]);
+  // Editing or removing a goal keeps no history.
+  await store.run(A, change({ op: "set-goal", goal: next }));
+  assert.deepEqual((await store.run(A, change({ op: "clear-goal" }))).log.pastGoals, []);
+  // One kept, for the reads below.
+  await store.run(A, change({ op: "set-goal", goal: next }));
+  const kept = await store.run(A, change({ op: "replace-goal", archiveId: randomUUID(), endedOn: today, goal: { ...next, startDate: today } }));
+  assert.equal(kept.log.pastGoals.length, 1);
+});
+
 test("a query without a WHERE clause returns only the signed-in user's rows", { skip }, async () => {
   const rows = await asUser(A, ...TABLES.map(table => app.query("SELECT user_id FROM " + table)));
   for (const [index, table] of TABLES.entries()) {
@@ -332,8 +498,16 @@ test("importing, deleting the data and deleting the account work as the app's ro
   const merged = await store.run(C, change({ op: "merge-import", batch: randomUUID(), source: "fitbit", entries: [{ date: daysAgo(6), weight: 90.4 }] }));
   assert.equal(merged.log.entries.length, 3);
   assert.equal(merged.log.imports.length, 1);
+  await store.run(C, change({ op: "set-goal", goal: { weight: 85, startDate: daysAgo(5), startWeight: 90, rate: null, milestones: 5 } }));
+  const replaced = await store.run(C, change({ op: "replace-goal", archiveId: randomUUID(), endedOn: daysAgo(1), goal: { weight: 84, startDate: daysAgo(1), startWeight: 89.6, rate: null, milestones: 5 } }));
+  assert.equal(replaced.log.pastGoals.length, 1);
   const emptied = await store.run(C, change({ op: "delete-data", confirm: "delete" }));
   assert.deepEqual(emptied.log.entries, []);
+  assert.deepEqual([emptied.log.goal, emptied.log.pastGoals], [null, []], "deleting the data deletes the past goals");
+  // Kept again, for deleting the account.
+  await store.run(C, change({ op: "consent", version: CONSENT_VERSION }));
+  await store.run(C, change({ op: "set-goal", goal: { weight: 85, startDate: daysAgo(5), startWeight: 90, rate: null, milestones: 5 } }));
+  await store.run(C, change({ op: "replace-goal", archiveId: randomUUID(), endedOn: daysAgo(1), goal: { weight: 84, startDate: daysAgo(1), startWeight: 89.6, rate: null, milestones: 5 } }));
   assert.equal(emptied.log.started, true);
   assert.equal(emptied.log.consent, null);
   await store.run(C, change({ op: "delete-account", confirm: "delete" }));

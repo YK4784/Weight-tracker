@@ -5,10 +5,11 @@ import test from "node:test";
 import { exportJson, weighInsCsv } from "../dist/export.mjs";
 import {
   ImportError, appleHealthScanner, csvDelimiter, dateOrderOf, findColumns, guessUnit, importParts, parseCsv, previewImport,
-  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, resolveImport, restoreChanges, waistImportParts, waistRestore
+  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, overlapWarning, pastGoalImport, pastGoalRestore, resolveImport, restoreChanges,
+  waistImportParts, waistRestore
 } from "../dist/importers.mjs";
 import { KG_PER_LB, applyOps, normalizeState, roundWeight, saveWeight } from "../dist/model.mjs";
-import { MAX_MERGE_ENTRIES, MAX_MERGE_WAISTS, parseOp } from "../../server/ops.mjs";
+import { MAX_MERGE_ENTRIES, MAX_MERGE_PAST_GOALS, MAX_MERGE_WAISTS, parseOp } from "../../server/ops.mjs";
 
 // Every fixture is synthetic: the headers and shape of a real export, with made-up values.
 const fixture = name => readFile(new URL("fixtures/" + name, import.meta.url));
@@ -233,7 +234,7 @@ test("Baseline's JSON export restores its height and goal into a log that has ne
     waists: [{ date: "2026-11-02", waist: 86.61 }]
   });
   const file = await exported(log);
-  assert.deepEqual(file.restore, { heightCm: 178.5, goal: log.goal, goalRateLeftOut: null, waists: log.waists, sex: "female" });
+  assert.deepEqual(file.restore, { heightCm: 178.5, goal: log.goal, goalRateLeftOut: null, waists: log.waists, sex: "female", pastGoals: [] });
   const result = resolve(file);
   assert.deepEqual(result.restore, file.restore);
   // The warning names only what isn't restored.
@@ -276,7 +277,7 @@ test("a goal whose target rate is over today's cap is restored without it, which
   const goal = { weight: 75, startDate: "2026-11-01", startWeight: 85, rate: 1.5, milestones: 10 };
   assert.equal(parseOp({ op: "set-goal", goal }, NOW), null, "the server turns the goal down as it is");
   const file = await exported({ goal, entries: [] });
-  assert.deepEqual(file.restore, { heightCm: null, goal: { ...goal, rate: null, stay: null, stayRange: null }, goalRateLeftOut: 1.5, waists: [], sex: null });
+  assert.deepEqual(file.restore, { heightCm: null, goal: { ...goal, rate: null, stay: null, stayRange: null }, goalRateLeftOut: 1.5, waists: [], sex: null, pastGoals: [] });
   const result = resolve(file);
   assert.equal(result.restore.goalRateLeftOut, 1.5);
   const empty = normalizeState({ started: true });
@@ -300,7 +301,7 @@ test("a height or goal the server would turn down is left out with a warning, an
     { milestones: 0 }, { milestones: 21 }, { milestones: 2.5 }, { rateKgPerWeek: 0 }, { rateKgPerWeek: 5.5 }, { rateKgPerWeek: "fast" }
   ]) {
     const file = await read({ heightCm: 178, goal: { ...goal, ...wrong } });
-    assert.deepEqual(file.restore, { heightCm: 178, goal: null, goalRateLeftOut: null, waists: [], sex: null }, JSON.stringify(wrong));
+    assert.deepEqual(file.restore, { heightCm: 178, goal: null, goalRateLeftOut: null, waists: [], sex: null, pastGoals: [] }, JSON.stringify(wrong));
     assert.deepEqual(file.warnings, [badGoal], JSON.stringify(wrong));
   }
   const neither = await read({ heightCm: 0, goal: { ...goal, milestones: 0 } });
@@ -309,7 +310,7 @@ test("a height or goal the server would turn down is left out with a warning, an
   assert.equal(resolve(neither).rows.length, 1);
   // A goal that starts after today can't be saved yet.
   const later = resolve(await read({ heightCm: 178, goal: { ...goal, startDate: "2026-11-25" } }));
-  assert.deepEqual(later.restore, { heightCm: 178, goal: null, goalRateLeftOut: null, waists: [], sex: null });
+  assert.deepEqual(later.restore, { heightCm: 178, goal: null, goalRateLeftOut: null, waists: [], sex: null, pastGoals: [] });
   assert.deepEqual(later.warnings, ["The file’s goal starts after today, so it isn’t restored."]);
   const onlyLater = resolve(await read({ goal: { ...goal, startDate: "2026-11-25" } }));
   assert.equal(onlyLater.restore, null);
@@ -364,7 +365,7 @@ test("two Baseline exports chosen together restore no height, goal or waists, an
   const second = new File([exportJson(normalizeState({ height: 180, entries: [{ date: "2026-11-02", weight: 84.5 }] }), NOW)], "b.json");
   const file = await readImportFiles([first, second]);
   assert.equal(file.restore, null);
-  assert.deepEqual(file.warnings, ["A height, a goal and waist measurements are restored only from one export at a time. To restore them, import one file on its own."]);
+  assert.deepEqual(file.warnings, ["A height, a goal, waist measurements and past goals are restored only from one export at a time. To restore them, import one file on its own."]);
   const result = resolve(file);
   assert.equal(result.restore, null);
   assert.deepEqual(result.rows.map(row => row.date), ["2026-11-01", "2026-11-02"]);
@@ -382,7 +383,7 @@ test("Baseline's JSON export restores its waist measurements and body fat formul
     waists: [{ date: "2026-10-01", waist: 90.17 }, { date: "2026-11-02", waist: 86.61 }, { date: TODAY, waist: 86 }]
   });
   const file = await exported(log);
-  assert.deepEqual(file.restore, { heightCm: null, goal: null, goalRateLeftOut: null, waists: log.waists, sex: "male" });
+  assert.deepEqual(file.restore, { heightCm: null, goal: null, goalRateLeftOut: null, waists: log.waists, sex: "male", pastGoals: [] });
   assert.deepEqual(file.warnings, []);
   const result = resolve(file);
   assert.deepEqual(result.restore.waists, log.waists);
@@ -820,4 +821,117 @@ test("saving an imported weigh-in at the same weight keeps its source, and a new
   assert.equal(saveWeight(log, "2026-01-05", 84.5, "a note").entries[0].source, "apple-health");
   assert.equal(saveWeight(log, "2026-01-05", 84.6).entries[0].source, undefined);
   assert.equal(normalizeState({ entries: [{ date: "2026-01-05", weight: 84.5, source: "Not Valid" }] }).entries[0].source, undefined);
+});
+
+// Past goals as Baseline's export writes them (see exportJson), and as the log holds them.
+const PAST_A = { id: "goal-a", weight: 84, startDate: "2026-06-01", startWeight: 88, rate: null, milestones: 10, stay: null, stayRange: null, endDate: "2026-09-01" };
+const PAST_B = { id: "goal-b", weight: 80, startDate: "2026-09-01", startWeight: 84, rate: .3, milestones: 4, stay: "around", stayRange: 1.5, endDate: "2026-11-01" };
+const exportedPast = ({ id, weight, startDate, startWeight, rate, milestones, stay, stayRange, endDate }) =>
+  ({ id, weightKg: weight, startDate, startWeightKg: startWeight, rateKgPerWeek: rate, milestones, stay, stayRangeKg: stayRange, endDate });
+const pastExport = (pastGoals, fields = {}) => new File([JSON.stringify({
+  format: "baseline-export", version: 1, entries: [{ date: "2026-11-02", weightKg: 84.5, note: null, source: null }], ...fields, ...pastGoals !== undefined && { pastGoals }
+})], "baseline-export.json");
+
+test("Baseline's JSON export restores its past goals, oldest first, with a rate from before the cap kept", async () => {
+  // 2.5 kg a week from 84 kg is over today's cap of 1.26, but within the storage bound.
+  const legacy = { ...PAST_B, rate: 2.5 };
+  assert.equal(parseOp({ op: "set-goal", goal: legacy }, NOW), null, "a new goal can't have the rate");
+  const file = await readImportFiles([pastExport([exportedPast(legacy), exportedPast(PAST_A)])]);
+  assert.deepEqual(file.restore.pastGoals, [PAST_A, legacy]);
+  assert.deepEqual(file.warnings, []);
+  const result = resolve(file);
+  assert.deepEqual(result.restore.pastGoals, [PAST_A, legacy]);
+  assert.deepEqual(result.rows.map(row => row.date), ["2026-11-02"], "the weigh-ins still import");
+  // As the app sends them, the server takes them, rate and all.
+  const batch = "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f";
+  const fresh = pastGoalRestore(result.restore, normalizeState({})).fresh;
+  assert.deepEqual(parseOp(JSON.parse(JSON.stringify({ op: "merge-past-goals", batch, source: "baseline", pastGoals: pastGoalImport(fresh) })), NOW).pastGoals, [PAST_A, legacy]);
+  // Past goals alone are something to restore.
+  assert.ok(result.restore);
+  assert.equal(result.restore.goal, null);
+});
+
+test("a file without past goals, or with none, imports as before", async () => {
+  for (const pastGoals of [undefined, [], null, "goals", { 0: exportedPast(PAST_A) }]) {
+    const file = await readImportFiles([pastExport(pastGoals)]);
+    assert.equal(file.restore, null, JSON.stringify(pastGoals));
+    assert.deepEqual(file.warnings, [], JSON.stringify(pastGoals));
+    assert.equal(resolve(file).restore, null);
+  }
+  // With a height, the restore has no past goals.
+  assert.deepEqual((await readImportFiles([pastExport(undefined, { heightCm: 170 })])).restore.pastGoals, []);
+});
+
+test("a past goal Baseline can't save is left out with one warning that counts them, and the others still restore", async () => {
+  const good = exportedPast(PAST_A);
+  for (const wrong of [
+    { id: undefined }, { id: "" }, { id: "x".repeat(65) }, { id: "has space" }, { id: 5 },
+    { endDate: undefined }, { endDate: "2026-02-30" }, { endDate: "2026-05-31" }, { weightKg: 0 }, { startWeightKg: "88" }, { startDate: "June" },
+    { milestones: 0 }, { milestones: 21 }, { rateKgPerWeek: 5.5 }, { rateKgPerWeek: 0 }, { stay: "near" }, { stay: "at", stayRangeKg: 1 },
+    { stay: "beyond", weightKg: 88 }
+  ]) {
+    const file = await readImportFiles([pastExport([good, { ...exportedPast(PAST_B), ...wrong }])]);
+    assert.deepEqual(file.restore.pastGoals, [PAST_A], JSON.stringify(wrong));
+    assert.deepEqual(file.warnings, ["1 past goal in the file isn’t one Baseline can save, so it isn’t restored."], JSON.stringify(wrong));
+  }
+  const two = await readImportFiles([pastExport([null, "goal", good])]);
+  assert.deepEqual(two.restore.pastGoals, [PAST_A]);
+  assert.deepEqual(two.warnings, ["2 past goals in the file aren’t ones Baseline can save, so they aren’t restored."]);
+  // The same id twice keeps the first.
+  const twice = await readImportFiles([pastExport([good, { ...exportedPast(PAST_B), id: "goal-a" }])]);
+  assert.deepEqual(twice.restore.pastGoals, [PAST_A]);
+  assert.deepEqual(twice.warnings, ["1 past goal in the file isn’t one Baseline can save, so it isn’t restored."]);
+  // A past goal can end on the day it starts.
+  const day = { ...PAST_A, endDate: PAST_A.startDate };
+  assert.deepEqual((await readImportFiles([pastExport([exportedPast(day)])])).restore.pastGoals, [day]);
+});
+
+test("a past goal that ends after today is left out with a warning", async () => {
+  const later = { ...PAST_B, id: "goal-c", startDate: "2026-11-01", endDate: "2026-11-25" };
+  const result = resolve(await readImportFiles([pastExport([exportedPast(PAST_A), exportedPast(later)])]));
+  assert.deepEqual(result.restore.pastGoals, [PAST_A]);
+  assert.deepEqual(result.warnings, ["1 past goal ends after today, so it isn’t restored."]);
+  const both = resolve(await readImportFiles([pastExport([exportedPast(later), exportedPast({ ...later, id: "goal-d", startDate: "2026-11-25", endDate: "2026-11-30" })])]));
+  assert.equal(both.restore, null, "nothing left to restore");
+  assert.deepEqual(both.warnings, ["2 past goals end after today, so they aren’t restored."]);
+  // One ending today stays.
+  assert.equal(resolve(await readImportFiles([pastExport([exportedPast({ ...later, endDate: TODAY })])])).restore.pastGoals.length, 1);
+});
+
+test("past goals the log has are kept, and ones that would break the order of its goals are left out", () => {
+  const restore = { pastGoals: [PAST_A, PAST_B], goal: null };
+  // Into an empty log, both go in: B starts the day A ends, a shared handover day.
+  assert.deepEqual(pastGoalRestore(restore, normalizeState({})), { fresh: [PAST_A, PAST_B], kept: [], overlapping: [] });
+  // A past goal whose id the log has stays as the log has it.
+  const own = normalizeState({ pastGoals: [{ ...PAST_A, weight: 83 }] });
+  assert.deepEqual(pastGoalRestore(restore, own), { fresh: [PAST_B], kept: [PAST_A], overlapping: [] });
+  // One overlapping a past goal of the log's is left out.
+  const other = normalizeState({ pastGoals: [{ ...PAST_A, id: "mine", startDate: "2026-08-01", endDate: "2026-09-15" }] });
+  assert.deepEqual(pastGoalRestore(restore, other), { fresh: [], kept: [], overlapping: [PAST_A, PAST_B] });
+  // The log's goal: a past goal must end by the day it starts.
+  const goal = { weight: 75, startDate: "2026-10-01", startWeight: 82, rate: null, milestones: 5 };
+  assert.deepEqual(pastGoalRestore(restore, normalizeState({ goal })), { fresh: [PAST_A], kept: [], overlapping: [PAST_B] });
+  assert.deepEqual(pastGoalRestore(restore, normalizeState({ goal: { ...goal, startDate: "2026-11-01" } })).fresh, [PAST_A, PAST_B], "ending the day it starts is fine");
+  // Without a goal in the log, the goal the import restores counts instead.
+  assert.deepEqual(pastGoalRestore({ ...restore, goal }, normalizeState({})).overlapping, [PAST_B]);
+  assert.deepEqual(pastGoalRestore({ ...restore, goal }, normalizeState({ goal: { ...goal, startDate: "2026-12-01" } })).overlapping, [], "the log's goal wins");
+  // The file's own past goals keep apart too: the first goes in, a later overlapping one doesn't.
+  const clash = { ...PAST_B, id: "goal-c", startDate: "2026-08-01" };
+  assert.deepEqual(pastGoalRestore({ pastGoals: [PAST_A, clash] }, normalizeState({})), { fresh: [PAST_A], kept: [], overlapping: [clash] });
+  // Single-day goals on the handover day run in order.
+  const single = { ...PAST_A, id: "goal-s", startDate: "2026-09-01", endDate: "2026-09-01" };
+  assert.deepEqual(pastGoalRestore({ pastGoals: [PAST_A, single, PAST_B] }, normalizeState({})).fresh, [PAST_A, single, PAST_B]);
+  assert.deepEqual(pastGoalRestore(null, normalizeState({})), { fresh: [], kept: [], overlapping: [] });
+  assert.equal(overlapWarning([]), null);
+  assert.equal(overlapWarning([PAST_A]), "1 past goal in the file would overlap another goal, so it isn’t restored.");
+  assert.equal(overlapWarning([PAST_A, PAST_B]), "2 past goals in the file would overlap other goals, so they aren’t restored.");
+  // What the app sends is just the stored fields.
+  assert.deepEqual(pastGoalImport([{ ...PAST_A, extra: 1 }]), [PAST_A]);
+  assert.ok(MAX_MERGE_PAST_GOALS >= 1);
+});
+
+test("past goals are restored only from one export at a time", async () => {
+  const file = await readImportFiles([pastExport([exportedPast(PAST_A)]), pastExport([exportedPast(PAST_B)])]);
+  assert.equal(file.restore, null);
+  assert.deepEqual(file.warnings, ["A height, a goal, waist measurements and past goals are restored only from one export at a time. To restore them, import one file on its own."]);
 });

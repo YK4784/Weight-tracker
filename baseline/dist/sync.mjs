@@ -96,3 +96,29 @@ export function syncOutcome({ result = null, failure = null, fresh = false }) {
   if (fresh && !(failure instanceof Unreachable)) return { kind: "failed", remove: true };
   return { kind: "stop", remove: false, problem: syncProblemOf(failure) };
 }
+
+// The Web Lock a tab holds while it sends a user's outbox, so only one tab
+// sends it at a time: two tabs sending the same outbox at once would send a
+// change twice, or a late copy of one after the change that followed it.
+// Each user has their own, so a tab with another account's log never waits.
+export const outboxLock = userId => "baseline.outbox:" + userId;
+
+// The changes this page knew were waiting, by id (`ids`), that are no longer
+// in the outbox `items`, as read again from storage: another tab sent them,
+// or dropped them, while this one waited its turn. This page stops waiting
+// for the ones made here, and reads the log again for the server's copy.
+export function sentElsewhere(ids, items) {
+  const waiting = new Set(items.map(item => item.id));
+  return [...ids].filter(id => !waiting.has(id));
+}
+
+// The message that changes made in this page are saved on this device, for
+// why they haven't synced yet: `reason` is a syncProblemOf reason, "consent",
+// or "tab" while another tab is sending the outbox, so this one waits its
+// turn (see outboxLock).
+export function keptMessage(reason) {
+  if (reason === "offline") return "Saved on this device. It’ll sync when you’re back online.";
+  if (reason === "consent") return "Saved on this device. It’ll sync once you agree to the health data policy.";
+  if (reason === "tab") return "Saved on this device. It’ll sync once another Baseline tab has finished syncing.";
+  return "Saved on this device. It’ll sync once Baseline can reach your account.";
+}

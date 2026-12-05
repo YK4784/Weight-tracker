@@ -124,18 +124,63 @@ export const schema = [
   // as for weigh-ins: saving it again takes it out. Null for one saved in Baseline.
   `ALTER TABLE waist_measurements
     ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
-  // Runs first in the transaction of every change that saves data (see
-  // needsConsent in ops.mjs), and fails it unless the account agreed to
-  // `version`. FOR SHARE holds the profile row until the change commits, so a
-  // deletion of the data, which also withdraws the agreement, can't slip in
-  // between the check and the change. It is created once and never replaced:
-  // a different check needs a new name. Two cold starts that create it at once
-  // leave one copy, and the other's error is ignored.
+  // Goals the account has moved on from with "Start a new goal" (see
+  // replace-goal in store.mjs), each kept whole, as the goal columns of
+  // profiles held it, with the last day it was the goal (inclusive). The app
+  // makes the id. What a goal reached is never stored: the app works it out
+  // from the weigh-ins. The rate's CHECK is the storage bound, as on profiles,
+  // so a goal saved before the cap on new goals' rates archives as it was.
+  `CREATE TABLE IF NOT EXISTS past_goals (
+    id text PRIMARY KEY CHECK (char_length(id) BETWEEN 1 AND 64),
+    user_id text NOT NULL,
+    goal_kg numeric(6, 2) NOT NULL CHECK (goal_kg > 0 AND goal_kg <= 2000),
+    start_date date NOT NULL,
+    start_kg numeric(6, 2) NOT NULL CHECK (start_kg > 0 AND start_kg <= 2000),
+    rate_kg_week numeric(4, 3) CHECK (rate_kg_week > 0 AND rate_kg_week <= 5),
+    milestones smallint CHECK (milestones BETWEEN 1 AND 20),
+    stay text CHECK (stay IN ('at', 'around', 'beyond')),
+    stay_range_kg numeric(4, 2) CHECK (stay_range_kg > 0 AND stay_range_kg <= 10),
+    end_date date NOT NULL CHECK (end_date >= start_date),
+    archived_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)`,
+  // The import a past goal came from (see merge-past-goals in store.mjs), as
+  // for weigh-ins and waists. Null for one kept with "Start a new goal".
+  `ALTER TABLE past_goals
+    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
+  // The first check of the agreement, which no longer runs: its FOR SHARE let
+  // two changes for one account both hold the profile row and then deadlock
+  // when each went on to update it. require_consent_locked below replaced it.
+  // It stays, as it was, for a deployment still running the older code during
+  // a rollout. It is created once and never replaced: a different check needs
+  // a new name. Two cold starts that create it at once leave one copy, and
+  // the other's error is ignored.
   `DO $$
   BEGIN
     CREATE FUNCTION require_consent(account text, version text) RETURNS void LANGUAGE plpgsql AS $body$
     BEGIN
       PERFORM 1 FROM profiles WHERE user_id = account AND consent_version = version FOR SHARE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Agree to the health data policy first.' USING ERRCODE = 'BL403';
+      END IF;
+    END
+    $body$;
+  EXCEPTION WHEN duplicate_function OR unique_violation THEN NULL;
+  END $$`,
+  // Runs first in the transaction of every change that saves data (see
+  // needsConsent in ops.mjs), and fails it unless the account agreed to
+  // `version`. FOR NO KEY UPDATE holds the profile row until the change
+  // commits, in the mode the change's own update of that row needs, so a
+  // second change for the same account waits its turn instead of
+  // deadlocking. A deletion of the data, which also withdraws the agreement
+  // and deletes the profile first (see deleteRows in store.mjs), waits for
+  // the change too, and then deletes what it saved. Created once and never
+  // replaced, like require_consent.
+  `DO $$
+  BEGIN
+    CREATE FUNCTION require_consent_locked(account text, version text) RETURNS void LANGUAGE plpgsql AS $body$
+    BEGIN
+      PERFORM 1 FROM profiles WHERE user_id = account AND consent_version = version FOR NO KEY UPDATE;
       IF NOT FOUND THEN
         RAISE EXCEPTION 'Agree to the health data policy first.' USING ERRCODE = 'BL403';
       END IF;
@@ -157,7 +202,7 @@ export const schema = [
   DECLARE
     tab text;
   BEGIN
-    FOREACH tab IN ARRAY ARRAY['profiles', 'weigh_ins', 'waist_measurements', 'push_subscriptions', 'import_batches'] LOOP
+    FOREACH tab IN ARRAY ARRAY['profiles', 'weigh_ins', 'waist_measurements', 'push_subscriptions', 'import_batches', 'past_goals'] LOOP
       IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass(quote_ident(tab)) AND relrowsecurity) THEN
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tab);
       END IF;
@@ -175,7 +220,7 @@ export const schema = [
   // set-reminder in store.mjs). Under row-level security the account taking
   // it can't see the other account's row, so this deletes that row first, as
   // the owner. It touches only the one endpoint, and only while a request has
-  // set app.user_id. Created once, like require_consent, with the search path
+  // set app.user_id. Created once, like require_consent_locked, with the search path
   // fixed to this schema, as a function that runs as its owner should be.
   `DO $$
   BEGIN

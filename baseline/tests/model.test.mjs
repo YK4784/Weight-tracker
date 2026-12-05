@@ -6,6 +6,7 @@ import { CONSENT_VERSION, hasConsent, normalizeConsent, roundWeight } from "../d
 import { FORECAST_CHART_MAX_DAYS, NOISE_CORRELATION, RATE_INTERVAL_ERRORS, RATE_STEADY_BAND, weeklyTrendWords, forecastReach, forecastTrend, formatRange, spokenRange, tQuantile } from "../dist/model.mjs";
 import { asOfDate, rateAsOf } from "../dist/model.mjs";
 import { weekOf, weeklyReports, yearlyReports } from "../dist/model.mjs";
+import { goalsOf, inverseOf, normalizePastGoals } from "../dist/model.mjs";
 import { readFileSync } from "node:fs";
 import { SEEDED_GOAL, SEEDED_TODAY, seededLog } from "./seeded-log.mjs";
 
@@ -1068,6 +1069,9 @@ test("rates and changes round to 0.1 of the unit shown", () => {
 // the average on day d is 80 − d / 5 + 0.9.
 const autumn = Array.from({ length: 83 }, (_, i) => ({ date: dateOf(dayOf("2026-09-01") + i), weight: 80 - i / 5 }));
 
+// The milestones a report lists, of every goal, oldest goal first.
+const reached = report => report.milestones.flatMap(group => group.indices);
+
 test("each month runs from the average as it began to the average on its last day", () => {
   const reports = monthlyReports(autumn, "2026-11-22");
   assert.deepEqual(reports.map(report => [report.month, report.partial, report.count, report.through]), [
@@ -1139,8 +1143,10 @@ test("monthlyReports gives the same months as before weekly reports shared its c
   const golden = readFileSync(new URL("./fixtures/monthly-reports-seeded.json", import.meta.url), "utf8");
   const log = seededLog();
   const goal = normalizeGoal(SEEDED_GOAL);
+  // Milestones are now listed by goal; with one goal, its indices are the list the fixture has.
+  const asBefore = reports => reports.map(report => ({ ...report, milestones: reached(report) }));
   const now = { kg: monthlyReports(log, SEEDED_TODAY, "kg", goal), lb: monthlyReports(log, SEEDED_TODAY, "lb", goal), st: monthlyReports(log, SEEDED_TODAY, "st", goal), noGoal: monthlyReports(log, SEEDED_TODAY, "kg") };
-  assert.equal(JSON.stringify(now) + "\n", golden);
+  assert.equal(JSON.stringify(Object.fromEntries(Object.entries(now).map(([key, reports]) => [key, asBefore(reports)]))) + "\n", golden);
   // The log has what the comparison needs: months without weigh-ins, and milestones.
   assert.ok(now.kg.some(report => !report.count));
   assert.ok(now.kg.some(report => report.milestones.length));
@@ -1222,14 +1228,14 @@ test("with a goal, a week lists the milestones its average first reached, even a
   const log = autumn.filter(item => item.date <= "2026-11-02");
   const goal = normalizeGoal({ weight: 65, startWeight: 70, startDate: "2026-11-09", milestones: 5 });
   const [current, week9, week2] = weeklyReports(log, "2026-11-22", "kg", goal);
-  assert.deepEqual([week9.count, week9.milestones], [0, [1]], "the average on 9 Nov, as of 2 Nov, is past 69");
+  assert.deepEqual([week9.count, week9.milestones], [0, [{ goal: 65, count: 5, indices: [1] }]], "the average on 9 Nov, as of 2 Nov, is past 69");
   assert.deepEqual([week2.count, week2.milestones], [1, []], "before the goal began");
   assert.deepEqual(current.milestones, []);
   // From the start, the milestones land in the week the average first reached each.
   const early = normalizeGoal({ weight: 70, startWeight: 80, startDate: "2026-09-01", milestones: 5 });
-  const reached = weeklyReports(autumn, "2026-11-22", "kg", early).filter(report => report.milestones.length).map(report => [report.week, report.milestones]);
-  assert.deepEqual(reached.flatMap(([, milestones]) => milestones).sort(), [1, 2, 3, 4, 5]);
-  for (const [week, milestones] of reached) {
+  const weeks = weeklyReports(autumn, "2026-11-22", "kg", early).filter(report => report.milestones.length).map(report => [report.week, reached(report)]);
+  assert.deepEqual(weeks.flatMap(([, milestones]) => milestones).sort(), [1, 2, 3, 4, 5]);
+  for (const [week, milestones] of weeks) {
     for (const index of milestones) {
       const weight = 80 - index * 2;
       const day = calculateTrend(autumn, "2026-11-22").days.find(point => Math.round(point.average * 10) <= weight * 10);
@@ -1330,7 +1336,7 @@ test("with a goal, a year lists the milestones its average first reached", () =>
     if (day) (expected[day.date.slice(0, 4)] ??= []).push(index);
   }
   assert.ok(Object.keys(expected).length >= 3, "milestones in each of the three years");
-  for (const report of reports) assert.deepEqual(report.milestones, expected[report.year] ?? [], report.year);
+  for (const report of reports) assert.deepEqual(reached(report), expected[report.year] ?? [], report.year);
   assert.deepEqual(yearlyReports(log, "2026-12-03").flatMap(report => report.milestones), [], "none without a goal");
 });
 
@@ -1347,14 +1353,14 @@ test("monthly changes use the averages as shown, and the low goes to the most re
 test("with a goal, each month lists the milestones its average first reached", () => {
   // 80 to 64 kg in milestones of 2 kg: 78, 76 … 64.
   const goal = { weight: 64, startDate: "2026-09-01", startWeight: 80, rate: null, milestones: 8 };
-  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", goal).map(report => report.milestones), [[6, 7], [3, 4, 5], [1, 2]]);
+  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", goal).map(reached), [[6, 7], [3, 4, 5], [1, 2]]);
   // Counting starts on the start date, so October takes the milestones its first day was already past.
   const later = { ...goal, startDate: "2026-10-01" };
-  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", later).map(report => report.milestones), [[6, 7], [1, 2, 3, 4, 5], []]);
+  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", later).map(reached), [[6, 7], [1, 2, 3, 4, 5], []]);
   // Down past milestone 1 in September, back above it in October, past it again in November.
   const log = [77, 79, 77.5].flatMap((weight, month) => Array.from({ length: 14 }, (_, i) => ({ date: "2026-" + String(month + 9).padStart(2, "0") + "-" + String(i + 1).padStart(2, "0"), weight })));
-  assert.deepEqual(monthlyReports(log, "2026-11-22", "kg", goal).map(report => report.milestones), [[], [], [1]]);
-  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", { ...goal, weight: 80 }).map(report => report.milestones), [[], [], []], "staying at a weight has no milestones");
+  assert.deepEqual(monthlyReports(log, "2026-11-22", "kg", goal).map(reached), [[], [], [1]]);
+  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", { ...goal, weight: 80 }).map(reached), [[], [], []], "staying at a weight has no milestones");
 });
 
 test("a reminder needs an hour, a real time zone and a device, and survives normalizing", () => {
@@ -1517,7 +1523,7 @@ test("each change that can wait applies as the server applies it", () => {
 });
 
 test("every change that can wait is one the app sends, and reminders aren't among them", () => {
-  assert.deepEqual([...QUEUEABLE_OPS].sort(), ["clear-goal", "consent", "delete-waist", "delete-weight", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-units", "start", "update-weight"]);
+  assert.deepEqual([...QUEUEABLE_OPS].sort(), ["clear-goal", "consent", "delete-waist", "delete-weight", "replace-goal", "restore-goal", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-units", "start", "update-weight"]);
   assert.ok(!QUEUEABLE_OPS.includes("set-reminder") && !QUEUEABLE_OPS.includes("clear-reminder") && !QUEUEABLE_OPS.includes("import"));
 });
 
@@ -2074,12 +2080,15 @@ test("the log keeps up to 10 recent imports that have weigh-ins or waists left, 
   const item = index => ({ id: "batch-" + index, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: index + 1, extra: "dropped" });
   assert.equal(IMPORTS_LISTED, 10);
   // A log saved before imports brought waists has no `waists`, which counts as none.
-  assert.deepEqual(normalizeImports([item(0)]), [{ id: "batch-0", source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0 }]);
+  assert.deepEqual(normalizeImports([item(0)]), [{ id: "batch-0", source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0, pastGoals: 0 }]);
   assert.equal(normalizeImports(Array.from({ length: 12 }, (_, index) => item(index))).length, 10);
   // An import that added only waist measurements is listed, so it can be undone.
   assert.deepEqual(normalizeImports([{ ...item(0), count: 0, waists: 4 }]).map(entry => [entry.count, entry.waists]), [[0, 4]]);
   assert.deepEqual(normalizeImports([{ ...item(0), count: 2, waists: 3 }]).map(entry => [entry.count, entry.waists]), [[2, 3]]);
+  // So is one that restored only past goals.
+  assert.deepEqual(normalizeImports([{ ...item(0), count: 0, waists: 0, pastGoals: 2 }]).map(entry => [entry.count, entry.waists, entry.pastGoals]), [[0, 0, 2]]);
   for (const bad of [{ count: 0 }, { count: 1.5 }, { count: -1, waists: 2 }, { count: 0, waists: 0 }, { waists: 1.5 }, { waists: "2" }, { count: 0, waists: null },
+    { count: 0, pastGoals: 0 }, { pastGoals: 1.5 }, { pastGoals: -1 }, { count: 0, pastGoals: "2" },
     { source: "Apple Health" }, { createdAt: "yesterday" }, { id: "" }, { id: "x".repeat(65) }]) {
     assert.deepEqual(normalizeImports([{ ...item(0), ...bad }]), [], JSON.stringify(bad));
   }
@@ -2096,4 +2105,77 @@ test("the log keeps up to 10 recent imports that have weigh-ins or waists left, 
   assert.equal(sourcePhrase("baseline"), "a Baseline export");
   assert.equal(sourcePhrase("fitbit"), "Fitbit");
   assert.equal(sourceName("telegram"), "telegram", "a source a later version adds reads as its name");
+});
+
+// A goal from before the cap on the target rate, as a past goal keeps it.
+const pastGoal = (extra = {}) => ({ id: "goal-a", weight: 80, startDate: "2026-08-01", startWeight: 88, rate: 2.2, milestones: 4, stay: "around", stayRange: 1.5, endDate: "2026-11-01", ...extra });
+
+test("past goals keep each goal whole, with its id and end date, oldest first, and leave out invalid ones", () => {
+  assert.deepEqual(normalizeState({}).pastGoals, []);
+  const older = pastGoal({ id: "goal-0", startDate: "2026-05-01", endDate: "2026-08-01", rate: null, stay: null, stayRange: null });
+  assert.deepEqual(normalizePastGoals([pastGoal(), older]), [older, pastGoal()]);
+  for (const extra of [{ id: undefined }, { id: "" }, { id: "x".repeat(65) }, { id: 5 }, { endDate: undefined }, { endDate: "2026-07-31" }, { endDate: "2026-02-30" }, { weight: 0 }]) {
+    assert.deepEqual(normalizePastGoals([pastGoal(extra)]), [], JSON.stringify(extra));
+  }
+  assert.deepEqual(normalizePastGoals([pastGoal(), pastGoal({ weight: 70 })]), [pastGoal()], "an id once");
+  assert.deepEqual(normalizePastGoals([pastGoal({ endDate: "2026-08-01" })])[0].endDate, "2026-08-01", "a goal can end the day it starts");
+  assert.deepEqual(normalizePastGoals("x"), []);
+  const log = normalizeState({ pastGoals: [pastGoal()] });
+  assert.equal(log.started, true);
+  assert.deepEqual(goalsOf(log), [pastGoal()]);
+  assert.deepEqual(goalsOf(serverLog()), [serverLog().goal]);
+  assert.deepEqual(goalsOf(normalizeState({ ...serverLog(), pastGoals: [pastGoal()] })), [pastGoal(), serverLog().goal]);
+});
+
+test("starting a new goal keeps the one there was, once, and restoring it puts it back exactly", () => {
+  const log = normalizeState({ ...serverLog(), goal: { weight: 80, startDate: "2026-11-01", startWeight: 85, rate: 2.5, milestones: 10 } });
+  const next = { weight: 78, startDate: "2026-11-21", startWeight: 84.4, rate: null, milestones: 5, stay: "at", stayRange: null };
+  const replace = { op: "replace-goal", archiveId: "goal-b", endedOn: "2026-11-21", goal: next };
+  const started = applyOp(log, replace);
+  assert.deepEqual(started.goal, next);
+  assert.deepEqual(started.pastGoals, [{ id: "goal-b", ...log.goal, endDate: "2026-11-21" }]);
+  assert.deepEqual(applyOp(started, replace), started, "sent again, it keeps no second copy");
+  const edited = applyOp(started, { op: "set-goal", goal: { ...next, weight: 77 } });
+  assert.deepEqual(applyOp(edited, replace), edited, "and leaves a later edit alone");
+  // As on the server: a goal to keep, started by the end date, and a new goal from then on.
+  assert.throws(() => applyOp(normalizeState({ ...log, goal: null }), replace));
+  assert.throws(() => applyOp(log, { ...replace, endedOn: "2026-10-31", goal: { ...next, startDate: "2026-10-31" } }));
+  assert.throws(() => applyOp(log, { ...replace, endedOn: "2026-11-21", goal: { ...next, startDate: "2026-11-20" } }));
+  assert.throws(() => applyOp(log, { ...replace, goal: { ...next, weight: 0 } }));
+  // Undo is restore-goal, which brings back the goal with its rate above today's cap.
+  const inverse = inverseOf(replace, log);
+  assert.deepEqual(inverse, { op: "restore-goal", id: "goal-b" });
+  assert.deepEqual(applyOp(started, inverse), log);
+  assert.deepEqual(applyOp(log, inverse), log, "a past goal that's gone changes nothing");
+  assert.equal(inverseOf(replace, normalizeState({ ...log, goal: null })), null);
+  // Offline, both wait in order and show as the server will have them.
+  assert.deepEqual(applyOps(log, [replace, inverse]), log);
+  assert.equal(changeTarget(replace), "goal");
+  assert.equal(changeTarget(inverse), "goal");
+});
+
+test("each goal's milestones count within its own dates, the end date included, and a month names each goal's", () => {
+  // The average is 76.1 on 25 Sep and 75.9 on 26 Sep (see autumn).
+  const old = { id: "goal-a", ...normalizeGoal({ weight: 76, startWeight: 80, startDate: "2026-09-01", milestones: 2 }), endDate: "2026-09-26" };
+  const next = normalizeGoal({ weight: 70, startWeight: 80, startDate: "2026-09-26", milestones: 5 });
+  const months = monthlyReports(autumn, "2026-11-22", "kg", [old, next]);
+  assert.deepEqual(months.map(report => report.month), ["2026-11", "2026-10", "2026-09"]);
+  // The old goal, reached on the day the new one starts, keeps it. The new
+  // goal takes the milestones the average was already past only from its start.
+  assert.deepEqual(months[2].milestones, [{ goal: 76, count: 2, indices: [1, 2] }, { goal: 70, count: 5, indices: [1, 2] }]);
+  assert.deepEqual(months[1].milestones, [{ goal: 70, count: 5, indices: [3, 4, 5] }]);
+  assert.deepEqual(months[0].milestones, []);
+  // A day earlier, the old goal hadn't been reached by its end.
+  const shorter = monthlyReports(autumn, "2026-11-22", "kg", [{ ...old, endDate: "2026-09-25" }, next]);
+  assert.deepEqual(shorter[2].milestones[0], { goal: 76, count: 2, indices: [1] });
+  // Without the past goal, as before past goals were kept, September loses the old goal's notes.
+  assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", next).map(reached), [[], [3, 4, 5], [1, 2]]);
+  // Weeks and years credit the same way: the week of 14 Sep has only the old goal's first milestone.
+  const weeks = weeklyReports(autumn, "2026-11-22", "kg", [old, next]);
+  assert.deepEqual(weeks.find(report => report.week === "2026-09-14").milestones, [{ goal: 76, count: 2, indices: [1] }]);
+  assert.deepEqual(weeks.find(report => report.week === "2026-09-21").milestones, [{ goal: 76, count: 2, indices: [2] }, { goal: 70, count: 5, indices: [1, 2] }]);
+  const [year] = yearlyReports(autumn, "2026-11-22", "kg", [old, next]);
+  assert.deepEqual(year.milestones, [{ goal: 76, count: 2, indices: [1, 2] }, { goal: 70, count: 5, indices: [1, 2, 3, 4, 5] }]);
+  // The goals' targets are as shown in the unit.
+  assert.equal(monthlyReports(autumn, "2026-11-22", "lb", [old, next])[2].milestones[0].goal, fromTenths(toTenths(76, "lb"), "lb"));
 });

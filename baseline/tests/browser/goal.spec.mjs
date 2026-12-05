@@ -1,6 +1,6 @@
 import { yDomain } from "../../dist/chart.mjs";
 import { GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, OVERALL_MIN_DAYS, calculateTrend, dateOf, dayOf, fastGoalRate, fastLossCaution, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, goalReachedOn, goalRateLimit, logStatus, normalizeGoal, normalizeState, overallRate, prettyDate, rateAsOf, roundRate, roundWeight, spokenWeight, toTenths, weightParts } from "../../dist/model.mjs";
-import { TODAY, USER_ID, expect, seededLog, test, violations } from "./fixtures.mjs";
+import { TODAY, USER_ID, expect, outbox, seededLog, test, violations } from "./fixtures.mjs";
 
 // The goal: setting it in the goal dialog, its progress under the average, the
 // cap on its target rate, the forecast of when it's reached, the note about
@@ -879,4 +879,305 @@ test.describe("the goal's range on the chart", () => {
       expect(keys[0]).not.toBe(keys[1]);
     });
   }
+});
+
+test.describe("starting a new goal", () => {
+  // 150 days down from 95 to 80 kg. The goal, from the first day, to 88 kg,
+  // was reached in the summer, so earlier summaries say so.
+  const log = logOf(MOVING, { days: 150 });
+  const old = { weight: 88, startDate: dateBefore(150), startWeight: 95, rate: 2.5, milestones: 2, stay: "at", stayRange: null };
+  const { entries } = normalizeState(log);
+  const reachedOn = goalReachedOn(old, calculateTrend(entries, TODAY).readings);
+  // A month or year that also reached the first milestone says "… and your goal of 88.0 kg."
+  const reachedNote = "your goal of " + formatWeight(88, "kg") + ".";
+  const card = (page, list, title) => page.locator(list + " > li.month").filter({ has: page.locator("h3", { hasText: title }) });
+  const monthTitle = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(reachedOn + "T00:00:00Z"));
+  const replaces = changes => changes.filter(change => change.op === "replace-goal");
+
+  // Opens the goal dialog from the overview and switches it to a new goal.
+  async function startNew(page) {
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await expect(page.locator("#goal-title")).toHaveText("Edit your goal");
+    await expect(page.locator("#goal-mode-note")).toBeHidden();
+    await page.locator("#goal-mode-switch").click();
+    await expect(page.locator("#goal-title")).toHaveText("Start a new goal");
+  }
+
+  test("keeps the reached goal in the history, so the summaries and the printout still say it was reached", async ({ page, store, changes }) => {
+    expect(reachedOn > dateBefore(150) && reachedOn < dateBefore(30)).toBe(true);
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    // A new goal from today, at today's average, with no target yet.
+    const average = calculateTrend(entries, TODAY).current.average;
+    await expect(page.locator("#goal-mode-note")).toBeVisible();
+    await expect(page.locator("#goal-start-date")).toHaveValue(TODAY);
+    await expect(page.locator("#goal-start-date")).toHaveAttribute("min", old.startDate);
+    await expect(page.locator("#goal-start-weight")).toHaveValue(figures(average)[0]);
+    await expect(page.locator("#goal-weight")).toHaveValue("");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    await expect(page.locator("#clear-goal")).toBeHidden();
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect(page.locator("#toast")).toContainText("New goal started.");
+
+    await expect.poll(() => replaces(changes).length).toBe(1);
+    const [change] = replaces(changes);
+    expect(change.endedOn).toBe(TODAY);
+    expect(change.goal).toMatchObject({ weight: 76, startDate: TODAY, startWeight: Number(figures(average)[0]) });
+    expect(setGoals(changes)).toEqual([]);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.pastGoals).toEqual([{ id: change.archiveId, ...old, endDate: TODAY }]);
+    expect(stored.goal).toEqual(normalizeGoal(change.goal));
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+
+    // The month, week and year the old goal was reached still say so.
+    await page.goto("/#monthly-summary");
+    await expect(card(page, "#month-list", monthTitle).locator(".month-note")).toContainText(reachedNote);
+    await page.goto("/#yearly-summary");
+    await expect(card(page, "#year-list", TODAY.slice(0, 4)).locator(".month-note")).toContainText(reachedNote);
+    await page.goto("/#weekly-summary");
+    await expect(page.locator("#week-list .month-note").filter({ hasText: reachedNote })).toHaveCount(1);
+
+    // So does the printout's month.
+    await page.addInitScript(() => { window.print = () => {}; });
+    await page.goto("/#monthly-summary");
+    await page.locator("#print-months").click();
+    await expect(page.locator("#print-summary")).toContainText(reachedNote);
+  });
+
+  test("editing a goal saves it in place and keeps no history", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: { ...old, rate: 0.5 } });
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await page.locator("#goal-mode-switch").click();
+    // Going back to editing restores the goal's own fields, and focus stays on the switch.
+    await page.locator("#goal-mode-switch").click();
+    await expect(page.locator("#goal-mode-switch")).toBeFocused();
+    await expect(page.locator("#goal-title")).toHaveText("Edit your goal");
+    await expect(page.locator("#goal-weight")).toHaveValue("88.0");
+    await expect(page.locator("#goal-start-date")).toHaveValue(old.startDate);
+    await expect(page.locator("#goal-start-date")).not.toHaveAttribute("min");
+    await expect(page.locator("#clear-goal")).toBeVisible();
+    await page.locator("#goal-weight").fill("87");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(() => setGoals(changes).length).toBe(1);
+    expect(replaces(changes)).toEqual([]);
+    expect((await store.run(USER_ID)).log.pastGoals).toEqual([]);
+    expect((await store.run(USER_ID)).log.goal.weight).toBe(87);
+  });
+
+  test("Undo brings back the old goal exactly, its old rate included, and empties the history", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(async () => (await store.run(USER_ID)).log.pastGoals.length).toBe(1);
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("Previous goal restored.");
+    await expect.poll(() => changes.filter(change => change.op === "restore-goal").length).toBe(1);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.goal).toEqual(old);
+    expect(stored.pastGoals).toEqual([]);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    await page.reload();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+  });
+
+  test("offline, starting a new goal and Undo wait on the device, survive a reload, and sync in order", async ({ page, store, sent, problems, network }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await network.offline();
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+    await expect.poll(async () => (await outbox(page)).map(item => item.change.op)).toEqual(["replace-goal"]);
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    await expect.poll(async () => (await outbox(page)).map(item => item.change.op)).toEqual(["replace-goal", "restore-goal"]);
+    await page.reload();
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(88)));
+    expect(sent.filter(op => op !== "consent")).toEqual([]);
+    await network.online();
+    await expect.poll(() => outbox(page)).toEqual([]);
+    expect(sent.filter(op => op !== "consent")).toEqual(["replace-goal", "restore-goal"]);
+    const stored = (await store.run(USER_ID)).log;
+    expect(stored.goal).toEqual(old);
+    expect(stored.pastGoals).toEqual([]);
+    // Failing to reach the server offline is logged, and expected here.
+    problems.consoleErrors.splice(0, Infinity, ...problems.consoleErrors.filter(text => !/^Unreachable:/.test(text)));
+  });
+
+  test("a goal removed on another device meanwhile stays removed, and the message says no new goal was started", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    // Another device removes the goal while this one still shows it.
+    store.seed(USER_ID, { ...log, goal: null });
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(() => replaces(changes).length).toBe(1);
+    await expect(page.locator("#toast")).toContainText("Your goal changed on another device");
+    await expect(page.locator("#toast-actions").getByRole("button", { name: "Undo" })).toHaveCount(0);
+    const stored = (await store.run(USER_ID)).log;
+    expect([stored.goal, stored.pastGoals]).toEqual([null, []]);
+    await expect(page.locator("#goal-label")).toHaveText("Set");
+  });
+
+  test("Undo after the past goal went elsewhere says so and changes nothing", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: old });
+    await openOverview(page);
+    await startNew(page);
+    await page.locator("#goal-weight").fill("76");
+    await page.locator("#goal-form [type=submit]").click();
+    await expect.poll(async () => (await store.run(USER_ID)).log.pastGoals.length).toBe(1);
+    // Another device deletes the history, as Delete my data would, and keeps the new goal.
+    const { goal } = (await store.run(USER_ID)).log;
+    store.seed(USER_ID, { ...log, goal, pastGoals: [] });
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("no longer in your history");
+    await expect.poll(() => changes.filter(change => change.op === "restore-goal").length).toBe(1);
+    expect((await store.run(USER_ID)).log.goal).toEqual(goal);
+    await expect(page.locator("#goal-value")).toHaveText(numbersOnly(figures(76)));
+  });
+
+  test("editing a goal that followed another keeps its start no earlier than the other ended", async ({ page, store, changes }) => {
+    const past = { id: "goal-a", ...old, endDate: dateBefore(20) };
+    store.seed(USER_ID, { ...log, goal: { weight: 78, startDate: dateBefore(20), startWeight: 82, rate: null, milestones: 4 }, pastGoals: [past] });
+    await openOverview(page);
+    await page.locator("#goal-label").click();
+    await expect(page.locator("#goal-start-date")).toHaveAttribute("min", dateBefore(20));
+    await page.locator("#goal-start-date").fill(dateBefore(21));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    await page.locator("#goal-start-date").fill(dateBefore(20));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => setGoals(changes).map(change => change.goal.startDate)).toEqual([dateBefore(20)]);
+  });
+
+  test("the switch and the form are reachable by keyboard, and a new goal can't start before the old one", async ({ page, store, changes }) => {
+    store.seed(USER_ID, { ...log, goal: { ...old, startDate: dateBefore(10), startWeight: 81 } });
+    await openOverview(page);
+    await page.locator("#goal-label").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    // The switch comes before the form, so Shift+Tab from the first field reaches it.
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator("#goal-mode-switch")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-title")).toHaveText("Start a new goal");
+    await expect(page.locator("#goal-weight")).toBeFocused();
+    await page.keyboard.type("76");
+    await page.locator("#goal-start-date").fill(dateBefore(11));
+    await page.locator("#save-goal").click();
+    await expect(page.locator("#goal-dialog")).toBeVisible();
+    expect(replaces(changes)).toEqual([]);
+    await page.locator("#goal-start-date").fill(dateBefore(10));
+    await page.locator("#save-goal").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#goal-dialog")).toBeHidden();
+    await expect.poll(() => replaces(changes).map(change => change.endedOn)).toEqual([dateBefore(10)]);
+  });
+});
+
+test.describe("past goals on the chart", () => {
+  // 150 days down from 95 to 80 kg. A past goal of 86 kg ran from the first
+  // day to 30 days ago, when a goal of 78 kg took over.
+  const log = logOf(MOVING, { days: 150 });
+  const PAST = { id: "goal-earlier", weight: 86, startDate: dateBefore(150), startWeight: 95, rate: null, milestones: 4, stay: null, stayRange: null, endDate: dateBefore(30) };
+  const CURRENT = { weight: 78, startDate: dateBefore(30), startWeight: 83, rate: null, milestones: 4 };
+  const pastLines = page => page.locator("#trend-chart line.goal-past");
+  const key = page => page.locator("#legend-past-goal");
+  const numbers = (locator, names) => locator.evaluate((node, names) => names.map(name => Number(node.getAttribute(name))), names);
+  // The plot's left edge: where the gridlines start.
+  const leftEdge = page => page.locator("#trend-chart line.grid").first().getAttribute("x1").then(Number);
+  async function showRange(page, range) {
+    await page.locator(`[data-range="${range}"]`).click();
+    await expect(page.locator(`[data-range="${range}"]`)).toHaveAttribute("aria-pressed", "true");
+  }
+
+  test("on All, the past goal runs up to the handover, where the current goal's line starts, and its key shows", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [PAST] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(pastLines(page)).toHaveCount(1);
+    await expect(key(page)).toBeVisible();
+    await expect(page.locator("#legend-goal")).toBeVisible();
+    const [x1, x2, y1, y2] = await numbers(pastLines(page), ["x1", "x2", "y1", "y2"]);
+    const [goalX1, goalX2, goalY] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2", "y1"]);
+    expect(x1).toBe(await leftEdge(page));
+    expect(x2).toBe(goalX1);
+    expect(goalX1).toBeGreaterThan(x1);
+    expect(goalX2).toBeGreaterThan(goalX1);
+    // Flat, and higher than the lighter current goal.
+    expect(y1).toBe(y2);
+    expect(y1).toBeLessThan(goalY);
+    // Under the current goal's line, and only the current goal has a label.
+    const order = await page.locator("#trend-chart").evaluate(svg => [...svg.children].indexOf(svg.querySelector(".goal-past")) < [...svg.children].indexOf(svg.querySelector(".goal")));
+    expect(order).toBe(true);
+    await expect(page.locator("#trend-chart .goal-label")).toHaveCount(1);
+    await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(" Goal " + spokenWeight(78) + ". Earlier goal " + spokenWeight(86) + ", ")));
+  });
+
+  test("on 14D, after the handover, there's no past goal, its key is hidden, and the goal runs across the plot", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [PAST] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(key(page)).toBeVisible();
+    await showRange(page, "14");
+    await expect(pastLines(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    const [goalX1] = await numbers(page.locator("#trend-chart line.goal"), ["x1"]);
+    expect(goalX1).toBe(await leftEdge(page));
+    await expect(page.locator("#trend-chart")).not.toHaveAttribute("aria-label", /Earlier goal/);
+  });
+
+  test("a past goal outside the axis the rest of the chart needs is left out, and the axis doesn't change", async ({ page, store }) => {
+    const gridOf = page => page.locator("#trend-chart").evaluate(svg => [...svg.querySelectorAll("line.grid")].map(line => [line.getAttribute("y1"), line.nextElementSibling.textContent]));
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [] });
+    await openOverview(page);
+    await showRange(page, "all");
+    const without = await gridOf(page);
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [{ ...PAST, weight: 120 }] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart line.goal")).toHaveCount(1);
+    await expect(pastLines(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    expect(await gridOf(page)).toEqual(without);
+    // The current goal still starts at the handover.
+    const [goalX1] = await numbers(page.locator("#trend-chart line.goal"), ["x1"]);
+    expect(goalX1).toBeGreaterThan(await leftEdge(page));
+  });
+
+  test("a goal started today, without the forecast, keeps a short line and its label", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: { ...CURRENT, startDate: TODAY }, pastGoals: [{ ...PAST, endDate: TODAY }] });
+    await openOverview(page);
+    // On 30D the past goal of 86 kg is outside the axis, so only the goal shows.
+    await expect(pastLines(page)).toHaveCount(0);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart .forecast")).toHaveCount(0);
+    const [goalX1, goalX2] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2"]);
+    expect(goalX2 - goalX1).toBeGreaterThanOrEqual(24 - .01);
+    await expect(page.locator("#trend-chart .goal-label")).toBeVisible();
+    await expect(pastLines(page)).toHaveCount(1);
+  });
+
+  test("a goal to stay around has its band from the handover on, and the past goal none", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: { ...CURRENT, stay: "around", stayRange: 1 }, pastGoals: [{ ...PAST, stay: "around", stayRange: 1 }] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart .goal-range")).toHaveCount(1);
+    const [bandX, bandWidth] = await numbers(page.locator("#trend-chart .goal-range"), ["x", "width"]);
+    const [goalX1, goalX2] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2"]);
+    expect(bandX).toBe(goalX1);
+    expect(bandX + bandWidth).toBeCloseTo(goalX2, 1);
+    expect(bandX).toBeGreaterThan(await leftEdge(page));
+    await expect(pastLines(page)).toHaveCount(1);
+  });
 });
