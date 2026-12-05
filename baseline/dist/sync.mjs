@@ -146,10 +146,20 @@ export function sentElsewhere(ids, items) {
 // The message that changes made in this page are saved on this device, for
 // why they haven't synced yet: `reason` is a syncProblemOf reason, "consent",
 // or "tab" while another tab is sending the outbox, so this one waits its
-// turn (see outboxLock).
-export function keptMessage(reason) {
-  if (reason === "offline") return "Saved on this device. It’ll sync when you’re back online.";
-  if (reason === "consent") return "Saved on this device. It’ll sync once you agree to the health data policy.";
-  if (reason === "tab") return "Saved on this device. It’ll sync once another Baseline tab has finished syncing.";
-  return "Saved on this device. It’ll sync once Baseline can reach your account.";
+// turn (see outboxLock). With `inPage`, the browser won't let the outbox be
+// saved (see Outbox), so the changes are kept only in this tab.
+export function keptMessage(reason, { inPage = false } = {}) {
+  return (inPage ? KEPT_IN_PAGE : "Saved on this device.") + " " + syncsWhen(reason);
 }
+
+const KEPT_IN_PAGE = "Kept in this tab only, because this browser won’t let Baseline save on this device. Keep the tab open.";
+
+function syncsWhen(reason) {
+  if (reason === "offline") return "It’ll sync when you’re back online.";
+  if (reason === "consent") return "It’ll sync once you agree to the health data policy.";
+  if (reason === "tab") return "It’ll sync once another Baseline tab has finished syncing.";
+  return "It’ll sync once Baseline can reach your account.";
+}
+
+// The start of the line under the heading while changes wait: where they're kept.
+export const keptWhere = ({ inPage = false } = {}) => inPage ? "Kept in this tab only" : "Saved on this device";

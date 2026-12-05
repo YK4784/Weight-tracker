@@ -4,7 +4,7 @@ import test from "node:test";
 import { outboxKeyFor, readOutbox, writeOutbox } from "../dist/account.mjs";
 import { AuthSetupError } from "../dist/auth.mjs";
 import { Refused, Unreachable, turnedDown } from "../dist/request.mjs";
-import { GIVE_UP_AFTER, GIVE_UP_FAILURES, Outbox, failedRun, keptMessage, outboxLock, sentElsewhere, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
+import { GIVE_UP_AFTER, GIVE_UP_FAILURES, Outbox, failedRun, keptMessage, keptWhere, outboxLock, sentElsewhere, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
 
 const USER = "user_a";
 
@@ -355,4 +355,37 @@ test("keptMessage says why a change saved on this device hasn't synced yet", () 
   for (const reason of ["server", "sign-in", null]) {
     assert.equal(keptMessage(reason), "Saved on this device. It’ll sync once Baseline can reach your account.", String(reason));
   }
+});
+
+test("with storage blocked, keptMessage says the change is kept only in this tab, with the same reason it hasn't synced", () => {
+  const first = "Kept in this tab only, because this browser won’t let Baseline save on this device. Keep the tab open.";
+  assert.equal(keptMessage("offline", { inPage: true }), first + " It’ll sync when you’re back online.");
+  assert.equal(keptMessage("consent", { inPage: true }), first + " It’ll sync once you agree to the health data policy.");
+  assert.equal(keptMessage("tab", { inPage: true }), first + " It’ll sync once another Baseline tab has finished syncing.");
+  for (const reason of ["server", "sign-in", null]) {
+    assert.equal(keptMessage(reason, { inPage: true }), first + " It’ll sync once Baseline can reach your account.", String(reason));
+  }
+  for (const reason of ["offline", "consent", "tab", "server", "sign-in", null]) {
+    assert.equal(keptMessage(reason, { inPage: false }), keptMessage(reason), String(reason));
+    assert.doesNotMatch(keptMessage(reason, { inPage: true }), /^Saved on this device/, String(reason));
+  }
+});
+
+test("keptWhere starts the waiting line with where the changes are kept, following the outbox back to storage", () => {
+  assert.equal(keptWhere(), "Saved on this device");
+  assert.equal(keptWhere({ inPage: false }), "Saved on this device");
+  assert.equal(keptWhere({ inPage: true }), "Kept in this tab only");
+
+  const { outbox, access } = outboxOn();
+  outbox.edit(append(weighIn("1")));
+  assert.equal(keptWhere(outbox), "Saved on this device");
+  access.blocked = true;
+  outbox.edit(append(weighIn("2", "2026-11-21")));
+  assert.equal(keptWhere(outbox), "Kept in this tab only");
+  assert.match(keptMessage("offline", outbox), /^Kept in this tab only/);
+  // Storage works again for the next log.
+  access.blocked = false;
+  outbox.reset(USER);
+  assert.equal(keptWhere(outbox), "Saved on this device");
+  assert.equal(keptMessage("offline", outbox), "Saved on this device. It’ll sync when you’re back online.");
 });
