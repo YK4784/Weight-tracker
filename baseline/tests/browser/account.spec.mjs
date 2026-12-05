@@ -333,8 +333,8 @@ test.describe("a session that ends without Baseline's Sign out", () => {
   const startSignedOut = page => page.addInitScript(() => { window.__fakeClerkSignedOut = true; });
 
   // Nothing from the log or the kept changes shows on the page: no weight,
-  // date or note, and not whose they are. (The hidden views still hold what
-  // they last showed until the page reloads, as after any sign-out.)
+  // date or note, and not whose they are. (The hidden views hold none of it
+  // either: see signed-out-page.spec.mjs.)
   async function expectNoLogInPage(page) {
     const shown = await page.evaluate(() => document.body.innerText);
     for (const text of ["77.7", "Zanzibar", "2026", "Dec 1", "80.", "81.", "kg", USER_ID, "smoke@"]) expect(shown, text).not.toContain(text);

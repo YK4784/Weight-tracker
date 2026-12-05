@@ -617,6 +617,17 @@ class Chart {
     this.tooltip.hidden = true;
     this.cursor?.setAttribute("visibility", "hidden");
   }
+
+  // Forgets what the chart plotted and empties it, as when the log closes,
+  // until the next update. A resize meanwhile draws nothing.
+  clear() {
+    this.hideTooltip();
+    this.canvas.replaceChildren();
+    this.points = [];
+    this.home = null;
+    this.placed = null;
+    this.cursor = null;
+  }
 }
 
 export class TrendChart extends Chart {
@@ -629,6 +640,17 @@ export class TrendChart extends Chart {
     this.goalRangeKey = document.getElementById("legend-goal-range");
     this.pastGoalKey = document.getElementById("legend-past-goal");
     this.noted = []; // The points with a note, which have a mark under the plot.
+  }
+
+  clear() {
+    super.clear();
+    this.trend = null;
+    this.goals = [];
+    this.goal = null;
+    this.goalBand = null;
+    this.goalWords = "";
+    this.forecast = null;
+    this.noted = [];
   }
 
   // `goals` are every goal of the log, oldest first, as goalsOf in model.mjs
@@ -938,6 +960,11 @@ export class BodyFatChart extends Chart {
   // `cover` is the id of an element the tooltip keeps clear of (see Chart).
   constructor({ cover } = {}) {
     super({ wrap: "fat-chart-wrap", canvas: "fat-chart", tooltip: "fat-tooltip", empty: "fat-chart-empty", announce: "fat-announce", cover });
+  }
+
+  clear() {
+    super.clear();
+    this.estimates = null;
   }
 
   // `estimates` are points from bodyFatHistory with a body fat estimate.

@@ -69,7 +69,8 @@ let deletingWaist = null; // The date of the waist measurement waiting for the u
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
 let startWeightFrom = "average"; // Where the goal dialog's start weight came from: "average", "saved" or "typed".
 let startingGoal = false; // Whether the goal dialog starts a new goal, keeping the one there is in the history.
-let range = "30";
+const FIRST_RANGE = "30"; // The chart's range as the page starts, which #ranges marks pressed.
+let range = FIRST_RANGE;
 // Whether the chart shows the trend forecast. It starts hidden on every visit,
 // until Show forecast is pressed.
 let trendForecast = false;
@@ -1630,11 +1631,11 @@ async function refreshLog() {
   showState();
 }
 
-// Closes the open log, on sign-out or when another account signs in. The copy
-// kept on this device goes too, with any changes that haven't synced, so a
-// shared device keeps no one's weights. `keepOutbox` keeps those changes when
-// nobody signed out and they exist nowhere else: the account's own, or every
-// outbox when no log was open.
+// Closes the open log, on sign-out or when another account signs in. The page
+// is left as it started, and the copy kept on this device goes too, with any
+// changes that haven't synced, so a shared device keeps no one's weights.
+// `keepOutbox` keeps those changes when nobody signed out and they exist
+// nowhere else: the account's own, or every outbox when no log was open.
 function closeLog({ keepOutbox = false } = {}) {
   const userId = account?.id ?? null;
   // Signing out also removes a #log link that was waiting for sign-in.
@@ -1652,18 +1653,62 @@ function closeLog({ keepOutbox = false } = {}) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
   clearPrintSummary();
-  // The summaries' figures leave the page with the log. A list missing from an
-  // older cached page is skipped, so the device's copy below is still cleared.
-  for (const id of ["month-list", "week-list", "year-list"]) $(id)?.replaceChildren();
-  // So does the search in its notes, with its status line, which quotes it.
+  // Nothing of the log or the account stays in the page either, not even in
+  // its hidden views: every view, dialog and field goes back to how the page
+  // started (see blankPage), and the charts drop what they plotted. The views
+  // that follow the page's state start again as on a fresh page.
   setNoteFilter({ notesOnly: false, query: "" });
-  $("note-filter-status").textContent = "";
-  $("note-filter-clear").hidden = true;
-  $("note-filter").hidden = true;
+  chart.clear();
+  fatChart.clear();
+  fieldUnits = null;
+  firstRunOpen = false;
+  range = FIRST_RANGE;
+  trendForecast = false;
+  delete document.body.dataset.weightUnit;
+  blankPage?.();
   try {
     clearLogCache(localStorage, { keepOutbox });
     if (keepOutbox && userId) clearOutbox(localStorage, { except: userId });
   } catch { /* Storage is blocked, so nothing was cached. */ }
+}
+
+// Puts the page back as it was before any log was on it (see keepBlankPage).
+// Null until the app has started.
+let blankPage = null;
+
+// Remembers the parts of the page that show a log or an account as they are
+// before any has been shown: the log's views (#main), the consent step and
+// every dialog, each element with its attributes and its children, and each
+// field's default. The function it returns puts them all back. It keeps the
+// same elements, so every listener stays, drops whatever render and its
+// helpers added (rows, list items, chart drawings), and empties what was typed
+// or filled in. Whatever a later view shows is covered without being listed,
+// as long as it's inside one of these.
+function keepBlankPage(roots) {
+  const kept = [];
+  const texts = [];
+  const fields = [];
+  for (const element of roots.flatMap(root => [root, ...root.querySelectorAll("*")])) {
+    const children = [...element.childNodes];
+    kept.push({ element, attributes: [...element.attributes].map(({ name, value }) => [name, value]), children });
+    for (const node of children) if (node.nodeType === Node.TEXT_NODE) texts.push([node, node.data]);
+    if (element.matches("input, select, textarea")) fields.push(element);
+  }
+  return () => {
+    for (const { element, attributes, children } of kept) {
+      const names = new Set(attributes.map(([name]) => name));
+      for (const name of element.getAttributeNames()) if (!names.has(name)) element.removeAttribute(name);
+      for (const [name, value] of attributes) if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+      const now = element.childNodes;
+      if (now.length !== children.length || children.some((node, index) => now[index] !== node)) element.replaceChildren(...children);
+    }
+    for (const [node, data] of texts) if (node.data !== data) node.data = data;
+    for (const field of fields) {
+      if (field.matches("select")) for (const option of field.options) option.selected = option.defaultSelected;
+      else if (field.type === "checkbox" || field.type === "radio") field.checked = field.defaultChecked;
+      else field.value = field.type === "file" ? "" : field.defaultValue;
+    }
+  };
 }
 
 function showSignedIn(user) {
@@ -4106,6 +4151,8 @@ window.addEventListener("beforeunload", event => {
   event.preventDefault();
   event.returnValue = ""; // For browsers that still ask only when this is set.
 });
+// After the setup above and before any log can show (see closeLog).
+blankPage = keepBlankPage([$("main"), $("consent"), ...document.querySelectorAll("dialog")]);
 startAuth();
 startWorker();
 scheduleMidnight();

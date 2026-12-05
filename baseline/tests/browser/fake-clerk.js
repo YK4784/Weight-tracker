@@ -38,6 +38,7 @@
 // as they would after the reload. window.__fakeClerkEndSession() ends the
 // session as one that expires does, or one ended from Clerk's account page
 // or in another tab: the listeners hear the user is null, and no callback runs.
+// window.__fakeClerkSwitchTo({ id, email }) signs another account in instead.
 // A test can hold signOut(callback) just before its callback, as Clerk's
 // request to its server would: window.__fakeClerkHoldSignOut set to a promise
 // is awaited there, once.
@@ -213,5 +214,13 @@
     for (const listener of listeners) listener({ user });
   };
   window.__fakeClerkEndSession = endSession;
+  // Another account signs in in place of the user, as switching accounts in
+  // Clerk's multi-session mode does, for this load only. Its token names it,
+  // and the browser tests' API accepts it as that account (see fixtures.mjs).
+  window.__fakeClerkSwitchTo = ({ id, email }) => {
+    clerk.user = { id, primaryEmailAddress: { emailAddress: email }, deleteSelfEnabled: false, async delete() {} };
+    clerk.session = { getToken: async () => "smoke-token:" + id };
+    for (const listener of listeners) listener({ user: clerk.user });
+  };
   window.Clerk = clerk;
 })();
