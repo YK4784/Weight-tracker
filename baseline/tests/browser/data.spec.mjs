@@ -4,7 +4,7 @@ import { DELETE_WORD } from "../../../server/ops.mjs";
 import { LEGACY_STORAGE_KEY, LOG_LINK_KEY, logCacheKeyFor, outboxKeyFor, storageKeyFor } from "../../dist/account.mjs";
 import { exportJson } from "../../dist/export.mjs";
 import { importParts, previewImport, readImportFiles, resolveImport } from "../../dist/importers.mjs";
-import { CONSENT_VERSION, calculateTrend, normalizeState, prettyDate } from "../../dist/model.mjs";
+import { CONSENT_VERSION, calculateTrend, formatWeight, goalReachedOn, normalizeState, prettyDate } from "../../dist/model.mjs";
 import { TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations } from "./fixtures.mjs";
 
 // The flows that bring in or remove many weigh-ins at once: an import, with
@@ -601,7 +601,7 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     await page.locator("#import-file").setInputFiles([exportFile, second]);
     await expect(page.locator("#import-summary")).toBeVisible();
     await expect(restoreLines(page)).toHaveCount(0);
-    await expect(page.locator("#import-warnings li")).toHaveText(["A height, a goal and waist measurements are restored only from one export at a time. To restore them, import one file on its own."]);
+    await expect(page.locator("#import-warnings li")).toHaveText(["A height, a goal, waist measurements and past goals are restored only from one export at a time. To restore them, import one file on its own."]);
     await page.locator("#import-submit").click();
     await expect(page.locator("#import-panel")).toBeHidden();
     await expect(page.locator("#import-result")).toHaveText("Imported 4 weigh-ins from a Baseline export.");
@@ -776,6 +776,382 @@ test.describe("restoring waist measurements and the body fat formula from Baseli
     await expect(page.locator("#import-panel")).toBeHidden();
     expect(ops(changes, "merge-waists").flatMap(change => change.waists)).toEqual(waists);
     await expect.poll(async () => (await stored(store)).waists).toEqual(waists);
+    await expectClean(page, problems);
+  });
+});
+
+test.describe("restoring past goals from Baseline's own export", () => {
+  const consent = { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" };
+  const units = { weight: "kg", height: "cm" };
+  // 150 days down from 95 to 80 kg, through today.
+  const entries = Array.from({ length: 151 }, (_, index) => {
+    const back = 150 - index;
+    return { date: day(-back), weight: Math.round((80 + back * .1 + (back % 3 === 0 ? .3 : 0)) * 100) / 100 };
+  });
+  // Two goals moved on from with "Start a new goal", each reached before it
+  // ended, and the goal after them. The first has a target rate from before
+  // the cap, which for a start of 95 kg is well under 2.5 kg a week.
+  const first = { id: "goal-first", weight: 88, startDate: day(-150), startWeight: 95, rate: 2.5, milestones: 2, stay: "at", stayRange: null, endDate: day(-60) };
+  const second = { id: "goal-second", weight: 84, startDate: day(-60), startWeight: 86, rate: .5, milestones: 4, stay: "around", stayRange: 1, endDate: day(-20) };
+  const backup = normalizeState({ started: true, consent, units, goal: { weight: 78, startDate: day(-20), startWeight: 82, rate: null, milestones: 4 }, pastGoals: [first, second], entries });
+  const exportOf = log => ({ name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: Buffer.from(exportJson(log, new Date(TODAY + "T12:00:00Z"))) });
+  // The file as an edit of the export: `edit` changes its parsed JSON.
+  const editedExport = edit => {
+    const raw = JSON.parse(exportJson(backup, new Date(TODAY + "T12:00:00Z")));
+    edit(raw);
+    return { name: "edited.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(raw)) };
+  };
+  // A past goal as the export writes it.
+  const exported = item => ({
+    id: item.id, weightKg: item.weight, startDate: item.startDate, startWeightKg: item.startWeight, rateKgPerWeek: item.rate, milestones: item.milestones,
+    stay: item.stay ?? null, stayRangeKg: item.stayRange ?? null, endDate: item.endDate
+  });
+  // "… and your goal of 88.0 kg.", the end of the note on the month, week and
+  // year each past goal was reached. The goal now is 78 kg, so only a past
+  // goal can make either.
+  const reachedNotes = [first, second].map(item => "your goal of " + formatWeight(item.weight, "kg") + ".");
+  const restoreLines = page => page.locator("#import-restores li");
+  const merges = changes => changes.filter(change => change.op.startsWith("merge-") || change.op === "set-goal").map(change => change.op);
+  const choose = async (page, file = exportOf(backup)) => {
+    await page.goto("/#settings");
+    await expect(page.locator("#settings-view")).toBeVisible();
+    await page.locator("#import-file").setInputFiles(file);
+    await expect(page.locator("#import-panel")).toBeVisible();
+    await expect(page.locator("#import-summary")).toBeVisible();
+  };
+  // Every note on the monthly, weekly and yearly summaries, once each past
+  // goal's "Reached …" note shows on each.
+  const summaryNotes = async page => {
+    const notes = [];
+    for (const [hash, list] of [["#monthly-summary", "#month-list"], ["#weekly-summary", "#week-list"], ["#yearly-summary", "#year-list"]]) {
+      await page.goto("/" + hash);
+      const shown = page.locator(list + " .month-note");
+      for (const note of reachedNotes) await expect(shown.filter({ hasText: note })).toHaveCount(1);
+      notes.push(await shown.allInnerTexts());
+    }
+    return notes;
+  };
+  // The printout of the monthly summary, with window.print stubbed (see print.spec.mjs).
+  const printout = async page => {
+    await page.goto("/#monthly-summary");
+    await expect(page.locator("#months")).toBeVisible();
+    await page.locator("#print-months").click();
+    for (const note of reachedNotes) await expect(page.locator("#print-summary")).toContainText(note);
+    return (await page.locator("#print-summary").textContent()).replace(/\s+/g, " ");
+  };
+
+  test("export, delete the data, import the file: the past goals come back as they were, and the summaries and printout say again they were reached", async ({ page, store, changes, problems }) => {
+    // Each past goal was reached before it ended.
+    const readings = calculateTrend(entries, TODAY).readings;
+    for (const item of [first, second]) expect(goalReachedOn(item, readings) < item.endDate).toBe(true);
+    await page.addInitScript(() => { window.print = () => {}; });
+    store.seed(USER_ID, backup);
+    const notes = await summaryNotes(page);
+    const printed = await printout(page);
+
+    // Download everything (JSON), as the user would.
+    await page.goto("/#your-data");
+    await expect(page.locator("#data-view")).toBeVisible();
+    const downloading = page.waitForEvent("download");
+    await page.locator("#download-json").click();
+    const file = await readFile(await (await downloading).path());
+    expect(JSON.parse(file.toString()).pastGoals).toEqual([first, second].map(exported));
+
+    // Delete my data, and agree again.
+    await page.locator("#delete-data").click();
+    await page.locator("#erase-word").fill(DELETE_WORD);
+    await page.locator("#erase-submit").click();
+    await expect(page.locator("#erase-dialog")).toBeHidden();
+    await expect(page.locator("#consent")).toBeVisible();
+    await page.locator("#consent-agree").check();
+    await page.locator("#consent-continue").click();
+    await expect.poll(async () => (await stored(store)).consent).not.toBeNull();
+    const emptied = await stored(store);
+    expect([emptied.entries, emptied.goal, emptied.pastGoals]).toEqual([[], null, []]);
+
+    // Import the file.
+    await choose(page, { name: "baseline-export-" + TODAY + ".json", mimeType: "application/json", buffer: file });
+    await expect(restoreLines(page)).toHaveText([
+      "Restores your goal: 78.0 kg, started " + prettyDate(day(-20)) + ".",
+      "Restores 2 past goals, the latest 84.0 kg, ended " + prettyDate(second.endDate) + "."
+    ]);
+    await expect(page.locator("#import-warnings li")).toHaveCount(0);
+    await expect(page.locator("#import-submit")).toHaveText("Import 151 weigh-ins and 2 past goals");
+    expect(ops(changes, "merge-past-goals")).toEqual([]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 2 past goals.");
+
+    // The weigh-ins go first, then the goal, then the past goals under the
+    // weigh-ins' batch, each as it was exported, the old rate included.
+    await expect.poll(() => ops(changes, "merge-past-goals").length).toBe(1);
+    expect(merges(changes)).toEqual(["merge-import", "set-goal", "merge-past-goals"]);
+    const [merge] = ops(changes, "merge-import");
+    expect(ops(changes, "set-goal")).toEqual([{ op: "set-goal", goal: backup.goal }]);
+    expect(ops(changes, "merge-past-goals")).toEqual([{ op: "merge-past-goals", batch: merge.batch, source: "baseline", pastGoals: [first, second] }]);
+    const restored = await stored(store);
+    expect(restored.pastGoals).toEqual([first, second]);
+    expect(restored.goal).toEqual(backup.goal);
+    expect(restored.entries).toEqual(backup.entries);
+    expect(restored.imports).toEqual([expect.objectContaining({ id: merge.batch, source: "baseline", count: 151, waists: 0, pastGoals: 2 })]);
+    await expect(page.locator("#import-list li")).toContainText("151 weigh-ins and 2 past goals");
+    await expect.poll(() => outbox(page)).toEqual([]);
+
+    // The summaries and the printout say what they said before.
+    expect(await summaryNotes(page)).toEqual(notes);
+    expect(await printout(page)).toBe(printed);
+    await expectClean(page, problems);
+  });
+
+  test("importing the same file again restores no past goal a second time", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(async () => (await stored(store)).pastGoals).toEqual([first, second]);
+    expect(ops(changes, "merge-past-goals")).toHaveLength(1);
+
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText(["Keeps your goal. The file’s isn’t imported.", "Keeps 2 past goals your log already has."]);
+    await expect(page.locator("#import-warnings li")).toHaveCount(0);
+    await expect(page.locator("#import-status")).toHaveText("Every date in this file is already in your log.");
+    await expect(page.locator("#import-submit")).toHaveText("Nothing to import");
+    await expect(page.locator("#import-submit")).toBeDisabled();
+    expect(ops(changes, "merge-past-goals")).toHaveLength(1);
+    expect((await stored(store)).pastGoals).toEqual([first, second]);
+    await expectClean(page, problems);
+  });
+
+  test("a log that has the file's past goals takes only its new weigh-ins", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { ...backup, entries: entries.slice(0, -3) });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText(["Keeps your goal. The file’s isn’t imported.", "Keeps 2 past goals your log already has."]);
+    await expect(page.locator("#import-submit")).toHaveText("Import 3 weigh-ins");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 3 weigh-ins from a Baseline export.");
+    expect(merges(changes)).toEqual(["merge-import"]);
+    const log = await stored(store);
+    expect(log.pastGoals).toEqual([first, second]);
+    expect(log.entries).toEqual(backup.entries);
+    expect(log.imports).toEqual([expect.objectContaining({ count: 3, pastGoals: 0 })]);
+    await expectClean(page, problems);
+  });
+
+  // A past goal the log had before the import, which ended as the file's first started.
+  const own = { id: "goal-own", weight: 97, startDate: day(-200), startWeight: 100, rate: .5, milestones: 3, stay: null, stayRange: null, endDate: day(-150) };
+
+  test("undo from Recent imports removes the past goals it restored, and leaves the log's own", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { ...backup, pastGoals: [own] });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText([
+      "Keeps your goal. The file’s isn’t imported.",
+      "Restores 2 past goals, the latest 84.0 kg, ended " + prettyDate(second.endDate) + "."
+    ]);
+    await expect(page.locator("#import-status")).toHaveText("Every date in this file is already in your log.");
+    await expect(page.locator("#import-submit")).toHaveText("Restore your past goals");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Restored your 2 past goals from a Baseline export.");
+    // Nothing but the past goals was sent, under a batch of their own.
+    expect(merges(changes)).toEqual(["merge-past-goals"]);
+    const [merge] = ops(changes, "merge-past-goals");
+    expect(merge).toEqual({ op: "merge-past-goals", batch: expect.any(String), source: "baseline", pastGoals: [first, second] });
+    await expect.poll(async () => (await stored(store)).pastGoals).toEqual([own, first, second]);
+    expect((await stored(store)).imports).toEqual([expect.objectContaining({ id: merge.batch, count: 0, waists: 0, pastGoals: 2 })]);
+
+    // Recent imports lists it by its past goals, and undo removes them.
+    await expect(page.locator("#import-list li")).toHaveCount(1);
+    await expect(page.locator("#import-list li")).toContainText("2 past goals · imported");
+    await page.locator('#import-list [data-undo-import="' + merge.batch + '"]').click();
+    await expect(page.locator("#undo-import-dialog")).toBeVisible();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 2 past goals this import added?");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#undo-import-dialog")).toBeHidden();
+    await expect(page.locator("#toast")).toContainText("Import undone. 2 past goals removed.");
+    expect(ops(changes, "undo-import")).toEqual([{ op: "undo-import", batch: merge.batch }]);
+    const log = await stored(store);
+    expect(log.pastGoals).toEqual([own]);
+    expect(log.goal).toEqual(backup.goal);
+    expect(log.entries).toEqual(backup.entries);
+    expect(log.imports).toEqual([]);
+    await expect(page.locator("#import-recent")).toBeHidden();
+
+    // The summaries no longer say the file's past goals were reached.
+    await page.goto("/#monthly-summary");
+    await expect(page.locator("#month-list > li").first()).toBeVisible();
+    for (const note of reachedNotes) await expect(page.locator("#month-list .month-note").filter({ hasText: note })).toHaveCount(0);
+    await expectClean(page, problems);
+  });
+
+  test("Undo in the import's message removes its weigh-ins and past goals, and the goal it restored stays", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units, pastGoals: [own] });
+    await choose(page);
+    await expect(restoreLines(page)).toHaveText([
+      "Restores your goal: 78.0 kg, started " + prettyDate(day(-20)) + ".",
+      "Restores 2 past goals, the latest 84.0 kg, ended " + prettyDate(second.endDate) + "."
+    ]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#toast")).toContainText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 2 past goals.");
+    await expect.poll(async () => (await stored(store)).pastGoals).toEqual([own, first, second]);
+    expect(merges(changes)).toEqual(["merge-import", "set-goal", "merge-past-goals"]);
+    const [merge] = ops(changes, "merge-import");
+
+    await page.locator("#toast-actions").getByRole("button", { name: "Undo" }).click();
+    await expect(page.locator("#toast")).toContainText("Import undone. 151 weigh-ins and 2 past goals removed. Your goal stays.");
+    expect(ops(changes, "undo-import")).toEqual([{ op: "undo-import", batch: merge.batch }]);
+    const log = await stored(store);
+    expect([log.entries, log.pastGoals, log.goal]).toEqual([[], [own], backup.goal]);
+    await expect(page.locator("#import-recent")).toBeHidden();
+    await expectClean(page, problems);
+  });
+
+  // An export from before Baseline kept past goals, and one with none.
+  for (const [name, edit] of [["without pastGoals", raw => { delete raw.pastGoals; }], ["with no past goals", raw => { raw.pastGoals = []; }]]) {
+    test("an export " + name + " imports as it did before", async ({ page, store, changes, problems }) => {
+      store.seed(USER_ID, { started: true, consent, units });
+      await choose(page, editedExport(edit));
+      await expect(restoreLines(page)).toHaveText(["Restores your goal: 78.0 kg, started " + prettyDate(day(-20)) + "."]);
+      await expect(page.locator("#import-warnings li")).toHaveCount(0);
+      await expect(page.locator("#import-submit")).toHaveText("Import 151 weigh-ins");
+      await page.locator("#import-submit").click();
+      await expect(page.locator("#import-panel")).toBeHidden();
+      await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal.");
+      await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+      expect(merges(changes)).toEqual(["merge-import", "set-goal"]);
+      const log = await stored(store);
+      expect(log.pastGoals).toEqual([]);
+      expect(log.imports).toEqual([expect.objectContaining({ count: 151, pastGoals: 0 })]);
+      await expect(page.locator("#import-list li")).toContainText("151 weigh-ins · imported");
+      await expectClean(page, problems);
+    });
+  }
+
+  test("past goals that would overlap the log's goals, or end after today, are left out with a warning, and one with a rate over today's cap keeps it", async ({ page, store, changes, problems }) => {
+    // The log has the goal, a past goal of its own, and every weigh-in.
+    const mine = { id: "goal-mine", weight: 85, startDate: day(-70), startWeight: 87, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(-40) };
+    store.seed(USER_ID, { ...backup, pastGoals: [mine] });
+    // 2.5 kg a week, saved before the cap, which for a start of 84 kg is about half that.
+    const fast = { id: "goal-fast", weight: 80, startDate: day(-150), startWeight: 84, rate: 2.5, milestones: 2, stay: null, stayRange: null, endDate: day(-70) };
+    // One overlaps the log's past goal, one the log's goal, and one ends after today.
+    const overlapsMine = { id: "goal-clash", weight: 83, startDate: day(-50), startWeight: 85, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(-30) };
+    const overlapsGoal = { id: "goal-late", weight: 81, startDate: day(-30), startWeight: 83, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(-10) };
+    const later = { id: "goal-later", weight: 81, startDate: day(-5), startWeight: 82, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(2) };
+    await choose(page, editedExport(raw => { raw.pastGoals = [fast, overlapsMine, mine, overlapsGoal, later].map(exported); }));
+    await expect(page.locator("#import-warnings li")).toHaveText([
+      "1 past goal ends after today, so it isn’t restored.",
+      "2 past goals in the file would overlap other goals, so they aren’t restored."
+    ]);
+    await expect(restoreLines(page)).toHaveText([
+      "Keeps your goal. The file’s isn’t imported.",
+      "Restores 1 past goal, 80.0 kg, ended " + prettyDate(fast.endDate) + ".",
+      "Keeps 1 past goal your log already has."
+    ]);
+    await expect(page.locator("#import-submit")).toHaveText("Restore your past goal");
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Restored your 1 past goal from a Baseline export.");
+    await expect.poll(() => ops(changes, "merge-past-goals").length).toBe(1);
+    expect(ops(changes, "merge-past-goals")[0].pastGoals).toEqual([fast]);
+    const log = await stored(store);
+    expect(log.pastGoals).toEqual([fast, mine]);
+    expect(log.pastGoals[0].rate).toBe(2.5);
+    expect(log.goal).toEqual(backup.goal);
+    await expectClean(page, problems);
+  });
+
+  test("into a log without a goal, a past goal that would overlap the goal the file restores is left out", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    const overlapsGoal = { id: "goal-late", weight: 81, startDate: day(-30), startWeight: 83, rate: .5, milestones: 2, stay: null, stayRange: null, endDate: day(-10) };
+    await choose(page, editedExport(raw => { raw.pastGoals.push(exported(overlapsGoal)); }));
+    await expect(page.locator("#import-warnings li")).toHaveText(["1 past goal in the file would overlap another goal, so it isn’t restored."]);
+    await expect(restoreLines(page)).toHaveText([
+      "Restores your goal: 78.0 kg, started " + prettyDate(day(-20)) + ".",
+      "Restores 2 past goals, the latest 84.0 kg, ended " + prettyDate(second.endDate) + "."
+    ]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect.poll(() => ops(changes, "merge-past-goals").length).toBe(1);
+    expect(ops(changes, "merge-past-goals")[0].pastGoals).toEqual([first, second]);
+    const log = await stored(store);
+    expect(log.pastGoals).toEqual([first, second]);
+    expect(log.goal).toEqual(backup.goal);
+    await expectClean(page, problems);
+  });
+
+  test("a past goals part that fails can be tried again, and the goal the import restored isn't made twice", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    let refuse = true;
+    await page.route("**/api/log", route => {
+      if (refuse && route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "merge-past-goals") {
+        refuse = false;
+        return route.fulfill({ status: 500, body: "{}" });
+      }
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-submit")).toHaveText("Try again");
+    // The panel says what's in already: the weigh-ins, and the goal.
+    await expect(page.locator("#import-status")).toContainText("151 of 151 weigh-ins are in your log, and Recent imports can undo them. Your goal is restored.");
+    await expect.poll(async () => (await stored(store)).goal).toEqual(backup.goal);
+    expect((await stored(store)).pastGoals).toEqual([]);
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 2 past goals.");
+    expect((await stored(store)).pastGoals).toEqual([first, second]);
+    expect(merges(changes)).toEqual(["merge-import", "set-goal", "merge-past-goals"]);
+    expect(problems.errors).toEqual([]);
+  });
+
+  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    await page.route("**/api/log", route => {
+      if (route.request().method() === "POST" && JSON.parse(route.request().postData()).op === "merge-past-goals") return route.fulfill({ status: 500, body: "{}" });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-submit")).toHaveText("Try again");
+    await page.locator("#import-list [data-undo-import]").click();
+    await expect(page.locator("#undo-import-text")).toHaveText("Remove the 151 weigh-ins this import added? Weigh-ins you’ve edited since will stay. Your goal stays.");
+    await page.locator("#confirm-undo-import").click();
+    await expect(page.locator("#toast")).toContainText("Import undone. 151 weigh-ins removed. Your goal stays.");
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-recent")).toBeHidden();
+    const log = await stored(store);
+    expect([log.entries, log.pastGoals, log.goal]).toEqual([[], [], backup.goal]);
+    expect(problems.errors).toEqual([]);
+  });
+
+  test("past goals the server leaves out are counted in the result line", async ({ page, store, changes, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    await choose(page);
+    // As if the second past goal's ID were another account's: only the first reaches the store.
+    await page.route("**/api/log", route => {
+      const body = route.request().method() === "POST" && JSON.parse(route.request().postData());
+      if (body?.op === "merge-past-goals") return route.fallback({ postData: JSON.stringify({ ...body, pastGoals: body.pastGoals.slice(0, 1) }) });
+      return route.fallback();
+    });
+    await page.locator("#import-submit").click();
+    await expect(page.locator("#import-panel")).toBeHidden();
+    await expect(page.locator("#import-result")).toHaveText("Imported 151 weigh-ins from a Baseline export, and restored your goal and 1 past goal. " +
+      "1 past goal couldn’t be restored, as it overlaps a goal saved since or belongs to another account.");
+    expect((await stored(store)).pastGoals).toEqual([first]);
+    await expectClean(page, problems);
+  });
+
+
+  test("counts of a thousand or more keep their \"and\"", async ({ page, store, problems }) => {
+    store.seed(USER_ID, { started: true, consent, units });
+    const many = Array.from({ length: 1000 }, (_, index) => day(index - 999));
+    const log = normalizeState({ ...backup, entries: many.map(date => ({ date, weight: 85 })), waists: many.map(date => ({ date, waist: 90 })) });
+    await choose(page, exportOf(log));
+    await expect(page.locator("#import-submit")).toHaveText("Import 1,000 weigh-ins, 1,000 waist measurements and 2 past goals");
+    // The last count has a comma of its own.
+    await choose(page, exportOf({ ...log, pastGoals: [] }));
+    await expect(page.locator("#import-submit")).toHaveText("Import 1,000 weigh-ins and 1,000 waist measurements");
     await expectClean(page, problems);
   });
 });

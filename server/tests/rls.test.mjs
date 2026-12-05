@@ -48,6 +48,8 @@ const B = "rls_test_b_" + tag;
 const C = "rls_test_c_" + tag;
 const D = "rls_test_d_" + tag;
 const E = "rls_test_e_" + tag;
+const F = "rls_test_f_" + tag;
+const G = "rls_test_g_" + tag;
 
 // The endpoint's host without "-pooler": a Neon branch has hosts of its own.
 const endpointOf = url => {
@@ -119,7 +121,7 @@ before(async () => {
 after(async () => {
   if (skip || !owner) return;
   await owner.transaction([
-    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E]]))
+    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E, F, G]]))
   ]);
   if (createdRole) {
     const [[{ schema }]] = await owner.transaction([owner`SELECT current_schema() AS schema`]);
@@ -268,6 +270,60 @@ test("an import's waists go in only on new dates, into a batch of this account's
   const none = await store.run(E, change({ op: "merge-waists", batch: randomUUID(), source: "baseline", waists: [{ date: daysAgo(4), waist: 80 }] }));
   assert.equal(none.addedWaists, 1);
   assert.equal(none.log.sex, null);
+});
+
+test("an import's past goals go in once, in order with the account's goals, into a batch of this account's, and undo with it", { skip }, async () => {
+  await store.run(F, change({ op: "consent", version: CONSENT_VERSION }));
+  // F's own history: a past goal from 60 to 30 days ago, and the goal since.
+  await store.run(F, change({ op: "set-goal", goal: { weight: 85, startDate: daysAgo(60), startWeight: 90, rate: null, milestones: 5 } }));
+  const own = randomUUID();
+  await store.run(F, change({ op: "replace-goal", archiveId: own, endedOn: daysAgo(30), goal: { weight: 80, startDate: daysAgo(30), startWeight: 86, rate: null, milestones: 5 } }));
+  const batch = randomUUID();
+  // From before the cap: 2.5 kg a week from 98 kg, which a new goal can't have.
+  const earlier = { id: randomUUID(), weight: 92, startDate: daysAgo(120), startWeight: 98, rate: 2.5, milestones: 5, stay: null, stayRange: null, endDate: daysAgo(90) };
+  // Ends the day F's own past goal starts: a shared handover day.
+  const handover = { id: randomUUID(), weight: 90, startDate: daysAgo(90), startWeight: 92, rate: .5, milestones: 4, stay: "around", stayRange: 1.5, endDate: daysAgo(60) };
+  const merge = pastGoals => change({ op: "merge-past-goals", batch, source: "baseline", pastGoals });
+  const added = await store.run(F, merge([earlier, handover]));
+  assert.equal(added.addedPastGoals, 2);
+  assert.deepEqual(added.log.pastGoals.map(item => item.id), [earlier.id, handover.id, own], "oldest first");
+  assert.deepEqual(added.log.pastGoals[0], earlier, "kept exactly, its rate included");
+  assert.deepEqual(added.log.imports.map(item => [item.id, item.count, item.waists, item.pastGoals]), [[batch, 0, 0, 2]], "an import of only past goals is listed");
+  // Sent again, it adds nothing.
+  assert.equal((await store.run(F, merge([earlier, handover]))).addedPastGoals, 0);
+  // The store keeps the order even when a client sends one that breaks it:
+  // overlapping F's own past goal, or ending after F's goal starts.
+  const overlapping = { ...handover, id: randomUUID(), startDate: daysAgo(65), endDate: daysAgo(55) };
+  const late = { ...handover, id: randomUUID(), startDate: daysAgo(29), endDate: daysAgo(25) };
+  for (const item of [overlapping, late]) assert.equal((await store.run(F, merge([item]))).addedPastGoals, 0, item.endDate);
+  // B can't add to F's batch, can't take F's ids, sees none of F's past goals, and can't undo F's import.
+  await store.run(B, change({ op: "clear-goal" }));
+  const borrowed = await store.run(B, merge([{ ...earlier, id: randomUUID() }]));
+  assert.equal(borrowed.addedPastGoals, 0);
+  assert.deepEqual(borrowed.log.imports, []);
+  const taken = await store.run(B, change({ op: "merge-past-goals", batch: randomUUID(), source: "baseline", pastGoals: [earlier] }));
+  assert.equal(taken.addedPastGoals, 0);
+  assert.ok(!taken.log.pastGoals.some(item => item.id === earlier.id));
+  assert.deepEqual((await store.run(B, change({ op: "undo-import", batch }))).removedPastGoals, 0);
+  const [rows] = await asUser(B, app`SELECT id FROM past_goals WHERE import_batch = ${batch}`);
+  assert.deepEqual(rows, [], "B can't read F's imported rows");
+  // Undo removes only the batch's past goals.
+  const undone = await store.run(F, change({ op: "undo-import", batch }));
+  assert.deepEqual([undone.removed, undone.removedWaists, undone.removedPastGoals], [0, 0, 2]);
+  assert.deepEqual(undone.log.pastGoals.map(item => item.id), [own]);
+  assert.deepEqual(undone.log.imports, []);
+  // Two imports at once whose past goals overlap: at most one goes in.
+  await store.run(G, change({ op: "consent", version: CONSENT_VERSION }));
+  const racing = await Promise.allSettled([0, 1].map(index => store.run(G, change({
+    op: "merge-past-goals", batch: randomUUID(), source: "baseline", pastGoals: [{ ...earlier, id: randomUUID(), startDate: daysAgo(20 + index), endDate: daysAgo(10 + index) }]
+  }))));
+  const landed = racing.filter(result => result.status === "fulfilled").map(result => result.value.addedPastGoals);
+  assert.equal(landed.reduce((sum, count) => sum + count, 0), 1, JSON.stringify(racing.map(result => result.status)));
+  assert.equal((await store.run(G)).log.pastGoals.length, 1);
+  // Deleting the data deletes imported past goals too.
+  await store.run(F, merge([earlier]));
+  const emptied = await store.run(F, change({ op: "delete-data", confirm: "delete" }));
+  assert.deepEqual([emptied.log.pastGoals, emptied.log.imports], [[], []]);
 });
 
 test("starting a new goal keeps the old one once, undoing restores it exactly, and neither reaches another account", { skip }, async () => {

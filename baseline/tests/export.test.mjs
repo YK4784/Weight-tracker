@@ -183,11 +183,27 @@ test("the JSON export reads back with the same waist measurements and body fat f
   assert.deepEqual(waistRestore(result.restore, normalizeState({})), { fresh: exportedLog.waists, kept: [], sex: "female" });
 });
 
-test("an export with past goals still imports as an older one does, without them", async () => {
-  const { readJson, resolveImport } = await import("../dist/importers.mjs");
+test("the JSON export reads back with the same past goals, and an older one without them reads as none", async () => {
+  const { pastGoalImport, pastGoalRestore, readJson, resolveImport } = await import("../dist/importers.mjs");
+  const { parseOp } = await import("../../server/ops.mjs");
   const now = new Date("2026-11-23T09:41:00Z");
   const options = { today: "2026-11-23", timeZone: "UTC" };
-  const withHistory = resolveImport(readJson(exportJson(log(), now), "a.json"), options);
-  const older = resolveImport(readJson(exportJson({ ...log(), pastGoals: [] }, now).replace('  "pastGoals": [],\n', ""), "b.json"), options);
-  assert.deepEqual(withHistory, older);
+  const exportedLog = log();
+  const withHistory = resolveImport(readJson(exportJson(exportedLog, now), "a.json"), options);
+  // Oldest first, with the same ids, and the rate of 2.2 kg a week kept from before the cap.
+  assert.deepEqual(withHistory.restore.pastGoals, exportedLog.pastGoals);
+  assert.deepEqual(withHistory.restore.pastGoals.map(item => item.id), ["goal-a", "goal-b"]);
+  assert.equal(withHistory.restore.pastGoals[1].rate, 2.2);
+  // Into an empty log every past goal goes in, in order with the goal the file restores.
+  const { fresh, kept, overlapping } = pastGoalRestore(withHistory.restore, normalizeState({}));
+  assert.deepEqual([fresh, kept, overlapping], [exportedLog.pastGoals, [], []]);
+  const batch = "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f";
+  const change = parseOp(JSON.parse(JSON.stringify({ op: "merge-past-goals", batch, source: "baseline", pastGoals: pastGoalImport(fresh) })), now);
+  assert.deepEqual(change, { op: "merge-past-goals", batch, source: "baseline", pastGoals: exportedLog.pastGoals });
+  // A file from before Baseline kept past goals, and one with none, read the same, apart from the past goals.
+  const older = resolveImport(readJson(exportJson({ ...exportedLog, pastGoals: [] }, now).replace('  "pastGoals": [],\n', ""), "b.json"), options);
+  const none = resolveImport(readJson(exportJson({ ...exportedLog, pastGoals: [] }, now), "c.json"), options);
+  assert.deepEqual(older, none);
+  assert.deepEqual(older.restore.pastGoals, []);
+  assert.deepEqual(older, { ...withHistory, restore: { ...withHistory.restore, pastGoals: [] } });
 });

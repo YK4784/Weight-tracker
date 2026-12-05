@@ -359,19 +359,21 @@ export const sourceName = source => IMPORT_SOURCES[source] ?? source;
 export const sourcePhrase = source => (SOURCE_ARTICLES.has(source) ? "a " : "") + sourceName(source);
 
 // The most recent imports the log lists, each of which can be undone (see
-// merge-import, merge-waists and undo-import in server/store.mjs): its batch
-// id, its source, when it was made (an ISO time from the server), and how many
-// of its weigh-ins (`count`) and waist measurements (`waists`, 0 when left
-// out, as in a log saved before imports brought waists) are left to undo.
-// Newest first. An import with nothing left isn't listed.
+// merge-import, merge-waists, merge-past-goals and undo-import in
+// server/store.mjs): its batch id, its source, when it was made (an ISO time
+// from the server), and how many of its weigh-ins (`count`), waist
+// measurements (`waists`) and past goals (`pastGoals`) are left to undo, each
+// 0 when left out, as in a log saved before imports brought them. Newest
+// first. An import with nothing left isn't listed.
 export const IMPORTS_LISTED = 10;
 export function normalizeImports(value) {
   const tally = number => number === undefined ? 0 : Number.isInteger(number) && number >= 0 ? number : null;
   const valid = item => typeof item?.id === "string" && item.id.length >= 1 && item.id.length <= 64 && validSource(item.source)
     && typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
-    && tally(item.count) !== null && tally(item.waists) !== null && tally(item.count) + tally(item.waists) > 0;
+    && tally(item.count) !== null && tally(item.waists) !== null && tally(item.pastGoals) !== null
+    && tally(item.count) + tally(item.waists) + tally(item.pastGoals) > 0;
   return (Array.isArray(value) ? value : []).filter(valid).slice(0, IMPORTS_LISTED)
-    .map(({ id, source, createdAt, count, waists }) => ({ id, source, createdAt, count: tally(count), waists: tally(waists) }));
+    .map(({ id, source, createdAt, count, waists, pastGoals }) => ({ id, source, createdAt, count: tally(count), waists: tally(waists), pastGoals: tally(pastGoals) }));
 }
 
 // An IANA time zone the runtime knows, such as "Europe/London".

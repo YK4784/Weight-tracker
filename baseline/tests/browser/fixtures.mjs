@@ -1,7 +1,7 @@
 import { test as base, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { createHandler } from "../../../server/api.mjs";
-import { ConsentRequired, needsConsent } from "../../../server/ops.mjs";
+import { ConsentRequired, goalsOverlap, needsConsent } from "../../../server/ops.mjs";
 import { outboxKeyFor } from "../../dist/account.mjs";
 import { CONSENT_VERSION, IMPORTS_LISTED, applyOp, hasConsent, normalizeState } from "../../dist/model.mjs";
 
@@ -18,13 +18,15 @@ const TOKEN = "smoke-token";
 // applyOp, turns down one that saves data before the account has agreed to
 // the health data policy, and returns { log }.
 //
-// applyOp doesn't know merge-import, merge-waists, undo-import, delete-data
-// or delete-account, which only the SQL in server/store.mjs (writes and run)
-// applies, so they're done here as it does them. It also throws for a
-// replace-goal that the SQL skips quietly, so that one is caught here. normalizeState keeps no batch
-// ids, so the store keeps, per user, the import each imported weigh-in and
-// waist measurement still belongs to (weigh_ins.import_batch and
-// waist_measurements.import_batch) and the imports (import_batches).
+// applyOp doesn't know merge-import, merge-waists, merge-past-goals,
+// undo-import, delete-data or delete-account, which only the SQL in
+// server/store.mjs (writes and run) applies, so they're done here as it does
+// them. It also throws for a replace-goal that the SQL skips quietly, so that
+// one is caught here. normalizeState keeps no batch ids, so the store keeps,
+// per user, the import each imported weigh-in, waist measurement and past
+// goal still belongs to (weigh_ins.import_batch,
+// waist_measurements.import_batch and past_goals.import_batch) and the
+// imports (import_batches).
 //
 // A plain read, like the SQL's SELECTs, adds no rows, so `holds` tells an
 // account with no rows at all from one with an empty profile.
@@ -32,16 +34,21 @@ export function memoryStore() {
   const logs = new Map();
   const batchOf = new Map(); // userId → Map(date → batch id)
   const waistBatchOf = new Map(); // userId → Map(date → batch id), for waists
+  const pastGoalBatchOf = new Map(); // userId → Map(past goal id → batch id)
   const batches = new Map(); // userId → [{ id, source, createdAt }]
   return {
     seed(userId, log) { logs.set(userId, normalizeState(log)); },
     // Whether the store has any row for the user.
-    holds(userId) { return logs.has(userId) || Boolean(batchOf.get(userId)?.size) || Boolean(waistBatchOf.get(userId)?.size) || Boolean(batches.get(userId)?.length); },
+    holds(userId) {
+      return logs.has(userId) || Boolean(batchOf.get(userId)?.size) || Boolean(waistBatchOf.get(userId)?.size) || Boolean(pastGoalBatchOf.get(userId)?.size)
+        || Boolean(batches.get(userId)?.length);
+    },
     async run(userId, change = null) {
       let state = logs.get(userId) ?? normalizeState({});
       if (needsConsent(change) && !hasConsent(state)) throw new ConsentRequired();
       const imported = batchOf.get(userId) ?? new Map();
       const importedWaists = waistBatchOf.get(userId) ?? new Map();
+      const importedPastGoals = pastGoalBatchOf.get(userId) ?? new Map();
       let imports = batches.get(userId) ?? [];
       const result = {};
       if (change?.op === "update-weight") result.found = state.entries.some(entry => entry.date === change.date);
@@ -68,18 +75,39 @@ export function memoryStore() {
         state = normalizeState({ ...state, started: true, sex, waists: [...state.waists, ...added] });
         for (const item of added) importedWaists.set(item.date, change.batch);
         result.addedWaists = added.length;
+      } else if (change?.op === "merge-past-goals") {
+        // Adds past goals the log doesn't have, under the batch, which this
+        // request makes if nothing before it did, and only where the goals
+        // still run in order: each ends no later than the goal starts, and
+        // overlaps no past goal beyond a shared handover day.
+        if (!imports.some(item => item.id === change.batch)) imports = [...imports, { id: change.batch, source: change.source, createdAt: NOW_SECOND }];
+        const added = [];
+        for (const item of change.pastGoals) {
+          const placed = [...state.pastGoals, ...added];
+          if (placed.some(other => other.id === item.id || goalsOverlap(other, item)) || state.goal && state.goal.startDate < item.endDate) continue;
+          added.push(item);
+        }
+        state = normalizeState({ ...state, started: true, pastGoals: [...state.pastGoals, ...added] });
+        for (const item of added) importedPastGoals.set(item.id, change.batch);
+        result.addedPastGoals = added.length;
       } else if (change?.op === "undo-import") {
-        // Removes the import, and its weigh-ins and waists that are still in
-        // it. The formula stays.
+        // Removes the import, and its weigh-ins, waists and past goals that
+        // are still in it. The formula stays.
         imports = imports.filter(item => item.id !== change.batch);
-        const inBatch = map => new Set([...map].filter(([, batch]) => batch === change.batch).map(([date]) => date));
+        const inBatch = map => new Set([...map].filter(([, batch]) => batch === change.batch).map(([key]) => key));
         const gone = inBatch(imported);
         const goneWaists = inBatch(importedWaists);
-        state = normalizeState({ ...state, entries: state.entries.filter(entry => !gone.has(entry.date)), waists: state.waists.filter(item => !goneWaists.has(item.date)) });
+        const gonePastGoals = inBatch(importedPastGoals);
+        state = normalizeState({
+          ...state, entries: state.entries.filter(entry => !gone.has(entry.date)), waists: state.waists.filter(item => !goneWaists.has(item.date)),
+          pastGoals: state.pastGoals.filter(item => !gonePastGoals.has(item.id))
+        });
         for (const date of gone) imported.delete(date);
         for (const date of goneWaists) importedWaists.delete(date);
+        for (const id of gonePastGoals) importedPastGoals.delete(id);
         result.removed = gone.size;
         result.removedWaists = goneWaists.size;
+        result.removedPastGoals = gonePastGoals.size;
       } else if (change?.op === "replace-goal" || change?.op === "restore-goal") {
         // As the SQL does: starting a new goal without a goal to keep that
         // started by `endedOn`, or restoring a past goal that's gone, changes
@@ -89,11 +117,14 @@ export function memoryStore() {
         try { state = applyOp(state, change); } catch { /* Nothing to keep, so nothing changes. */ }
         if (change.op === "replace-goal") result.replaced = !had && state.pastGoals.some(item => item.id === id);
         else result.restored = had;
+        // A restored past goal's row is gone, and its import with it.
+        if (change.op === "restore-goal") importedPastGoals.delete(id);
       } else if (change?.op === "delete-data") {
         // Every row goes, and a bare profile that stays started takes its place.
         state = normalizeState({ started: true });
         imported.clear();
         importedWaists.clear();
+        importedPastGoals.clear();
         imports = [];
       } else if (change?.op === "delete-account") {
         // Every row goes (deleteRows), and unlike delete-data, no profile is
@@ -101,6 +132,7 @@ export function memoryStore() {
         state = normalizeState({});
         imported.clear();
         importedWaists.clear();
+        importedPastGoals.clear();
         imports = [];
       } else if (change) {
         state = applyOp(state, change);
@@ -113,15 +145,17 @@ export function memoryStore() {
         logs.delete(userId);
         batchOf.delete(userId);
         waistBatchOf.delete(userId);
+        pastGoalBatchOf.delete(userId);
         batches.delete(userId);
       } else if (change) {
         logs.set(userId, state);
         batchOf.set(userId, imported);
         waistBatchOf.set(userId, importedWaists);
+        pastGoalBatchOf.set(userId, importedPastGoals);
         batches.set(userId, imports);
       }
       const { version, ...log } = state;
-      // The imports with weigh-ins or waists left to undo, newest first, as run's last read.
+      // The imports with weigh-ins, waists or past goals left to undo, newest first, as run's last read.
       const tally = map => {
         const counts = new Map();
         for (const batch of map.values()) counts.set(batch, (counts.get(batch) ?? 0) + 1);
@@ -129,9 +163,11 @@ export function memoryStore() {
       };
       const counts = tally(imported);
       const waistCounts = tally(importedWaists);
-      log.imports = imports.filter(item => counts.has(item.id) || waistCounts.has(item.id))
+      const pastGoalCounts = tally(importedPastGoals);
+      log.imports = imports.filter(item => counts.has(item.id) || waistCounts.has(item.id) || pastGoalCounts.has(item.id))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
-        .slice(0, IMPORTS_LISTED).map(item => ({ ...item, count: counts.get(item.id) ?? 0, waists: waistCounts.get(item.id) ?? 0 }));
+        .slice(0, IMPORTS_LISTED)
+        .map(item => ({ ...item, count: counts.get(item.id) ?? 0, waists: waistCounts.get(item.id) ?? 0, pastGoals: pastGoalCounts.get(item.id) ?? 0 }));
       return { log, ...result };
     }
   };

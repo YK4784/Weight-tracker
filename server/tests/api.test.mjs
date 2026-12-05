@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHandler } from "../api.mjs";
 import { readFile } from "node:fs/promises";
-import { CONSENT_ERROR_CODE, ConsentRequired, DELETE_WORD, MAX_IMPORT_ENTRIES, MAX_MERGE_ENTRIES, MAX_MERGE_WAISTS, OPS_WITHOUT_CONSENT, latestDate, needsConsent, parseOp } from "../ops.mjs";
+import { CONSENT_ERROR_CODE, ConsentRequired, DELETE_WORD, MAX_IMPORT_ENTRIES, MAX_MERGE_ENTRIES, MAX_MERGE_PAST_GOALS, MAX_MERGE_WAISTS, OPS_WITHOUT_CONSENT, latestDate, needsConsent, parseOp } from "../ops.mjs";
 import { schema } from "../schema.mjs";
 import { createStore } from "../store.mjs";
 import { SetupError, describeError, logError, requestId } from "../log.mjs";
@@ -379,6 +379,7 @@ const VALID_OPS = {
   "import": { log: { entries: [] } },
   "merge-import": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", source: "csv", entries: [{ date: "2026-11-22", weight: 80 }] },
   "merge-waists": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", source: "baseline", waists: [{ date: "2026-11-22", waist: 86 }], sex: "female" },
+  "merge-past-goals": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f", source: "baseline", pastGoals: [{ id: "goal-a", weight: 58, startDate: "2026-09-01", startWeight: 60, rate: null, milestones: 4, endDate: "2026-11-01" }] },
   "undo-import": { batch: "0b6f3c1e-2a4d-4c3b-9e1f-7a8b9c0d1e2f" }
 };
 
@@ -387,7 +388,7 @@ test("every change that saves data needs the agreement, and only removing data o
   for (const op of ops) assert.ok(parseOp({ op, ...VALID_OPS[op] }, NOW), op + " is valid");
   assert.deepEqual(ops.filter(op => !needsConsent({ op })).sort(), [...OPS_WITHOUT_CONSENT].sort());
   assert.deepEqual(ops.filter(op => needsConsent({ op })).sort(),
-    ["import", "merge-import", "merge-waists", "replace-goal", "restore-goal", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
+    ["import", "merge-import", "merge-past-goals", "merge-waists", "replace-goal", "restore-goal", "save-waist", "save-weight", "set-goal", "set-height", "set-preferences", "set-reminder", "set-units", "start", "undo-import", "update-weight"]);
   // Reading the log, and any op added later, follow the safe default.
   assert.equal(needsConsent(null), false);
   assert.equal(needsConsent({ op: "something-new" }), true);
@@ -695,22 +696,25 @@ test("an import adds weigh-ins only on dates the log doesn't have, to a batch of
   assert.deepEqual(insert.params, ["user_1", BATCH, ["2026-11-01", "2026-11-02"], [80, 81], ["first", null], ["apple-health", "apple-health"], BATCH, "user_1"]);
 });
 
-test("undoing an import removes its weigh-ins, its waist measurements and its batch, and only this account's", async () => {
-  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 412, removed_waists: 12 }], ...READS]);
+test("undoing an import removes its weigh-ins, its waist measurements, its past goals and its batch, and only this account's", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 412, removed_waists: 12, removed_past_goals: 2 }], ...READS]);
   const result = await store.run("user_1", parseOp({ op: "undo-import", batch: BATCH }, NOW));
   assert.equal(result.removed, 412);
   assert.equal(result.removedWaists, 12);
+  assert.equal(result.removedPastGoals, 2);
   const [, , batch, rows] = transactions[0];
   assert.match(batch.text, /^DELETE FROM import_batches WHERE user_id = \$ AND id = \$$/);
   assert.deepEqual(batch.params, ["user_1", BATCH]);
   assert.match(rows.text, /DELETE FROM weigh_ins WHERE user_id = \$ AND import_batch = \$ RETURNING 1/);
   assert.match(rows.text, /DELETE FROM waist_measurements WHERE user_id = \$ AND import_batch = \$ RETURNING 1/);
-  assert.deepEqual(rows.params, ["user_1", BATCH, "user_1", BATCH]);
+  assert.match(rows.text, /DELETE FROM past_goals WHERE user_id = \$ AND import_batch = \$ RETURNING 1/);
+  assert.deepEqual(rows.params, ["user_1", BATCH, "user_1", BATCH, "user_1", BATCH]);
   // It leaves the body fat formula, the height and the goal.
   assert.doesNotMatch(rows.text + batch.text, /profiles/);
   // An older reply without the waists' count reads as none.
   const older = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ removed: 3 }], ...READS]).store;
-  assert.equal((await older.run("user_1", parseOp({ op: "undo-import", batch: BATCH }, NOW))).removedWaists, 0);
+  const undone = await older.run("user_1", parseOp({ op: "undo-import", batch: BATCH }, NOW));
+  assert.deepEqual([undone.removedWaists, undone.removedPastGoals], [0, 0]);
 });
 
 const mergeWaists = (waists, extra = {}) => parseOp({ op: "merge-waists", batch: BATCH, source: "baseline", waists, ...extra }, NOW);
@@ -805,16 +809,17 @@ test("saving a weigh-in again takes it out of its import, and a new weight drops
 test("the log carries each imported weigh-in's source and the recent imports with weigh-ins left", async () => {
   const reads = structuredClone(READS);
   reads[1] = [{ date: "2026-11-01", weight: 80, note: null, source: "apple-health" }, { date: "2026-11-02", weight: 81, note: "typed", source: null }];
-  reads[4] = [{ id: BATCH, source: "apple-health", created_at: "2026-11-24T09:41:00Z", count: 1, waists: 0 }];
+  reads[4] = [{ id: BATCH, source: "apple-health", created_at: "2026-11-24T09:41:00Z", count: 1, waists: 0, past_goals: 0 }];
   const { store, transactions } = fakeStore(() => reads);
   const { log } = await store.run("user_1");
   assert.deepEqual(log.entries, [{ date: "2026-11-01", weight: 80, note: null, source: "apple-health" }, { date: "2026-11-02", weight: 81, note: "typed" }]);
-  assert.deepEqual(log.imports, [{ id: BATCH, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0 }]);
+  assert.deepEqual(log.imports, [{ id: BATCH, source: "apple-health", createdAt: "2026-11-24T09:41:00Z", count: 1, waists: 0, pastGoals: 0 }]);
   const imports = transactions[0].at(-1);
   // Each import counts its weigh-ins and its waists, and one with either left is listed.
   assert.match(imports.text, /SELECT count\(\*\)::int FROM weigh_ins w WHERE w\.user_id = b\.user_id AND w\.import_batch = b\.id\) AS count/);
   assert.match(imports.text, /SELECT count\(\*\)::int FROM waist_measurements m WHERE m\.user_id = b\.user_id AND m\.import_batch = b\.id\) AS waists/);
-  assert.match(imports.text, /WHERE count > 0 OR waists > 0/);
+  assert.match(imports.text, /SELECT count\(\*\)::int FROM past_goals g WHERE g\.user_id = b\.user_id AND g\.import_batch = b\.id\) AS past_goals/);
+  assert.match(imports.text, /WHERE count > 0 OR waists > 0 OR past_goals > 0/);
   assert.match(imports.text, /ORDER BY made DESC, id LIMIT \$$/);
   assert.deepEqual(imports.params, ["user_1", 10]);
 });
@@ -935,4 +940,106 @@ test("the past goals table holds a goal as the profile does, ends no earlier tha
 test("the app's role is granted the past goals table in the setup steps", async () => {
   const deployment = await readFile(new URL("../../docs/deployment.md", import.meta.url), "utf8");
   assert.match(deployment, /GRANT SELECT, INSERT, UPDATE, DELETE ON [^;]*\bpast_goals\b[^;]* TO baseline_app;/);
+});
+
+const PAST = { id: "goal-a", weight: 84, startDate: "2026-06-01", startWeight: 88, rate: null, milestones: 10, stay: null, stayRange: null, endDate: "2026-09-01" };
+const PAST_NEXT = { id: "goal-b", weight: 80, startDate: "2026-09-01", startWeight: 84, rate: .3, milestones: 4, stay: "around", stayRange: 1.5, endDate: "2026-11-01" };
+const mergePast = (pastGoals, extra = {}) => parseOp({ op: "merge-past-goals", batch: BATCH, source: "baseline", pastGoals, ...extra }, NOW);
+
+test("an import's past goals are checked as the server stores one, keep a rate from before the cap, and run in order", () => {
+  assert.deepEqual(mergePast([PAST, PAST_NEXT], { userId: "user_2" }), { op: "merge-past-goals", batch: BATCH, source: "baseline", pastGoals: [PAST, PAST_NEXT] });
+  // Rounded as a goal is, and without `stay`, as an export from before the choice has none.
+  const { stay, stayRange, ...plain } = PAST;
+  assert.deepEqual(mergePast([{ ...plain, weight: 84.004, rate: .4567 }]).pastGoals, [{ ...PAST, weight: 84, rate: .457 }]);
+  // 2.5 kg a week from 84 kg is over today's cap for a new goal, but a past goal keeps it, up to the storage bound.
+  const legacy = { ...PAST_NEXT, rate: 2.5 };
+  assert.equal(parseOp({ op: "set-goal", goal: legacy }, NOW), null);
+  assert.deepEqual(mergePast([legacy]).pastGoals, [legacy]);
+  assert.equal(mergePast([{ ...legacy, rate: 5.01 }]), null);
+  // It can end the day it starts, and no later than tomorrow in UTC.
+  assert.ok(mergePast([{ ...PAST, endDate: PAST.startDate }]));
+  assert.ok(mergePast([{ ...PAST, endDate: "2026-11-23" }]));
+  for (const wrong of [
+    { id: undefined }, { id: "" }, { id: "x".repeat(65) }, { id: "a/b" }, { id: 5 }, { endDate: undefined }, { endDate: "2026-02-30" }, { endDate: "2026-05-31" },
+    { endDate: "2026-11-24" }, { startDate: "2026-11-24", endDate: "2026-11-24" }, { weight: 0 }, { startWeight: "88" }, { milestones: 0 }, { milestones: 21 },
+    { rate: 0 }, { stay: "near" }, { stay: "at", stayRange: 1 }, { stay: "beyond", weight: 88 }
+  ]) assert.equal(mergePast([PAST_NEXT, { ...PAST, ...wrong }]), null, JSON.stringify(wrong));
+  // No id twice, and no two that overlap beyond a shared handover day.
+  assert.equal(mergePast([PAST, { ...PAST_NEXT, id: PAST.id }]), null, "an id twice");
+  assert.equal(mergePast([PAST, { ...PAST_NEXT, startDate: "2026-08-31" }]), null, "an overlap");
+  assert.equal(mergePast([PAST, { ...PAST, id: "inside", startDate: "2026-07-01", endDate: "2026-07-01" }]), null, "one inside another");
+  assert.ok(mergePast([PAST, { ...PAST, id: "single", startDate: "2026-09-01", endDate: "2026-09-01" }, PAST_NEXT]), "single days on the handover day");
+});
+
+test("an import's past goals name its batch and source, and number from 1 to 200", () => {
+  const many = count => Array.from({ length: count }, (_, index) => {
+    const day = new Date(Date.UTC(2000, 0, 1 + index)).toISOString().slice(0, 10);
+    return { ...PAST, id: "goal-" + index, startDate: day, endDate: day };
+  });
+  assert.equal(MAX_MERGE_PAST_GOALS, 200);
+  assert.equal(mergePast(many(200)).pastGoals.length, 200);
+  assert.equal(mergePast(many(201)), null);
+  assert.equal(mergePast([]), null);
+  assert.equal(mergePast(undefined), null);
+  assert.equal(mergePast({ length: 1, 0: PAST }), null);
+  for (const batch of [undefined, "", "not-a-uuid", BATCH.toUpperCase(), 5]) assert.equal(mergePast([PAST], { batch }), null, String(batch));
+  for (const source of [undefined, null, "", "Baseline export", 1]) assert.equal(mergePast([PAST], { source }), null, String(source));
+});
+
+test("the API turns down a malformed past goal import with a 400, and one without consent with the consent error", async () => {
+  const { calls, send } = setup();
+  const good = { op: "merge-past-goals", batch: BATCH, source: "baseline", pastGoals: [PAST, PAST_NEXT] };
+  assert.equal((await send("POST", good)).status, 200);
+  assert.deepEqual(calls, [["user_1", good]]);
+  for (const bad of [{ pastGoals: [] }, { pastGoals: [{ ...PAST, id: "" }] }, { pastGoals: [PAST, PAST] }, { pastGoals: [PAST, { ...PAST_NEXT, startDate: "2026-08-01" }] }, { batch: "nope" }]) {
+    assert.equal((await send("POST", { ...good, ...bad })).status, 400, JSON.stringify(bad).slice(0, 80));
+  }
+  assert.equal(calls.length, 1);
+  const refused = setup({ store: { run: async () => { throw new ConsentRequired(); } } });
+  const response = await refused.send("POST", good);
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: "Agree to the health data policy first." });
+});
+
+test("an import adds past goals the account doesn't have, to a batch of this account's, only where its goals still run in order", async () => {
+  const { store, transactions } = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ added: 2 }], ...READS]);
+  const result = await store.run("user_1", mergePast([PAST, { ...PAST_NEXT, rate: 2.5 }]));
+  assert.equal(result.addedPastGoals, 2);
+  const [setting, guard, profile, batch, insert] = transactions[0];
+  assert.equal(transactions[0].length, 5 + 5);
+  assert.match(setting.text, SETTING);
+  assert.match(guard.text, /^SELECT require_consent\(/);
+  // The profile's upsert holds its row, so a second import at once waits for this one.
+  assert.match(profile.text, /INSERT INTO profiles \(user_id, started\) VALUES \(\$, true\)\s+ON CONFLICT \(user_id\) DO UPDATE SET started = true/);
+  assert.match(batch.text, /^INSERT INTO import_batches \(id, user_id, source\) VALUES \(\$, \$, \$\) ON CONFLICT \(id\) DO NOTHING$/);
+  assert.deepEqual(batch.params, [BATCH, "user_1", "baseline"]);
+  const text = insert.text.replace(/\s+/g, " ");
+  assert.match(text, /INSERT INTO past_goals \(id, user_id, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg, end_date, import_batch\)/);
+  // Never an update: a past goal the account has stays as it is.
+  assert.match(text, /ON CONFLICT \(id\) DO NOTHING/);
+  assert.doesNotMatch(text, /DO UPDATE/);
+  assert.match(text, /WHERE EXISTS \(SELECT 1 FROM import_batches WHERE id = \$ AND user_id = \$\)/);
+  // The order: it ends by the day the goal starts, and overlaps no past goal beyond a shared day.
+  assert.match(text, /AND NOT EXISTS \(SELECT 1 FROM profiles p WHERE p\.user_id = \$ AND p\.goal_kg IS NOT NULL AND p\.goal_start_date < t\.end_date\)/);
+  assert.match(text, /AND NOT EXISTS \(SELECT 1 FROM past_goals g WHERE g\.user_id = \$ AND g\.start_date < t\.end_date AND t\.start_date < g\.end_date\)/);
+  assert.deepEqual(insert.params, [
+    "user_1", BATCH, ["goal-a", "goal-b"], [84, 80], ["2026-06-01", "2026-09-01"], [88, 84], [null, 2.5], [10, 4], [null, "around"], [null, 1.5], ["2026-09-01", "2026-11-01"],
+    BATCH, "user_1", "user_1", "user_1"
+  ]);
+  const none = fakeStore(queries => [...queries.slice(0, -6).map(() => []), [{ added: 0 }], ...READS]).store;
+  assert.equal((await none.run("user_1", mergePast([PAST]))).addedPastGoals, 0);
+});
+
+test("the log lists an import that restored only past goals, so it can be undone", async () => {
+  const reads = structuredClone(READS);
+  reads[4] = [{ id: BATCH, source: "baseline", created_at: "2026-11-24T09:41:00Z", count: 0, waists: 0, past_goals: 2 }];
+  const { store } = fakeStore(() => reads);
+  assert.deepEqual((await store.run("user_1")).log.imports, [{ id: BATCH, source: "baseline", createdAt: "2026-11-24T09:41:00Z", count: 0, waists: 0, pastGoals: 2 }]);
+});
+
+test("the past goals' import column is added to existing databases, nullable and bounded", () => {
+  const column = schema.find(text => /ALTER TABLE past_goals\s+ADD COLUMN IF NOT EXISTS import_batch/.test(text));
+  assert.match(column, /ADD COLUMN IF NOT EXISTS import_batch text CHECK \(char_length\(import_batch\) BETWEEN 1 AND 64\)/);
+  assert.doesNotMatch(column, /NOT NULL/);
+  assert.ok(schema.indexOf(column) > schema.findIndex(text => /CREATE TABLE IF NOT EXISTS past_goals/.test(text)));
 });

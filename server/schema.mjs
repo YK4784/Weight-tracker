@@ -144,6 +144,10 @@ export const schema = [
     archived_at timestamptz NOT NULL DEFAULT now()
   )`,
   `CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)`,
+  // The import a past goal came from (see merge-past-goals in store.mjs), as
+  // for weigh-ins and waists. Null for one kept with "Start a new goal".
+  `ALTER TABLE past_goals
+    ADD COLUMN IF NOT EXISTS import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)`,
   // Runs first in the transaction of every change that saves data (see
   // needsConsent in ops.mjs), and fails it unless the account agreed to
   // `version`. FOR SHARE holds the profile row until the change commits, so a
