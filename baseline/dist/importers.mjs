@@ -119,7 +119,7 @@ const headerName = name => String(name).replace(/^\uFEFF/, "").replace(/^#\s*/, 
 const UNIT_WORDS = { kg: "kg", kgs: "kg", kilogram: "kg", kilograms: "kg", lb: "lb", lbs: "lb", pound: "lb", pounds: "lb", st: "st", stone: "st", stones: "st" };
 // A unit at the end of a header: "Weight (kg)", "weight kg", "Body weight [lbs]", or just "kg".
 function headerUnit(name) {
-  const match = /^(.*?)[\s(\[]*\b(kgs?|kilograms?|lbs?|pounds?|st|stones?)\b[)\]]?$/.exec(name);
+  const match = /^(.*?)[\s([]*\b(kgs?|kilograms?|lbs?|pounds?|st|stones?)\b[)\]]?$/.exec(name);
   return match ? { base: match[1].trim(), unit: UNIT_WORDS[match[2]] } : { base: name, unit: null };
 }
 

@@ -86,7 +86,7 @@ export class Outbox {
   release() {
     if (!this.inPage) return 0;
     const waiting = new Map(this.items.map(item => [item.id, item]));
-    let kept = [];
+    let kept;
     try {
       const storage = this.storage();
       const stored = readOutbox(storage, this.userId);

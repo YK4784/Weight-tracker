@@ -537,9 +537,9 @@ test("every request's transaction starts by setting the signed-in user, whatever
 test("the store reads the change's own result after the setting and the guard", async () => {
   const { store } = fakeStore(queries => [[], [], ...queries.slice(2, -5).map(() => []), ...READS]);
   assert.equal((await store.run("user_1", parseOp({ op: "update-weight", date: "2026-11-22", weight: 80 }, NOW))).found, false);
-  const found = fakeStore(queries => [[], [], [{ "?column?": 1 }], ...READS]).store;
+  const found = fakeStore(() => [[], [], [{ "?column?": 1 }], ...READS]).store;
   assert.equal((await found.run("user_1", parseOp({ op: "update-weight", date: "2026-11-22", weight: 80 }, NOW))).found, true);
-  const imported = fakeStore(queries => [[], [], [{ imported: 1 }], ...READS]).store;
+  const imported = fakeStore(() => [[], [], [{ imported: 1 }], ...READS]).store;
   assert.equal((await imported.run("user_1", parseOp({ op: "import", log: { entries: [] } }, NOW))).imported, true);
 });
 
