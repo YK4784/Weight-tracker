@@ -19,9 +19,11 @@ export default [
       "no-unused-vars": ["error", { ignoreRestSiblings: true, argsIgnorePattern: "^_" }],
     },
   },
-  // The app's modules run in the page.
+  // The app's modules run in the page. The two workers get only their own
+  // globals, since flat config merges the globals of every block that matches.
   {
     files: ["baseline/dist/**"],
+    ignores: ["baseline/dist/import-worker.mjs", "baseline/dist/sw.js"],
     languageOptions: { globals: globals.browser },
   },
   // The importer runs in a module worker.
