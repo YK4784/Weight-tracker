@@ -980,7 +980,8 @@ test("a current goal that starts on a small chart's last day draws nothing and l
     assert.ok(before.low < plain.low);
   }
   // As the last of several goals, too: a past goal ending on `through` keeps its line.
-  const past = goal(80.5, "2026-09-01", { endDate: "2026-10-31" });
+  const past = pastGoal(80.5, "2026-09-01", "2026-10-31");
+  assert.equal(past.endDate, "2026-10-31");
   const handover = sparkFor(entries, "2026-10", [past, goal(70, "2026-10-31")]).view;
   assert.equal(handover.goals.length, 1);
   assert.deepEqual(handover, sparkFor(entries, "2026-10", [past]).view);
