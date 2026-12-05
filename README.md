@@ -93,7 +93,7 @@ docker-compose.rls.yml   A disposable Postgres for the row-level security tests
 
 ## Running it locally
 
-The app runs on Node.js 20.12 or later. The tests expect Node.js 24 or later, since the importer tests depend on how Node 24's streams read a zip. CI runs Node 24 and 26.
+The app runs on Node.js 22 or later. The tests expect Node.js 24 or later, since the importer tests depend on how Node 24's streams read a zip. CI runs Node 24 and 26.
 
 ```sh
 npm install
@@ -110,7 +110,7 @@ Sign-in uses the development Clerk key in `baseline/dist/config.mjs`, which work
 
 | Command | What it runs |
 |---|---|
-| `npm test` | Node's test runner over `baseline/tests/*.test.mjs` and `server/tests/*.test.mjs`. It covers the calculations, the goal's wording, the importers and downloads, the request layer and the outbox, the API's checks and consent, push encryption, the reminder schedule, the security headers, the server's log lines, and the page, manifest and service worker's file list. Without `TEST_DATABASE_URL`, it needs no database. |
+| `npm test` | Node's test runner over `baseline/tests/*.test.mjs` and `server/tests/*.test.mjs`. It finds the files itself, so a new `*.test.mjs` in either folder runs without being listed anywhere. It covers the calculations, the goal's wording, the importers and downloads, the request layer and the outbox, the API's checks and consent, push encryption, the reminder schedule, the security headers, the server's log lines, and the page, manifest and service worker's file list. Without `TEST_DATABASE_URL`, it needs no database. |
 | `npm run test:browser` | Playwright in headless Chromium at desktop and phone sizes. A fake Clerk signs in, the real API runs over a log kept in memory, and the CSP is enforced, so no accounts, keys or database are needed. Run `npx playwright install chromium` once first. |
 | `npm run test:rls` | Row-level security against a real Postgres, as described below. |
 | `npm run screenshots` | Not a test. It remakes `baseline/dist/screenshots/`, the install dialog's screenshots, from a synthetic log with a fixed seed. |
