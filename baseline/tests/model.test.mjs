@@ -783,12 +783,29 @@ test("a slow, noisy loss reads as down on nearly every day", () => {
   assert.ok(wrong / days < .01, "steady or moving up: " + wrong / days);
 });
 
+test("a moving weekly trend's likely range never has an end that shows as 0.0", () => {
+  for (const unit of ["kg", "lb", "st"]) {
+    // Near ends from 0 to 0.2 of the unit, in steps of 0.01, either way.
+    for (let near = 0; near <= 20; near++) {
+      for (const sign of [-1, 1]) {
+        const rate = { perWeek: fromTenths(sign * 3, unit), low: fromTenths(sign * (sign < 0 ? 6 : near / 10), unit), high: fromTenths(sign * (sign < 0 ? near / 10 : 6), unit), state: "moving" };
+        const { rest } = weeklyTrendWords(rate, unit);
+        assert.ok(!/\b0\.0\b/.test(rest), unit + " " + sign * near + ": " + rest);
+        assert.match(rest, near < 4 ? /^ · likely up to 0\.6$/ : near > 6 ? /^ · likely 0\.[12] to 0\.6$/ : /^ · likely (up to|0\.1 to) 0\.6$/);
+      }
+    }
+  }
+});
+
 test("the weekly trend in words, in its three states", () => {
   const rate = (perWeek, low, high, state, unit = "kg") => ({ perWeek: fromTenths(perWeek, unit), low: fromTenths(low, unit), high: fromTenths(high, unit), state });
   const words = (unit, ...args) => weeklyTrendWords(rate(...args, unit), unit);
   assert.deepEqual(words("kg", -3, -5, -1, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.1 to 0.5" });
   assert.deepEqual(words("kg", 4, 2, 7, "moving"), { lead: "Up about 0.4 kg a week", rest: " · likely 0.2 to 0.7" });
-  assert.deepEqual(words("kg", -3, -5, 0, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.0 to 0.5" }, "a near end that rounds to zero");
+  assert.deepEqual(words("kg", -3, -5, 0, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely up to 0.5" }, "a near end that rounds to zero");
+  assert.deepEqual(words("kg", -3, -5, -0.4, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely up to 0.5" }, "a near end under 0.05 kg");
+  assert.deepEqual(words("kg", 3, 0.3, 6, "moving"), { lead: "Up about 0.3 kg a week", rest: " · likely up to 0.6" }, "going up");
+  assert.deepEqual(words("kg", -3, -5, -0.6, "moving"), { lead: "Down about 0.3 kg a week", rest: " · likely 0.1 to 0.5" }, "a near end that rounds up to 0.1");
   assert.deepEqual(words("kg", 0, -1, 1, "steady"), { lead: "Steady", rest: " · within 0.1 kg a week either way" });
   assert.deepEqual(words("kg", 0, -1, 2, "steady"), { lead: "Steady", rest: " · within 0.2 kg a week either way" }, "the larger end");
   assert.deepEqual(words("kg", -2, -6, 2, "unclear"), { lead: null, rest: "Down about 0.2 kg a week · a few more weigh-ins will tell" });
@@ -797,6 +814,8 @@ test("the weekly trend in words, in its three states", () => {
   // Pounds for stones too.
   for (const unit of ["lb", "st"]) {
     assert.deepEqual(words(unit, -7, -11, -2, "moving"), { lead: "Down about 0.7 lb a week", rest: " · likely 0.2 to 1.1" });
+    assert.deepEqual(words(unit, -7, -11, -0.3, "moving"), { lead: "Down about 0.7 lb a week", rest: " · likely up to 1.1" });
+    assert.deepEqual(words(unit, 7, 0.2, 11, "moving"), { lead: "Up about 0.7 lb a week", rest: " · likely up to 1.1" });
     assert.deepEqual(words(unit, 0, -2, 3, "steady"), { lead: "Steady", rest: " · within 0.3 lb a week either way" });
     assert.deepEqual(words(unit, -4, -12, 4, "unclear"), { lead: null, rest: "Down about 0.4 lb a week · a few more weigh-ins will tell" });
   }
@@ -1367,6 +1386,66 @@ test("with a goal, each month lists the milestones its average first reached", (
   const log = [77, 79, 77.5].flatMap((weight, month) => Array.from({ length: 14 }, (_, i) => ({ date: "2026-" + String(month + 9).padStart(2, "0") + "-" + String(i + 1).padStart(2, "0"), weight })));
   assert.deepEqual(monthlyReports(log, "2026-11-22", "kg", goal).map(reached), [[], [], [1]]);
   assert.deepEqual(monthlyReports(autumn, "2026-11-22", "kg", { ...goal, weight: 80 }).map(reached), [[], [], []], "staying at a weight has no milestones");
+});
+
+// The weekly and monthly summaries hand calculateRate only the weigh-ins of its
+// RATE_DAYS days, to stay quick on a log of years. Each report's trend must be
+// the one calculateRate gives on the whole log as of the report's end, and a
+// year's stays null.
+function assertRatesAsOnWholeLog(log, today, unit, goal) {
+  const reports = { week: weeklyReports(log, today, unit, goal), month: monthlyReports(log, today, unit, goal) };
+  for (const [name, list] of Object.entries(reports)) {
+    for (const report of list) {
+      assert.deepEqual(report.rate, report.end && calculateRate(log, report.end.date, unit), `${unit} ${name} ${report[name]}`);
+    }
+  }
+  assert.ok(yearlyReports(log, today, unit, goal).every(report => report.rate === null));
+  return reports;
+}
+
+test("each week's and month's trend is calculateRate's on the whole log, on the seeded log", () => {
+  const log = seededLog();
+  const goal = normalizeGoal(SEEDED_GOAL);
+  for (const unit of ["kg", "lb", "st"]) assertRatesAsOnWholeLog(log, SEEDED_TODAY, unit, goal);
+  assertRatesAsOnWholeLog(log, SEEDED_TODAY, "kg", null);
+});
+
+test("each week's and month's trend is calculateRate's on the whole log, on years of weigh-ins with gaps", () => {
+  const random = seeded(127);
+  const sparse = (from, to, every) => span(from, to, () => 0).filter((_, i) => i % every === 0);
+  const dates = [
+    ...span("2019-03-01", "2020-06-30", () => 0),
+    // A gap of exactly 21 days, then one of 22, then one of two months.
+    ...span("2020-07-22", "2020-09-10", () => 0),
+    ...span("2020-10-03", "2020-12-31", () => 0),
+    ...span("2021-03-01", "2021-08-31", () => 0),
+    // Every other day, then every third, so the 21 days hold between 7 and 11
+    // weigh-ins, then a gap of two years.
+    ...sparse("2021-09-01", "2022-08-31", 2),
+    ...sparse("2022-09-01", "2023-02-28", 3),
+    ...span("2025-03-01", "2026-12-01", () => 0)
+  ].map(item => item.date);
+  const log = dates.map((date, i) => ({ date, weight: roundWeight(90 - i / 200 + Math.sin(i / 40) * 2 + (random() - 0.5)) }));
+  // A weigh-in after today counts for nothing.
+  const { week, month } = assertRatesAsOnWholeLog([...log, { date: "2026-12-03", weight: 50 }], "2026-12-02", "kg", { weight: 75, startDate: "2019-03-01", startWeight: 90, rate: null, milestones: 5 });
+  assertRatesAsOnWholeLog(log, "2026-12-01", "lb", null);
+  // What the comparison needs to mean something: trends, weeks and months
+  // without one, and periods whose trend reaches back into weigh-ins before them.
+  assert.ok(week.filter(report => report.rate).length > 200 && month.filter(report => report.rate).length > 40);
+  assert.ok(week.some(report => report.count && !report.rate) && month.some(report => !report.count));
+  const july2020 = week.find(report => report.week === "2020-07-20");
+  assert.equal(july2020.rate, null, "the week after a gap of 21 days has too few weigh-ins of its own");
+  assert.ok(week.some(report => report.rate?.count > report.count) && month.some(report => report.rate?.count > report.count), "some trends fit weigh-ins from before their period");
+});
+
+test("a month whose last weigh-in comes early in it takes its trend from the month before's weigh-ins", () => {
+  // Daily through September, then 1–3 October, then nothing until a weigh-in on 20 November after a gap of 47 days.
+  const log = [...span("2026-09-01", "2026-10-03", i => 80 - i / 10), { date: "2026-11-20", weight: 77 }];
+  const [november, october, september] = assertRatesAsOnWholeLog(log, "2026-11-22", "kg", null).month;
+  assert.equal(october.rate.count, 21, "18 days of September and 3 of October");
+  assert.equal(october.rate.perWeek, -0.7);
+  assert.equal(september.rate.count, 21);
+  assert.equal(november.rate, null, "the weigh-ins before the gap are outside November's 21 days");
 });
 
 test("a reminder needs an hour, a real time zone and a device, and survives normalizing", () => {

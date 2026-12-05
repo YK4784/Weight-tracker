@@ -88,8 +88,14 @@ export function progressView(shown, { unit, since, today, holding = null }) {
     };
   }
   const count = shown.milestones.length;
-  // A tick at each milestone but the last, which is the goal at the end of the track.
-  const track = { fill: shown.overall, ticks: shown.milestones.slice(0, -1).map(milestone => milestone.index / count) };
+  // A tick at each milestone but the last, which is the goal at the end of the
+  // track, at the milestone's own share of the distance in tenths of the unit,
+  // as the fill is: its weight is rounded to those tenths, so on a short goal
+  // that isn't index / count, and the fill reaches the tick just as the
+  // milestone counts as reached.
+  const start = toTenths(shown.start, unit);
+  const total = toTenths(shown.goal, unit) - start;
+  const track = { fill: shown.overall, ticks: shown.milestones.slice(0, -1).map(milestone => (toTenths(milestone.weight, unit) - start) / total) };
   const losing = direction === "lose";
   if (shown.reached) {
     const past = Math.abs(shown.difference);
@@ -110,6 +116,14 @@ export function progressView(shown, { unit, since, today, holding = null }) {
 export function fastLossText(goal, unit) {
   return "Your weight has come down faster than " + formatAmount(maxGoalRate(goal.startWeight), unit) + " a week for " + FAST_LOSS_DAYS / 7 +
     " weeks. Loss this fast raises the risk of gallstones, so it’s worth mentioning to your doctor if you haven’t already.";
+}
+
+// When the rate since the goal's start shows, while it doesn't yet: from
+// OVERALL_MIN_DAYS after the start, counted to the last weigh-in. After a break
+// that date can be today or past, and then it shows after the next weigh-in.
+function overallPending(goal, today) {
+  const from = dateOf(dayOf(goal.startDate) + OVERALL_MIN_DAYS);
+  return "Your rate since you started shows " + (from <= today ? "after your next weigh-in." : "from " + shortDate(from, today) + ".");
 }
 
 // When a row of the forecast is due. `soon` adds how long until then, as for
@@ -138,10 +152,15 @@ export function forecastView({ goal, progress, source, weeklyRate, overall, last
   const sign = progress.direction === "lose" ? -1 : 1;
   // The weekly trend forecasts only while it's moving, in either direction.
   const moving = weeklyRate?.state === "moving";
+  // The rate since the start shows as 0.0 for a slow change too, so it says
+  // there's no change only when the average, as shown, is still the start
+  // weight, and otherwise that it's moved too slowly to show.
+  const unchanged = toTenths(progress.current, unit) === toTenths(progress.start, unit);
+  const tenth = "0.1 " + rateUnit(unit);
   const rates = {
     committed: { text: goal.rate ? signedRate(sign * goal.rate, unit) : "Not set", empty: !goal.rate },
     current: { text: !weeklyRate ? "Not yet" : moving ? signedRate(weeklyRate.perWeek, unit) : weeklyRate.state === "steady" ? "Steady" : "Not clear yet", empty: !moving },
-    overall: { text: overall === null ? "Not yet" : overall ? signedRate(overall, unit) : "No change", empty: !overall }
+    overall: { text: overall === null ? "Not yet" : overall ? signedRate(overall, unit) : unchanged ? "No change" : "Under " + tenth + "/wk", empty: !overall }
   };
   const view = { open: true, checked, rates, overallName: "Since " + shortDate(goal.startDate, today), table: false, rows: null };
 
@@ -160,8 +179,8 @@ export function forecastView({ goal, progress, source, weeklyRate, overall, last
       };
     } else {
       view.lead = {
-        text: overall === null ? "Your rate since you started shows from " + shortDate(dateOf(dayOf(goal.startDate) + OVERALL_MIN_DAYS), today) + "."
-          : !overall ? "Your 10-day average hasn’t changed since " + shortDate(goal.startDate, today) + ", so there’s no date to forecast."
+        text: overall === null ? overallPending(goal, today)
+          : !overall ? "Your 10-day average " + (unchanged ? "hasn’t changed" : "has moved less than " + tenth + " a week") + " since " + shortDate(goal.startDate, today) + ", so there’s no date to forecast."
           : "Your 10-day average is " + (overall > 0 ? "higher" : "lower") + " than when you started, " + away
       };
     }

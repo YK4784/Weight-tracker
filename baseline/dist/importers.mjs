@@ -24,8 +24,10 @@ export class ImportError extends Error {
 // from (a key of IMPORT_SOURCES in model.mjs), and each reading as written.
 // A reading is { place, date, weight, unit, note, source? }: `place` says where
 // it is in the file ("Row 14"), `date` and `weight` are as written, `unit` is
-// the unit the file states for it, or null, and `source` is a weigh-in's own
-// source in Baseline's export. `decimalComma` says whether "84,5" is a weight.
+// the unit the file states for it, or null, `source` is a weigh-in's own
+// source in Baseline's export, and `month` is the month a Fitbit file's name
+// says its weigh-ins are in (see readFitbit). `decimalComma` says whether "84,5" is a weight
+// (see readWeight); a CSV reading carries its own, which wins.
 // `warnings` are things to tell the user about the file as a whole.
 // `restore` is what Baseline's JSON export holds beside its weigh-ins that an
 // import can restore (see readBaselineJson), or null.
@@ -64,8 +66,10 @@ export function csvDelimiter(text) {
 
 // Splits CSV text into records of fields, as RFC 4180 has it: a field in double
 // quotes can hold the delimiter, line breaks and doubled quotes. Records end
-// with CRLF, LF or CR, and blank lines are left out. Each record's `line` is
-// the line of the file it starts on, as a spreadsheet numbers its rows.
+// with CRLF, LF or CR. Blank lines are left out, and so are records whose
+// fields are all empty, such as the ",," lines Excel can write at the end.
+// Each record's `line` is the line of the file it starts on, as a spreadsheet
+// numbers its rows.
 export function parseCsv(text, delimiter = csvDelimiter(text)) {
   const records = [];
   let record = [];
@@ -76,7 +80,7 @@ export function parseCsv(text, delimiter = csvDelimiter(text)) {
   let first = 1; // The line the record starts on.
   const end = () => {
     record.push(field);
-    if (record.length > 1 || record[0].trim()) records.push(Object.assign(record, { line: first }));
+    if (record.some(value => value.trim())) records.push(Object.assign(record, { line: first }));
     record = [];
     field = "";
     started = false;
@@ -119,7 +123,7 @@ const headerName = name => String(name).replace(/^\uFEFF/, "").replace(/^#\s*/, 
 const UNIT_WORDS = { kg: "kg", kgs: "kg", kilogram: "kg", kilograms: "kg", lb: "lb", lbs: "lb", pound: "lb", pounds: "lb", st: "st", stone: "st", stones: "st" };
 // A unit at the end of a header: "Weight (kg)", "weight kg", "Body weight [lbs]", or just "kg".
 function headerUnit(name) {
-  const match = /^(.*?)[\s(\[]*\b(kgs?|kilograms?|lbs?|pounds?|st|stones?)\b[)\]]?$/.exec(name);
+  const match = /^(.*?)[\s([]*\b(kgs?|kilograms?|lbs?|pounds?|st|stones?)\b[)\]]?$/.exec(name);
   return match ? { base: match[1].trim(), unit: UNIT_WORDS[match[2]] } : { base: name, unit: null };
 }
 
@@ -171,12 +175,13 @@ const cell = (record, index) => index >= 0 ? (record[index] ?? "").trim() : "";
 // Baseline's own CSV export (weighInsCsv in export.mjs). Its `weight` column
 // shows the weight in the user's unit, so weight_kg is the one read. A note
 // that starts with =, +, - or @ was written with an apostrophe in front, so a
-// spreadsheet doesn't run it as a formula; the apostrophe comes off. The last
+// spreadsheet doesn't run it as a formula, and so was one that starts with an
+// apostrophe, so it comes back whole; that one apostrophe comes off. The last
 // column was average_14d_kg while the average covered 14 days, and files
 // exported then still import.
 const BASELINE_CSV = ["date", "weight kg", "weight", "note", "average 10d kg"];
 const BASELINE_CSV_14D = [...BASELINE_CSV.slice(0, 4), "average 14d kg"];
-const unformula = note => /^'[=+\-@]/.test(note) ? note.slice(1) : note;
+const unformula = note => /^'[=+\-@']/.test(note) ? note.slice(1) : note;
 
 // TrendWeight's downloads, written by apps/web/src/lib/download/csv-export.ts
 // in github.com/ervwalter/trendweight (lines 6-10 at 3135fbf): the computed
@@ -193,7 +198,11 @@ const isLibra = names => names[0] === "date" && names[1] === "weight" && names[2
 const same = (names, expected) => names.length === expected.length && names.every((name, index) => name === expected[index]);
 
 // Reads a CSV file: one of the presets above if its headers are one's, or else
-// any file with a date column and a weight column.
+// any file with a date column and a weight column. In a semicolon or tab file
+// a weight can have a decimal comma. In a comma file a weight can hold a comma
+// only if it was quoted, as a spreadsheet in a European language writes
+// "84,5", so there a comma followed by one or two digits is a decimal comma
+// ("short" in readWeight), and "1,234" is still not a weight.
 export function readCsv(text) {
   const delimiter = csvDelimiter(text);
   const records = parseCsv(text, delimiter);
@@ -227,6 +236,7 @@ export function readCsv(text) {
     const units = records.slice(0, found.index).map(record => /^units?\s*:\s*(kgs?|lbs?)\b/.exec(headerName(record.join(" ")))?.[1]).find(Boolean);
     if (units) unit = UNIT_WORDS[units];
   }
+  const decimalComma = delimiter === "," ? "short" : true;
   const readings = [];
   let skipped = 0;
   for (let index = found.index + 1; index < records.length; index++) {
@@ -242,7 +252,8 @@ export function readCsv(text) {
       date: time ? cell(record, columns.date) + " " + time : cell(record, columns.date),
       weight: cell(record, columns.weight),
       unit: rowUnit,
-      note: columns.note >= 0 ? note(cell(record, columns.note)) : null
+      note: columns.note >= 0 ? note(cell(record, columns.note)) : null,
+      decimalComma
     });
   }
   const warnings = skipped ? [plural(skipped, "day") + " " + skippedWhy + " " + (skipped === 1 ? "is" : "are") + " left out."] : [];
@@ -381,15 +392,21 @@ function readBaselineJson(data) {
 // Data/weight-YYYY-MM-DD.json), one a month: [{ logId, weight, bmi, date,
 // time, source }]. Neither the date's format nor the weight's unit is
 // documented, so dates are read as any file's are, and the user confirms the unit.
+// Each reading carries the month the file's name gives (`month`), which
+// settles a date that reads two ways, such as 03/04/26 in March's file (see
+// dateOrderOf). A file named otherwise gives none.
 const isFitbit = data => Array.isArray(data) && data.some(item => item && typeof item === "object" && "logId" in item && "bmi" in item);
+const FITBIT_NAME = /^weight-\d{4}-(\d{2})-\d{2}\.json$/i;
 
-function readFitbit(data) {
+function readFitbit(data, name) {
+  const month = Number(FITBIT_NAME.exec(name)?.[1]);
   const readings = data.filter(item => item && typeof item === "object").map((item, index) => ({
     place: "Weigh-in " + (index + 1),
     date: [item.date, item.time].filter(part => typeof part === "string" && part).join(" "),
     weight: item.weight ?? "",
     unit: null,
-    note: null
+    note: null,
+    ...month >= 1 && month <= 12 && { month }
   }));
   return read("fitbit", readings);
 }
@@ -398,7 +415,7 @@ export function readJson(text, name = "") {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, "")); } catch { throw new ImportError("This file isn’t valid JSON, so Baseline can’t read it."); }
   if (data?.format === "baseline-export") return readBaselineJson(data);
-  if (isFitbit(data) || Array.isArray(data) && !data.length && /^weight-\d{4}-\d{2}-\d{2}\.json$/i.test(name)) return readFitbit(data);
+  if (isFitbit(data) || Array.isArray(data) && !data.length && FITBIT_NAME.test(name)) return readFitbit(data, name);
   throw new ImportError("Baseline can’t read this JSON file. It reads Baseline’s own export, and Fitbit’s weight files from Google Takeout.");
 }
 
@@ -608,9 +625,48 @@ export const MAX_TEXT_BYTES = 64 * 1024 * 1024;
 
 const isHealthData = head => /<HealthData[\s>]|<!DOCTYPE HealthData[\s[]/.test(head);
 
+const NOT_READABLE = "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.";
+
+// The Windows code page Excel saves a CSV in where the language is
+// `language`, such as "tr-TR": { encoding, name }. Western European where
+// it's none of the others.
+const CODE_PAGES = [
+  [/^tr\b/, "windows-1254", "Windows-1254 (Turkish)"],
+  [/^sr-latn\b|^(pl|cs|sk|hu|hr|sl|ro)\b/, "windows-1250", "Windows-1250 (Central European)"],
+  [/^(ru|uk|bg|sr)\b/, "windows-1251", "Windows-1251 (Cyrillic)"],
+  [/^el\b/, "windows-1253", "Windows-1253 (Greek)"],
+  [/(?:)/, "windows-1252", "Windows-1252 (Western European)"]
+];
+export function legacyCodePage(language = "") {
+  const tag = String(language).toLowerCase().replace(/_/g, "-");
+  const [, encoding, name] = CODE_PAGES.find(([pattern]) => pattern.test(tag));
+  return { encoding, name };
+}
+
+const browserLanguage = () => globalThis.navigator?.languages?.[0] ?? globalThis.navigator?.language ?? "";
+
+// A text file's text: UTF-16 where it starts with that BOM, as Excel's
+// "Unicode Text" does, then UTF-8, and otherwise the code page Excel uses for
+// `language` (legacyCodePage), with a warning, since that's only a guess.
+async function decodeText(file, language) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+  if (utf16) return { text: new TextDecoder(utf16).decode(bytes), warning: null };
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), warning: null };
+  } catch {
+    const { encoding, name } = legacyCodePage(language);
+    return {
+      text: new TextDecoder(encoding).decode(bytes),
+      warning: "This file isn’t saved as UTF-8, so its notes were read as " + name + ". Check them in the preview before importing."
+    };
+  }
+}
+
 // Reads one file, a File or Blob with a name. `onProgress({ read, total })`
-// follows the bytes of an Apple Health export as they stream.
-export async function readImportFile(file, { onProgress = () => {} } = {}) {
+// follows the bytes of an Apple Health export as they stream. `language`, the
+// browser's by default, picks the code page for a CSV that isn't UTF-8.
+export async function readImportFile(file, { onProgress = () => {}, language = browserLanguage() } = {}) {
   const name = file.name ?? "";
   if (!file.size) throw new ImportError("This file is empty.");
   const magic = new Uint8Array(await file.slice(0, 4).arrayBuffer());
@@ -618,17 +674,21 @@ export async function readImportFile(file, { onProgress = () => {} } = {}) {
   if (/\.zip$/i.test(name) || magic[0] === 0x50 && magic[1] === 0x4b && (magic[2] === 3 && magic[3] === 4 || magic[2] === 5 && magic[3] === 6)) {
     return readZip(file, onProgress);
   }
-  const head = (await file.slice(0, HEAD_BYTES).text()).replace(/^\uFEFF/, "").trimStart();
+  // Excel's "Unicode Text" is UTF-16 with a BOM, and tab separated: it's read as a CSV.
+  const utf16 = magic[0] === 0xff && magic[1] === 0xfe || magic[0] === 0xfe && magic[1] === 0xff;
+  const head = utf16 ? "" : (await file.slice(0, HEAD_BYTES).text()).replace(/^\uFEFF/, "").trimStart();
   if (head.startsWith("<")) {
     if (/<ClinicalDocument[\s>]/.test(head)) throw new ImportError("This is export_cda.xml. Choose export.xml, which is in the same folder.");
     if (!isHealthData(head)) throw new ImportError("Baseline can’t read this XML file. It reads Apple Health’s export.xml.");
     return scanAppleHealth(file, onProgress);
   }
   if (file.size > MAX_TEXT_BYTES) throw new ImportError("This file is too large to be a list of weigh-ins.");
-  const text = await file.text();
-  if (/^[[{]/.test(head)) return readJson(text, name);
-  if (text.includes("\u0000")) throw new ImportError("Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.");
-  return readCsv(text);
+  if (/^[[{]/.test(head)) return readJson(await file.text(), name);
+  const { text, warning } = await decodeText(file, language);
+  if (text.includes("\u0000")) throw new ImportError(NOT_READABLE);
+  const result = readCsv(text);
+  if (warning) result.warnings.push(warning);
+  return result;
 }
 
 // Streams an export.xml through the scanner: the bytes of `blob`, inflated by
@@ -679,7 +739,9 @@ async function scanAppleHealth(blob, onProgress, { inflate = null, zipped = fals
 }
 
 // Reads the files the user chose, which must all be from one app, as Fitbit's
-// monthly files are. Their readings come in the order chosen.
+// monthly files are. Their readings come in the order chosen, and with several
+// files each carries the index of its own (`file`), since each file's order
+// says which of a day's readings came first (see resolveImport).
 export async function readImportFiles(files, options) {
   const list = [...files];
   if (!list.length) throw new ImportError("Choose a file to import.");
@@ -692,7 +754,12 @@ export async function readImportFiles(files, options) {
       if (error instanceof ImportError && list.length > 1) throw new ImportError(file.name + ": " + error.message);
       throw error;
     }
-    if (list.length > 1) for (const reading of result.readings) reading.place = file.name + ", " + reading.place.toLowerCase();
+    if (list.length > 1) {
+      for (const reading of result.readings) {
+        reading.place = file.name + ", " + reading.place.toLowerCase();
+        reading.file = results.length;
+      }
+    }
     results.push(result);
   }
   if (new Set(results.map(result => result.source)).size > 1) throw new ImportError("These files come from different apps. Choose files from one app at a time.");
@@ -764,18 +831,34 @@ export function readDate(text) {
 // otherwise null. `needed` says the user has to answer: some date reads two
 // ways (both numbers 12 or less, and different), and the rest don't settle
 // it. `example` is the first such date, for the question.
+// A date can carry the month its file's name gives (`month`, see readFitbit):
+// where only one of its numbers is that month, the name says which way round
+// it is. That's only a hint, `hint`, and it's given when no date settles the
+// order itself, every date that reads two ways has one, and they all agree;
+// then nothing needs asking. Otherwise `example` is the first date the name
+// doesn't settle, if any. resolveImport takes the hint only where it fits
+// every date, and the dates' span (shortDateReading) still decides whether
+// short dates are year first.
 export function dateOrderOf(dates) {
   let dayFirst = false;
   let monthFirst = false;
   let example = null;
-  for (const { date, text } of dates) {
+  let unnamed = null;
+  const named = new Set();
+  for (const { date, text, month } of dates) {
     if (!date || date.yearFirst) continue;
     if (date.first > 12) dayFirst = true;
     else if (date.second > 12) monthFirst = true;
-    else if (date.first !== date.second) example ??= { date, text };
+    else if (date.first !== date.second) {
+      example ??= { date, text };
+      const hint = date.first === month ? "month-first" : date.second === month ? "day-first" : null;
+      if (hint) named.add(hint);
+      else unnamed ??= { date, text };
+    }
   }
   const order = dayFirst === monthFirst ? null : dayFirst ? "day-first" : "month-first";
-  return { needed: Boolean(example) && !order, order, example };
+  const hint = !dayFirst && !monthFirst && !unnamed && named.size === 1 ? [...named][0] : null;
+  return { needed: Boolean(example) && !order && !hint, order, example: unnamed ?? example, hint };
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -831,17 +914,57 @@ function calendarDate(date, order, today, timeZone) {
   return validDate(local.date) ? local : null;
 }
 
+// A date written as three two-digit numbers, such as 26-01-05 or 05/01/26,
+// which can be year first (yy-MM-dd) as well as year last.
+const isShortDate = ({ text, date }) => Boolean(date) && !date.yearFirst && date.year.length === 2 && /^\d{2}\D/.test(text.trim());
+
+// A short date read year first: 26-01-05 as January 5th, 2026.
+const asYearFirst = date => ({ ...date, yearFirst: true, year: pad(date.first), first: date.second, second: Number(date.year) });
+
+const dayNumber = iso => Date.parse(iso + "T00:00:00Z") / 86_400_000;
+
+// How a file reads its dates when every one written with the year last is a
+// short date (see isShortDate): "year-first", "day-first" or "month-first",
+// whichever leaves all of them real and no later than `today` while spanning
+// the fewest days, since a log's dates sit close together. Day-first and
+// month-first are weighed only where `order` (dateOrderOf) allows them.
+// Returns null to read them as any year-last date: when no date is short,
+// when another year-last date isn't, when no reading works, or when the
+// fewest days are a tie, as with a file of one date.
+function shortDateReading(dates, order, today, timeZone) {
+  const yearLast = dates.filter(({ date }) => date && !date.yearFirst);
+  if (!yearLast.length || !yearLast.every(isShortDate)) return null;
+  const spans = ["year-first", ...(order.order ? [order.order] : ["day-first", "month-first"])].flatMap(reading => {
+    // Counted as it goes, as a file can have more dates than Math.min takes arguments.
+    let first = Infinity;
+    let last = -Infinity;
+    for (const { date } of yearLast) {
+      const when = reading === "year-first" ? calendarDate(asYearFirst(date), null, today, timeZone) : calendarDate(date, reading, today, timeZone);
+      if (!when || when.date > today) return [];
+      const day = dayNumber(when.date);
+      if (day < first) first = day;
+      if (day > last) last = day;
+    }
+    return [{ reading, span: last - first }];
+  });
+  const fewest = Math.min(...spans.map(({ span }) => span));
+  const best = spans.filter(({ span }) => span === fewest);
+  return best.length === 1 ? best[0].reading : null;
+}
+
 // ---------------------------------------------------------------------------
 // Weights
 
 // A weight as written: a number, with a decimal comma where the file allows
-// one, and perhaps its unit: "84.5", "84.5 kg", "186.3 lbs", or stones and
-// pounds: "13 st 2", "13st 2.5lb", "13 st". Returns { amount, unit } with
+// one (`decimalComma` true), or a comma followed by one or two digits where
+// only that is one ("short": "84,5" but not "1,234"), and perhaps its unit:
+// "84.5", "84.5 kg", "186.3 lbs", or stones and pounds: "13 st 2",
+// "13st 2.5lb", "13 st". Returns { amount, unit } with
 // stones in pounds, unit null when none is written, or null if it isn't one.
 export function readWeight(value, decimalComma = false) {
   if (typeof value === "number") return Number.isFinite(value) ? { amount: value, unit: null } : null;
   const text = String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
-  const number = decimalComma ? "(\\d+(?:[.,]\\d+)?)" : "(\\d+(?:\\.\\d+)?)";
+  const number = decimalComma === "short" ? "(\\d+(?:\\.\\d+|,\\d{1,2})?)" : decimalComma ? "(\\d+(?:[.,]\\d+)?)" : "(\\d+(?:\\.\\d+)?)";
   const toNumber = part => Number(part.replace(",", "."));
   const stones = new RegExp("^" + number + " ?(?:st|stones?)\\.?(?: ?" + number + " ?(?:lbs?|pounds?)?\\.?)?$").exec(text);
   if (stones) return { amount: toNumber(stones[1]) * 14 + (stones[2] ? toNumber(stones[2]) : 0), unit: "lb", stones: true };
@@ -896,7 +1019,9 @@ export const REJECT_REASONS = {
 //   and there are no rows: Baseline never guesses a date.
 // - `rows`: [{ date, weightKg, note, source? }], oldest first. A day with
 //   several readings keeps its earliest: by time where the file gives one,
-//   and otherwise by the order in the file, read oldest first.
+//   and otherwise by the order in the file, read oldest first. Each of
+//   several files is read in its own order, and the files themselves in the
+//   order of their dates, whatever order they were chosen in.
 // - `rejected`: [{ place, date, weight, reason }] for readings that can't be
 //   imported, `collapsed` the readings left out for another on the same day,
 //   `unit` the unit the weights were read in ("kg", "lb", "st" or "mixed"),
@@ -906,12 +1031,25 @@ export const REJECT_REASONS = {
 //   A goal that starts after `today` is left out, and so are waists after
 //   `today` and past goals that end after it.
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
-  const dates = file.readings.map(reading => {
+  let dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
-    return { text, date: text.trim() ? readDate(text) : null };
+    return { text, date: text.trim() ? readDate(text) : null, month: reading.month ?? null };
   });
-  const weights = file.readings.map(reading => readWeight(reading.weight, file.decimalComma));
-  const order = dateOrderOf(dates);
+  const weights = file.readings.map(reading => readWeight(reading.weight, reading.decimalComma ?? file.decimalComma));
+  const order = { ...dateOrderOf(dates) };
+  // A Fitbit file's name says which way round its dates are, as an answer
+  // would, but only where that leaves each of them real and no later than
+  // today. Otherwise the file is read, and asked about, as any other.
+  if (order.hint) {
+    const fits = dates.every(({ date }) => !date || date.yearFirst || calendarDate(date, order.hint, today, timeZone)?.date <= today);
+    if (fits) order.order = order.hint;
+    else order.needed = true;
+  }
+  // Dates such as 26-01-05 may be year first, and their span may settle
+  // which way round they are without asking.
+  const short = shortDateReading(dates, order, today, timeZone);
+  if (short === "year-first") dates = dates.map(item => isShortDate(item) ? { ...item, date: asYearFirst(item.date) } : item);
+  if (short) Object.assign(order, { order: short === "year-first" ? null : short, needed: false });
   const effectiveOrder = order.order ?? (order.needed ? dateOrder : null);
   const ready = !order.needed || dateOrder === "day-first" || dateOrder === "month-first";
   const unstated = weights.filter((weight, index) => weight && !weight.unit && !file.readings[index].unit).map(weight => weight.amount);
@@ -957,16 +1095,33 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
     if (!(kg >= .1 && kg <= 2000)) return reject("range");
     if (when.date > today) return reject("future");
     const shown = weight.stones ? "st" : weightUnit === "g" ? "kg" : weightUnit;
-    kept.push({ index, date: when.date, time: when.time, weightKg: kg, shown, note: reading.note, source: reading.source });
+    kept.push({ index, file: reading.file ?? 0, date: when.date, time: when.time, weightKg: kg, shown, note: reading.note, source: reading.source });
   });
 
-  // Without times, the file's order says which reading came first. Files that
-  // list the newest first are read from the end.
-  const newestFirst = kept.length > 1 && kept[0].date > kept.at(-1).date;
+  // Without times, each file's own order says which of its readings came
+  // first, and a file that lists the newest first is read from the end.
+  // Between files, the one whose dates start earlier (or else end earlier)
+  // comes first, then the one whose name sorts first, then the one chosen
+  // first, so the order they were chosen in doesn't decide.
+  const spans = new Map();
+  for (const reading of kept) {
+    const span = spans.get(reading.file);
+    if (!span) spans.set(reading.file, { first: reading.date, last: reading.date, min: reading.date, max: reading.date });
+    else Object.assign(span, { last: reading.date, min: reading.date < span.min ? reading.date : span.min, max: reading.date > span.max ? reading.date : span.max });
+  }
+  const names = file.names ?? [];
+  const byName = (a, b) => a < b ? -1 : a > b ? 1 : 0; // The same in every language.
+  const fileOrder = [...spans.keys()].sort((a, b) => {
+    const [one, two] = [spans.get(a), spans.get(b)];
+    return one.min.localeCompare(two.min) || one.max.localeCompare(two.max) || byName(names[a] ?? "", names[b] ?? "") || a - b;
+  });
+  const rank = new Map(fileOrder.map((index, position) => [index, position]));
   const earlier = (a, b) => {
     if (a.time && b.time && a.time !== b.time) return a.time < b.time;
     if (Boolean(a.time) !== Boolean(b.time)) return Boolean(a.time); // A reading without a time counts as later.
-    return newestFirst ? a.index > b.index : a.index < b.index;
+    if (a.file !== b.file) return rank.get(a.file) < rank.get(b.file);
+    const span = spans.get(a.file);
+    return span.first > span.last ? a.index > b.index : a.index < b.index;
   };
   const byDate = new Map();
   const counts = new Map();

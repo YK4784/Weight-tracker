@@ -266,7 +266,9 @@ const SPARK_PAD = { top: 5, right: 5, bottom: 5, left: 3 };
 //   or the day before `first`, through its end date, or the plot's right edge
 //   for the current goal. So a month before a goal has none of it, and where
 //   one goal hands over to the next, on the next one's start date, their lines
-//   meet there. A past goal with no width left in the period draws nothing.
+//   meet there. A goal with no width left in the period draws nothing and
+//   leaves the scale alone: a past one, or the current one when it starts on
+//   `through`.
 //   Each is drawn only when it's near enough to keep the line legible: within
 //   the larger of SPARK_MIN_SPAN or the month's own spread of its lowest or
 //   highest average, each goal measured on its own, and only the goals drawn
@@ -292,7 +294,7 @@ export function sparklineView(days, { first, through, goal = null, goals = goal 
   }
   // Each goal over its own days in the period, as [goal, from, to] in days,
   // when it's near enough. The current goal (no `endDate`) runs to the right
-  // edge from any start through `through`; a past goal needs some width.
+  // edge; like a past goal, it needs some width there to count.
   const near = Math.max(SPARK_MIN_SPAN, high - low);
   const drawn = [];
   for (const item of goals) {
@@ -300,7 +302,7 @@ export function sparklineView(days, { first, through, goal = null, goals = goal 
     const past = typeof item.endDate === "string";
     const from = Math.max(before, dayOf(item.startDate));
     const to = past ? Math.min(lastDay, dayOf(item.endDate)) : lastDay;
-    if (past && to <= from) continue;
+    if (to <= from) continue;
     if (Math.max(0, low - item.weight, item.weight - high) <= near) drawn.push([item, from, to]);
   }
   for (const [item] of drawn) {
@@ -617,6 +619,17 @@ class Chart {
     this.tooltip.hidden = true;
     this.cursor?.setAttribute("visibility", "hidden");
   }
+
+  // Forgets what the chart plotted and empties it, as when the log closes,
+  // until the next update. A resize meanwhile draws nothing.
+  clear() {
+    this.hideTooltip();
+    this.canvas.replaceChildren();
+    this.points = [];
+    this.home = null;
+    this.placed = null;
+    this.cursor = null;
+  }
 }
 
 export class TrendChart extends Chart {
@@ -629,6 +642,17 @@ export class TrendChart extends Chart {
     this.goalRangeKey = document.getElementById("legend-goal-range");
     this.pastGoalKey = document.getElementById("legend-past-goal");
     this.noted = []; // The points with a note, which have a mark under the plot.
+  }
+
+  clear() {
+    super.clear();
+    this.trend = null;
+    this.goals = [];
+    this.goal = null;
+    this.goalBand = null;
+    this.goalWords = "";
+    this.forecast = null;
+    this.noted = [];
   }
 
   // `goals` are every goal of the log, oldest first, as goalsOf in model.mjs
@@ -938,6 +962,11 @@ export class BodyFatChart extends Chart {
   // `cover` is the id of an element the tooltip keeps clear of (see Chart).
   constructor({ cover } = {}) {
     super({ wrap: "fat-chart-wrap", canvas: "fat-chart", tooltip: "fat-tooltip", empty: "fat-chart-empty", announce: "fat-announce", cover });
+  }
+
+  clear() {
+    super.clear();
+    this.estimates = null;
   }
 
   // `estimates` are points from bodyFatHistory with a body fat estimate.

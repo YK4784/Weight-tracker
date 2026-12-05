@@ -57,6 +57,14 @@ const VIEWS = [
 // screen shows.
 const agreedOnly = { consent: { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" } };
 
+// Signed out, with changes kept on this device from a session that ended
+// without Baseline's Sign out, so the sign-in page shows their count and
+// Discard them (see showKeptChanges in app.mjs).
+const keepChanges = page => page.addInitScript(([key, value]) => {
+  window.__fakeClerkSignedOut = true;
+  try { localStorage.setItem(key, value); } catch { /* The test then fails on the notice. */ }
+}, [outboxKeyFor(USER_ID), JSON.stringify({ userId: USER_ID, changes: [1, 2].map(day => ({ id: "kept-" + day, change: { op: "save-weight", date: "2026-12-1" + day, weight: 79.9 } })) })]);
+
 // Opens the page in `theme` at `width` px: the theme is chosen in
 // localStorage before theme.js runs, as the theme button leaves it.
 async function open(page, { theme, width, hash = "" }) {
@@ -157,6 +165,16 @@ for (const theme of THEMES) {
         test("the consent step", async ({ page }) => {
           await open(page, { theme, width });
           await expect(page.locator("#consent")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        test("the sign-in page with changes kept from the last session", async ({ page }) => {
+          await keepChanges(page);
+          await open(page, { theme, width });
+          await expect(page.locator("#kept-notice")).toBeVisible();
+          await expect(page.locator("#sign-in")).toBeVisible();
           await expectTheme(page, theme);
           expect(await scan(page)).toEqual([]);
           await expectNoSideScroll(page);
@@ -387,6 +405,17 @@ for (const theme of THEMES) {
             expect(await scan(page)).toEqual([]);
           });
         }
+
+        test("the dialog that discards changes kept from the last session", async ({ page }) => {
+          await keepChanges(page);
+          await open(page, { theme, width });
+          await page.locator("#kept-discard").click();
+          await expect(page.locator("#discard-dialog")).toBeVisible();
+          await expect(page.locator("#discard-dialog")).toHaveAttribute("open", "");
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
 
         // The avatar's menu, as the app mounts it (see fake-clerk.js), over
         // the overview.

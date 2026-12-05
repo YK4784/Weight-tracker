@@ -28,12 +28,26 @@
 // do Escape and the avatar button, which then has focus again. An init script
 // that sets window.__fakeClerkMultiSession = true adds, as Clerk's
 // multi-session mode does, its Sign out of all accounts after Sign out.
+//
+// clerk.signOut(callback) runs as @clerk/clerk-js@6's does: the user turns
+// undefined while the session ends, and the listeners hear so, then the
+// callback runs and is awaited, and only then is the user null and the
+// listeners told. (Clerk also tells the browser's other tabs before the
+// callback runs; they find out with no callback at all.) Without a callback,
+// Clerk reloads the page, so here the listeners just hear the user is null,
+// as they would after the reload. window.__fakeClerkEndSession() ends the
+// session as one that expires does, or one ended from Clerk's account page
+// or in another tab: the listeners hear the user is null, and no callback runs.
+// window.__fakeClerkSwitchTo({ id, email }) signs another account in instead.
+// A test can hold signOut(callback) just before its callback, as Clerk's
+// request to its server would: window.__fakeClerkHoldSignOut set to a promise
+// is awaited there, once.
 (() => {
   const listeners = new Set();
   const SIGNED_IN_KEY = "fake-clerk.signed-in";
   const DELETED_KEY = "fake-clerk.deleted";
   const session = { getToken: async () => "smoke-token" };
-  const signOut = () => {
+  const endSession = () => {
     clerk.user = null;
     clerk.session = null;
     for (const listener of listeners) listener({ user: null });
@@ -49,7 +63,7 @@
         throw new Error("Fake Clerk couldn't delete the user.");
       }
       try { sessionStorage.setItem(DELETED_KEY, "1"); } catch { /* Signed out for this load only. */ }
-      signOut();
+      endSession();
     }
   };
   const stored = key => {
@@ -81,7 +95,20 @@
       node.textContent = "";
     },
     openUserProfile() { window.__fakeClerkProfileOpened = (window.__fakeClerkProfileOpened ?? 0) + 1; },
-    async signOut() { signOut(); }
+    async signOut(callback) {
+      if (typeof callback !== "function") {
+        endSession();
+        return;
+      }
+      clerk.user = undefined;
+      clerk.session = undefined;
+      for (const listener of listeners) listener({ user: undefined });
+      const hold = window.__fakeClerkHoldSignOut;
+      window.__fakeClerkHoldSignOut = null;
+      await hold;
+      await callback();
+      endSession();
+    }
   };
   // An element's styles from appearance.elements: an object of CSS
   // properties, or class names, as Clerk takes either.
@@ -185,6 +212,15 @@
     clerk.user = user;
     clerk.session = session;
     for (const listener of listeners) listener({ user });
+  };
+  window.__fakeClerkEndSession = endSession;
+  // Another account signs in in place of the user, as switching accounts in
+  // Clerk's multi-session mode does, for this load only. Its token names it,
+  // and the browser tests' API accepts it as that account (see fixtures.mjs).
+  window.__fakeClerkSwitchTo = ({ id, email }) => {
+    clerk.user = { id, primaryEmailAddress: { emailAddress: email }, deleteSelfEnabled: false, async delete() {} };
+    clerk.session = { getToken: async () => "smoke-token:" + id };
+    for (const listener of listeners) listener({ user: clerk.user });
   };
   window.Clerk = clerk;
 })();

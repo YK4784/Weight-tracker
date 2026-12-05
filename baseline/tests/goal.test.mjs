@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, maxGoalRate, normalizeGoal, prettyDate, toTenths } from "../dist/model.mjs";
+import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, maxGoalRate, normalizeGoal, overallRate, prettyDate, toTenths } from "../dist/model.mjs";
 import { duration } from "../dist/words.mjs";
 import { HOLD_TENTHS, expected, fastLossText, forecastView, holdingOf, progressView, signedRate } from "../dist/goal.mjs";
 
@@ -114,15 +114,18 @@ test("progressView starts the note with the last weigh-in's date when it isn't t
   }
 });
 
-// The track's ticks: one at each milestone but the last, as a share of the way.
-function checkTrack(view, shown) {
+// The track's ticks: one at each milestone but the last, at its own share of
+// the way in tenths of the unit, in order and inside the track.
+const tickAt = (shown, milestone, unit) => (toTenths(milestone.weight, unit) - toTenths(shown.start, unit)) / (toTenths(shown.goal, unit) - toTenths(shown.start, unit));
+function checkTrack(view, shown, unit) {
   const count = shown.milestones.length;
   assert.equal(view.track.fill, shown.overall);
-  assert.deepEqual(view.track.ticks, shown.milestones.slice(0, -1).map(milestone => milestone.index / count));
+  assert.deepEqual(view.track.ticks, shown.milestones.slice(0, -1).map(milestone => tickAt(shown, milestone, unit)));
   assert.equal(view.track.ticks.length, count - 1);
-  assert.equal(view.track.ticks[0], 1 / count);
-  assert.equal(view.track.ticks.at(-1), (count - 1) / count);
-  assert.ok(view.track.ticks.every(at => at > 0 && at < 1));
+  assert.ok(view.track.ticks.every((at, i) => at > 0 && at < 1 && (!i || at > view.track.ticks[i - 1])));
+  // Within half a tenth of the unit of where index / count would put it.
+  const total = Math.abs(toTenths(shown.goal, unit) - toTenths(shown.start, unit));
+  view.track.ticks.forEach((at, i) => assert.ok(Math.abs(at - (i + 1) / count) <= 0.5 / total + 1e-12));
 }
 
 test("progressView says a goal is reached, and by how much past it", () => {
@@ -133,7 +136,7 @@ test("progressView says a goal is reached, and by how much past it", () => {
       const view = progressView(shown, { unit, since: null, today: TODAY });
       assert.equal(view.shown, true);
       assert.equal(view.pending, false);
-      checkTrack(view, shown);
+      checkTrack(view, shown, unit);
       assert.equal(view.track.fill, 1);
       assert.deepEqual(view.note, {
         lead: "Goal reached",
@@ -150,7 +153,7 @@ test("progressView says how far the average is behind where the goal started", (
       const shown = goalProgress(goal, average, unit);
       assert.ok(shown.behindStart > 0);
       const view = progressView(shown, { unit, since: null, today: TODAY });
-      checkTrack(view, shown);
+      checkTrack(view, shown, unit);
       assert.equal(view.track.fill, 0);
       assert.deepEqual(view.note, {
         lead: formatAmount(shown.toGo, unit) + " to go",
@@ -168,7 +171,7 @@ test("progressView says how far to the next milestone and the goal, and the shar
       const count = shown.milestones.length;
       assert.ok(!shown.reached && !shown.behindStart && shown.next.index < count);
       const view = progressView(shown, { unit, since: null, today: TODAY });
-      checkTrack(view, shown);
+      checkTrack(view, shown, unit);
       const at = formatWeight(shown.next.weight, unit);
       assert.deepEqual(view.note, {
         lead: formatAmount(shown.toGo, unit) + " to go",
@@ -192,17 +195,50 @@ test("progressView leaves out the next milestone when it's the goal", () => {
       const shown = goalProgress(goal, average, unit);
       assert.equal(shown.next.index, shown.milestones.length);
       const view = progressView(shown, { unit, since: null, today: TODAY });
-      checkTrack(view, shown);
+      checkTrack(view, shown, unit);
       assert.deepEqual(view.note, { lead: formatAmount(shown.toGo, unit) + " to go", rest: " · " + Math.floor(shown.overall * 100) + "% of the way", prefix: "" });
     }
   }
+});
+
+test("progressView puts each tick at its milestone, so the fill reaches it as the milestone is reached", () => {
+  // 1.5 kg in 10 milestones: each rounds to 0.1 kg, so milestone 1 is at
+  // 79.9 kg, 0.1 kg or 7% of the way, not at 10%, and milestone 2 at 79.7 kg, 20%.
+  const short = normalizeGoal({ weight: 78.5, startWeight: 80, startDate: "2026-10-01" });
+  const shown = goalProgress(short, 80, "kg");
+  assert.equal(shown.milestones.length, 10);
+  assert.deepEqual(shown.milestones.slice(0, 3).map(milestone => milestone.weight), [79.9, 79.7, 79.6]);
+  const view = progressView(shown, { unit: "kg", since: null, today: TODAY });
+  assert.deepEqual(view.track.ticks, [1, 3, 4, 6, 7, 9, 10, 12, 13].map(tenths => tenths / 15));
+  assert.notDeepEqual(view.track.ticks, [1, 2, 3, 4, 5, 6, 7, 8, 9].map(index => index / 10));
+  for (const unit of UNITS) {
+    for (const goal of [short, LOSE, GAIN, normalizeGoal({ weight: 81.3, startWeight: 80, startDate: "2026-10-01", milestones: 7 })]) {
+      const sign = goal.weight < goal.startWeight ? -1 : 1;
+      const start = toTenths(goal.startWeight, unit);
+      const total = Math.abs(toTenths(goal.weight, unit) - start);
+      // Every average as shown along the way: the fill is past a tick
+      // exactly when that milestone counts as reached.
+      for (let done = 0; done < total; done++) {
+        const progress = goalProgress(goal, fromTenths(start + sign * done, unit), unit);
+        const { track } = progressView(progress, { unit, since: null, today: TODAY });
+        checkTrack({ track }, progress, unit);
+        assert.equal(track.ticks.filter(at => track.fill >= at).length, Math.min(progress.completed, track.ticks.length), unit + " " + goal.weight + " at " + done);
+      }
+    }
+  }
+  // Where index / count and the rounded weights agree, the ticks are as before.
+  const even = progressView(goalProgress(LOSE, 76.4, "kg"), { unit: "kg", since: null, today: TODAY });
+  assert.deepEqual(even.track.ticks, [1, 2, 3, 4, 5, 6, 7, 8, 9].map(index => index / 10));
 });
 
 test("progressView's ticks follow a goal with fewer milestones", () => {
   const goal = normalizeGoal({ weight: 79, startWeight: 80, startDate: "2026-10-01", milestones: 4 });
   const shown = goalProgress(goal, 79.6, "kg");
   const view = progressView(shown, { unit: "kg", since: null, today: TODAY });
-  assert.deepEqual(view.track.ticks, [0.25, 0.5, 0.75]);
+  // 1 kg in 4: milestones at 79.8, 79.5 and 79.3 kg, rounded from 79.75 and
+  // 79.25, so the ticks sit at 20%, 50% and 70%, where those weights are.
+  assert.deepEqual(shown.milestones.map(milestone => milestone.weight), [79.8, 79.5, 79.3, 79]);
+  assert.deepEqual(view.track.ticks, [0.2, 0.5, 0.7]);
   assert.equal(view.track.fill, shown.overall);
 });
 
@@ -433,7 +469,7 @@ test("forecastView labels the three rates, signed toward the goal, and marks the
     });
     assert.deepEqual(forecastView(forecastOf(unit, { weeklyRate: { state: "steady", perWeek: 0 } })).rates.current, { text: "Steady", empty: true });
     assert.deepEqual(forecastView(forecastOf(unit, { weeklyRate: { state: "unclear", perWeek: -0.2 } })).rates.current, { text: "Not clear yet", empty: true });
-    assert.deepEqual(forecastView(forecastOf(unit, { overall: 0 })).rates.overall, { text: "No change", empty: true });
+    assert.deepEqual(forecastView(forecastOf(unit, { average: 80, overall: 0 })).rates.overall, { text: "No change", empty: true });
     // A rate moving away from the goal still shows, with its sign.
     assert.deepEqual(forecastView(forecastOf(unit, { weeklyRate: MOVING_UP, overall: 0.2 })).rates.current, { text: signedRate(0.3, unit), empty: false });
     assert.deepEqual(forecastView(forecastOf(unit, { overall: 0.2 })).rates.overall, { text: signedRate(0.2, unit), empty: false });
@@ -441,6 +477,45 @@ test("forecastView labels the three rates, signed toward the goal, and marks the
   // A start date in another year carries the year.
   const older = { ...LOSE, startDate: "2025-11-20" };
   assert.equal(forecastView(forecastOf("kg", { goal: older })).overallName, "Since " + prettyDate("2025-11-20", "full"));
+});
+
+test("forecastView says a slow change since the start is too small to forecast from, not that there's none", () => {
+  // The rate passed as 0 stands for one that shows as 0.0 while the average,
+  // as shown, has moved. A gain goal's slow gain, and a slow change away from
+  // the goal, read the same.
+  for (const unit of UNITS) {
+    const per = unit === "kg" ? "kg" : "lb";
+    const slow = "Your 10-day average has moved less than 0.1 " + per + " a week since " + short(LOSE.startDate) + ", so there’s no date to forecast.";
+    const still = "Your 10-day average hasn’t changed since " + short(LOSE.startDate) + ", so there’s no date to forecast.";
+    for (const [goal, average] of [[LOSE, 79.4], [LOSE, 80.6], [GAIN, 80.6], [GAIN, 79.4]]) {
+      const view = forecastView(forecastOf(unit, { goal, average, source: "overall", overall: 0 }));
+      assert.deepEqual(view.rates.overall, { text: "Under 0.1 " + per + "/wk", empty: true }, unit + " " + average);
+      assert.deepEqual(view.lead, { text: slow }, unit + " " + average);
+      assert.ok(!/No change|hasn’t changed/.test(view.rates.overall.text + view.lead.text));
+    }
+    // An average that, as shown, is still the start weight hasn't changed,
+    // though it isn't exactly the start weight.
+    for (const average of [80, 80.01, 80.02]) {
+      assert.equal(toTenths(average, unit), toTenths(LOSE.startWeight, unit));
+      const view = forecastView(forecastOf(unit, { average, source: "overall", overall: 0 }));
+      assert.deepEqual(view.rates.overall, { text: "No change", empty: true }, unit + " " + average);
+      assert.deepEqual(view.lead, { text: still }, unit + " " + average);
+    }
+    // From overallRate itself: 0.15 kg in the 61 days from Oct 1 to the last
+    // weigh-in today is about 0.02 kg (0.04 lb) a week, which shows as 0.0,
+    // while the average shows 0.1 kg (0.4 lb) off the start.
+    for (const [goal, average] of [[LOSE, 79.85], [GAIN, 80.15]]) {
+      const overall = overallRate(goal, average, TODAY, unit);
+      assert.equal(overall, 0, unit + " " + average);
+      assert.notEqual(toTenths(average, unit), toTenths(goal.startWeight, unit));
+      const view = forecastView(forecastOf(unit, { goal, average, source: "overall", overall }));
+      assert.deepEqual(view.rates.overall, { text: "Under 0.1 " + per + "/wk", empty: true }, unit + " " + average);
+      assert.deepEqual(view.lead, { text: slow }, unit + " " + average);
+    }
+    // One tenth of the unit off the start, as shown, is a change.
+    const tenthOff = forecastView(forecastOf(unit, { average: fromTenths(toTenths(80, unit) - 1, unit), source: "overall", overall: 0 }));
+    assert.deepEqual(tenthOff.lead, { text: slow });
+  }
 });
 
 test("forecastView offers to add a target rate when the goal has none", () => {
@@ -471,16 +546,47 @@ test("forecastView says why the weekly trend gives no date", () => {
 
 test("forecastView says why the rate since the start gives no date", () => {
   for (const unit of UNITS) {
-    const early = forecastView(forecastOf(unit, { source: "overall" }));
-    assert.deepEqual(early.lead, { text: "Your rate since you started shows from " + short(shiftDays(LOSE.startDate, OVERALL_MIN_DAYS)) + "." });
-    assert.deepEqual(forecastView(forecastOf(unit, { source: "overall", overall: 0 })).lead,
+    // A goal started 6 days ago, with the last weigh-in today.
+    const recent = { ...LOSE, startDate: shiftDays(TODAY, -6) };
+    const early = forecastView(forecastOf(unit, { goal: recent, source: "overall" }));
+    assert.deepEqual(early.lead, { text: "Your rate since you started shows from " + short(shiftDays(recent.startDate, OVERALL_MIN_DAYS)) + "." });
+    assert.deepEqual(forecastView(forecastOf(unit, { average: 80, source: "overall", overall: 0 })).lead,
       { text: "Your 10-day average hasn’t changed since " + short(LOSE.startDate) + ", so there’s no date to forecast." });
     assert.deepEqual(forecastView(forecastOf(unit, { source: "overall", overall: 0.2 })).lead,
       { text: "Your 10-day average is higher than when you started, away from your goal, so there’s no date to forecast." });
     assert.deepEqual(forecastView(forecastOf(unit, { goal: GAIN, average: 83.6, source: "overall", overall: -0.2 })).lead,
       { text: "Your 10-day average is lower than when you started, away from your goal, so there’s no date to forecast." });
   }
-  assert.deepEqual(forecastView(forecastOf("kg", { source: "overall" })).lead, { text: "Your rate since you started shows from Oct 15." });
+  assert.deepEqual(forecastView(forecastOf("kg", { goal: { ...LOSE, startDate: "2026-11-25" }, source: "overall" })).lead, { text: "Your rate since you started shows from Dec 9." });
+});
+
+test("forecastView never names a day that has come as when the rate since the start shows", () => {
+  // The 14 days run to the last weigh-in, so after a break the day they end
+  // can be today or past, and the rate then shows after the next weigh-in.
+  const after = { text: "Your rate since you started shows after your next weigh-in." };
+  for (const unit of UNITS) {
+    for (const days of [1, 5, 13]) {
+      // Started `days` before today, with the last weigh-in today.
+      const goal = { ...LOSE, startDate: shiftDays(TODAY, -days) };
+      const from = shiftDays(goal.startDate, OVERALL_MIN_DAYS);
+      assert.ok(from > TODAY);
+      assert.deepEqual(forecastView(forecastOf(unit, { goal, source: "overall" })).lead, { text: "Your rate since you started shows from " + short(from) + "." });
+    }
+    for (const days of [14, 15, 20]) {
+      // Started `days` before today, with the last weigh-in under 14 days
+      // after the start: the day has come with no weigh-in since.
+      const goal = { ...LOSE, startDate: shiftDays(TODAY, -days) };
+      const lastDate = shiftDays(goal.startDate, OVERALL_MIN_DAYS - 1);
+      const view = forecastView(forecastOf(unit, { goal, source: "overall", lastDate }));
+      assert.deepEqual(view.lead, after, unit + " " + days);
+      assert.equal(view.rates.overall.text, "Not yet");
+    }
+    // Without an average there's no forecast at all, so no day is named.
+    for (const startDate of [shiftDays(TODAY, -20), shiftDays(TODAY, -3)]) {
+      const goal = { ...LOSE, startDate };
+      assert.deepEqual(forecastView(forecastOf(unit, { goal, progress: goalProgress(goal, null, unit), source: "overall", overall: null })), { open: false });
+    }
+  }
 });
 
 // What forecastView should say for a forecast from `perWeek`, worked out with forecastGoal.

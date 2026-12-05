@@ -5,7 +5,7 @@ import test from "node:test";
 import { exportJson, weighInsCsv } from "../dist/export.mjs";
 import {
   ImportError, appleHealthScanner, csvDelimiter, dateOrderOf, findColumns, guessUnit, importParts, parseCsv, previewImport,
-  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, overlapWarning, pastGoalImport, pastGoalRestore, resolveImport, restoreChanges,
+  legacyCodePage, readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, overlapWarning, pastGoalImport, pastGoalRestore, resolveImport, restoreChanges,
   waistImportParts, waistRestore
 } from "../dist/importers.mjs";
 import { KG_PER_LB, applyOps, normalizeState, roundWeight, saveWeight } from "../dist/model.mjs";
@@ -113,6 +113,44 @@ test("a file whose dates read both ways asks instead of guessing, then reads the
   assert.equal(resolve(readCsv("Date,Weight\n2026-02-30,84.5\n")).rejected[0].reason, "Date not recognized");
 });
 
+test("dates written as three two-digit numbers can be year first, and the reading whose dates sit closest wins", () => {
+  const dated = (lines, options) => {
+    const result = resolve(readCsv("Date,Weight\n" + lines.join("\n") + "\n"), options);
+    return { asked: result.ask.dateOrder?.text ?? null, ready: result.ready, dates: result.rows.map(row => row.date) };
+  };
+  const daily = dates => dates.map(date => date + ",84.5");
+  // yy-MM-dd, as some Japanese, Chinese, Korean and Swedish settings and many scales write it, with any separator and a time.
+  for (const dates of [["26-01-05", "26-01-06", "26-01-07"], ["26/01/05", "26/01/06", "26/01/07"], ["26.01.05 07:30", "26.01.06 07:31", "26.01.07 07:29"]]) {
+    assert.deepEqual(dated(daily(dates)), { asked: null, ready: true, dates: ["2026-01-05", "2026-01-06", "2026-01-07"] }, dates[0]);
+  }
+  // Day first, which would have asked, is settled the same way.
+  assert.deepEqual(dated(daily(["05-01-26", "06-01-26", "07-01-26"])), { asked: null, ready: true, dates: ["2026-01-05", "2026-01-06", "2026-01-07"] });
+  const days = [5, 6, 7, 8, 9].map(day => "2025-11-0" + day);
+  assert.deepEqual(dated(daily(["25/11/05", "25/11/06", "25/11/07", "25/11/08", "25/11/09"])), { asked: null, ready: true, dates: days });
+  assert.deepEqual(dated(daily(["11/05/25", "11/06/25", "11/07/25", "11/08/25", "11/09/25"])), { asked: null, ready: true, dates: days }, "month first");
+  // A reading that puts a date after today isn't weighed: 26-12-01 isn't December 1st this year.
+  assert.deepEqual(dated(daily(["26-12-01", "26-12-02"])).dates, ["2001-12-26", "2002-12-26"]);
+  assert.deepEqual(dated(daily(["26-11-20", "26-11-23"])).dates, ["2026-11-20", "2026-11-23"]);
+  // A tie keeps reading the year last: one date asks as before, and is read as answered.
+  assert.deepEqual(dated(["05-06-07,84.5"]), { asked: "Is 05-06-07 the 5th of June or May 6th?", ready: false, dates: [] });
+  assert.deepEqual(dated(["05-06-07,84.5"], { dateOrder: "day-first" }).dates, ["2007-06-05"]);
+  assert.deepEqual(dated(["05-06-07,84.5"], { dateOrder: "month-first" }).dates, ["2007-05-06"]);
+  assert.deepEqual(dated(daily(["01/01/01", "02/02/02"])), { asked: null, ready: true, dates: ["2001-01-01", "2002-02-02"] }, "every reading the same");
+  // Four-digit years keep their reading, and the short dates are weighed among themselves.
+  assert.deepEqual(dated(daily(["2026-01-03", "26-01-05", "26-01-06"])).dates, ["2026-01-03", "2026-01-05", "2026-01-06"]);
+  assert.deepEqual(dated(daily(["03/01/2026", "26-01-05", "26-01-06"])).dates, ["2005-01-26", "2006-01-26", "2026-01-03"], "a year written last in full says the file writes it last");
+  assert.deepEqual(dated(daily(["26-01-05", "6-01-06"])).dates, ["2005-01-26", "2006-01-06"], "a one-digit first number isn't a year");
+  // One date that isn't real read year first (February 30th) rules that reading out.
+  assert.deepEqual(dated(daily(["26-01-05", "26-01-06", "26-01-07", "26-02-30"])).dates, ["1930-02-26", "2005-01-26", "2006-01-26", "2007-01-26"]);
+  // When no reading leaves every date real and no later than today, the dates are read as before.
+  const result = resolve(readCsv("Date,Weight\n26-01-05,84.5\n31-04-31,84.2\n"));
+  assert.deepEqual(result.rows.map(row => row.date), ["2005-01-26"]);
+  assert.deepEqual(result.rejected.map(row => [row.date, row.reason]), [["31-04-31", "Date not recognized"]]);
+  // More rows than a function takes arguments: the span is counted as it goes.
+  const many = resolve(readCsv("Date,Weight (kg)\n" + Array.from({ length: 150_000 }, (_, index) => "26-01-0" + (5 + index % 3) + ",84.5").join("\n")));
+  assert.deepEqual(many.rows.map(row => row.date), ["2026-01-05", "2026-01-06", "2026-01-07"]);
+});
+
 test("a time with an offset keeps the date written with it, and a time in UTC moves to the device's time zone", () => {
   const file = readCsv("Date,Weight (kg)\n2026-01-05 23:30:00 -0800,84.5\n2026-01-06T22:30:00Z,84.3\n");
   assert.deepEqual(resolve(file, { timeZone: "Asia/Tokyo" }).rows.map(row => row.date), ["2026-01-05", "2026-01-07"]);
@@ -198,6 +236,81 @@ test("a day with several readings keeps its earliest, by time or else by the fil
   const newest = resolve(readCsv("Date,Weight (kg)\n2026-01-06,84.4\n2026-01-05,85.0\n2026-01-05,84.5\n"));
   assert.deepEqual(rowsOf(newest), [["2026-01-05", 84.5, null], ["2026-01-06", 84.4, null]]);
   assert.deepEqual(newest.warnings, ["1 date has more than one weigh-in. Baseline keeps the earliest of each day and leaves out the other one."]);
+});
+
+test("in a comma file, a quoted weight with a decimal comma reads as a spreadsheet wrote it, and \"1,234\" still doesn't", () => {
+  // Google Sheets and LibreOffice in a European language write the comma's cell in quotes.
+  const sheets = resolve(readCsv('Date,Weight (kg)\n2026-01-05,"84,5"\n2026-01-06,"84,2"\n'));
+  assert.deepEqual(rowsOf(sheets), [["2026-01-05", 84.5, null], ["2026-01-06", 84.2, null]]);
+  assert.deepEqual(sheets.rejected, []);
+  assert.deepEqual(rowsOf(resolve(readCsv('Date,Weight\n2026-01-05,"84,55 kg"\n2026-01-06,"13 st 2,5"\n'))), [["2026-01-05", 84.55, null], ["2026-01-06", lb(13 * 14 + 2.5), null]]);
+  // A comma followed by three digits is a thousands separator, not a decimal comma.
+  const thousands = resolve(readCsv('Date,Weight (kg)\n2026-01-05,"1,234"\n2026-01-06,84.5\n'));
+  assert.deepEqual(thousands.rejected.map(row => [row.place, row.weight, row.reason]), [["Row 2", "1,234", "Weight not recognized"]]);
+  assert.deepEqual(rowsOf(thousands), [["2026-01-06", 84.5, null]]);
+  // Unquoted, the comma splits the row as before, so 84,5 is 84 with a stray field.
+  assert.deepEqual(rowsOf(resolve(readCsv("Date,Weight (kg)\n2026-01-05,84,5\n"))), [["2026-01-05", 84, null]]);
+  // Semicolon and tab files read any decimal comma, as before.
+  assert.deepEqual(rowsOf(resolve(readCsv("Date;Weight (kg)\n2026-01-05;84,5\n2026-01-06;\"1,234\"\n"))), [["2026-01-05", 84.5, null], ["2026-01-06", 1.23, null]]);
+  assert.deepEqual(rowsOf(resolve(readCsv("Date\tWeight (kg)\n2026-01-05\t84,25\n"))), [["2026-01-05", 84.25, null]]);
+});
+
+test("a comma file chosen with a semicolon file keeps its own rule for decimal commas", async () => {
+  const files = [new File(['Date,Weight (kg)\n2026-01-05,"1,234"\n2026-01-06,"84,5"\n'], "a.csv"), new File(["Date;Weight (kg)\n2026-01-07;84,5\n2026-01-08;\"1,234\"\n"], "b.csv")];
+  const result = resolve(await readImportFiles(files));
+  assert.deepEqual(result.rejected.map(row => [row.place, row.reason]), [["a.csv, row 2", "Weight not recognized"]]);
+  assert.deepEqual(rowsOf(result), [["2026-01-06", 84.5, null], ["2026-01-07", 84.5, null], ["2026-01-08", 1.23, null]]);
+});
+
+test("rows with only empty fields, as Excel writes at the end of a file, are left out, and rows keep the file's numbers", () => {
+  const result = resolve(readCsv("Date,Weight (kg)\r\n2026-01-05,84.5\r\n,\r\n,\r\n"));
+  assert.deepEqual(rowsOf(result), [["2026-01-05", 84.5, null]]);
+  assert.deepEqual(result.rejected, []);
+  const records = parseCsv('a,b\n , \n"",""\n1,\n;\n', ",");
+  assert.deepEqual(records.map(record => [...record]), [["a", "b"], ["1", ""], [";"]]);
+  assert.deepEqual(records.map(record => record.line), [1, 4, 5], "the line each record starts on, empty ones counted");
+  // A row with a date and no weight still says so, under its own row number.
+  const missing = resolve(readCsv("Date,Weight (kg)\n,\n2026-01-05,\n2026-01-06,84.5\n"));
+  assert.deepEqual(missing.rejected.map(row => [row.place, row.reason]), [["Row 3", "No weight"]]);
+});
+
+test("with several files, each file's own order says which of a day's readings came first, whatever order they're chosen in", async () => {
+  const csv = (name, text) => new File([text], name);
+  const january = () => csv("jan.csv", "Date,Weight (kg)\n2026-01-30,85.2\n2026-01-31,85.0\n2026-02-01,84.9\n");
+  const february = () => csv("feb.csv", "Date,Weight (kg)\n2026-02-01,86.0\n2026-02-02,84.7\n2026-02-03,84.6\n");
+  for (const files of [[january(), february()], [february(), january()]]) {
+    const result = resolve(await readImportFiles(files));
+    assert.deepEqual(rowsOf(result).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84.9, null], files.map(file => file.name).join(" + "));
+    assert.equal(result.collapsed, 1);
+  }
+  // Newest first, each file is read from its end, and the earlier file still comes first.
+  const janNewest = () => csv("jan.csv", "Date,Weight (kg)\n2026-02-01,84.9\n2026-01-31,85.0\n2026-01-30,85.2\n");
+  const febNewest = () => csv("feb.csv", "Date,Weight (kg)\n2026-02-03,84.6\n2026-02-02,84.7\n2026-02-01,86.0\n");
+  for (const files of [[janNewest(), febNewest()], [febNewest(), janNewest()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84.9, null], files.map(file => file.name).join(" + "));
+  }
+  // A file listed newest first next to one listed oldest first: each keeps its own order.
+  const sameDay = () => csv("b.csv", "Date,Weight (kg)\n2026-02-05,84.1\n2026-02-04,84.3\n2026-02-04,84.2\n");
+  for (const files of [[january(), sameDay()], [sameDay(), january()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-04"), ["2026-02-04", 84.2, null]);
+  }
+  // Files with the same dates go by name, and only the same name falls back to the order chosen.
+  const named = (name, weight) => csv(name, "Date,Weight (kg)\n2026-03-01," + weight + "\n");
+  for (const files of [[named("a.csv", 80), named("b.csv", 90)], [named("b.csv", 90), named("a.csv", 80)]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))), [["2026-03-01", 80, null]]);
+  }
+  // Two files that start on the same day: the one that ends earlier comes first.
+  const short = () => csv("z.csv", "Date,Weight (kg)\n2026-03-01,80\n");
+  const long = () => csv("a.csv", "Date,Weight (kg)\n2026-03-01,90\n2026-03-02,89\n");
+  for (const files of [[short(), long()], [long(), short()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files)))[0], ["2026-03-01", 80, null]);
+  }
+  // Readings with times are still compared by their times.
+  const morning = () => csv("m.csv", "Date,Time,Weight (kg)\n2026-02-01,07:00,84.0\n");
+  const evening = () => csv("e.csv", "Date,Time,Weight (kg)\n2026-01-31,08:00,85.0\n2026-02-01,21:00,85.5\n");
+  for (const files of [[morning(), evening()], [evening(), morning()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84, null]);
+  }
 });
 
 test("notes are cleaned and cut to 100 characters, and the preview says so", () => {
@@ -753,6 +866,50 @@ test("files Baseline can't read say what to do instead", async () => {
     "These files come from different apps. Choose files from one app at a time.");
 });
 
+const utf16 = (text, bigEndian = false) => new Uint8Array([bigEndian ? [0xfe, 0xff] : [0xff, 0xfe], ...[...text].map(char => {
+  const code = char.charCodeAt(0);
+  return bigEndian ? [code >> 8, code & 255] : [code & 255, code >> 8];
+})].flat());
+
+test("Excel's Unicode Text, UTF-16 with a BOM and tab separated, reads like any CSV", async () => {
+  const text = "Date\tWeight (kg)\tNote\n2026-01-05\t84,5\tşeker\n2026-01-06\t84,2\t\n";
+  for (const bigEndian of [false, true]) {
+    const file = await readImportFiles([new File([utf16(text, bigEndian)], "weights.txt")]);
+    assert.deepEqual(file.warnings, [], bigEndian ? "big endian" : "little endian");
+    assert.deepEqual(rowsOf(resolve(file)), [["2026-01-05", 84.5, "şeker"], ["2026-01-06", 84.2, null]], bigEndian ? "big endian" : "little endian");
+  }
+});
+
+test("a CSV that isn't UTF-8 is read in the code page Excel uses for the browser's language, with a warning", async () => {
+  const bytes = new Uint8Array([...new TextEncoder().encode("Date,Weight (kg),Note\n2026-01-05,84.5,"), 0xfe, 0x65, 0x6b, 0x65, 0x72, 0x0a]);
+  const turkish = await readImportFiles([new File([bytes], "weights.csv")], { language: "tr-TR" });
+  assert.deepEqual(rowsOf(resolve(turkish)), [["2026-01-05", 84.5, "şeker"]]);
+  assert.deepEqual(turkish.warnings, ["This file isn’t saved as UTF-8, so its notes were read as Windows-1254 (Turkish). Check them in the preview before importing."]);
+  const english = await readImportFile(new File([bytes], "weights.csv"), { language: "en-US" });
+  assert.equal(english.readings[0].note, "þeker");
+  assert.deepEqual(english.warnings, ["This file isn’t saved as UTF-8, so its notes were read as Windows-1252 (Western European). Check them in the preview before importing."]);
+  // Each language's code page.
+  const languages = ["tr", "ru-RU", "uk", "bg", "sr", "sr-Cyrl-RS", "sr-Latn-RS", "pl", "cs", "sk", "hu", "hr", "sl", "ro-RO", "el", "de-DE", "en", "trv", ""];
+  assert.deepEqual(Object.fromEntries(languages.map(language => [language, legacyCodePage(language).encoding])), {
+    tr: "windows-1254", "ru-RU": "windows-1251", uk: "windows-1251", bg: "windows-1251", sr: "windows-1251", "sr-Cyrl-RS": "windows-1251", "sr-Latn-RS": "windows-1250",
+    pl: "windows-1250", cs: "windows-1250", sk: "windows-1250", hu: "windows-1250", hr: "windows-1250", sl: "windows-1250", "ro-RO": "windows-1250",
+    el: "windows-1253", "de-DE": "windows-1252", en: "windows-1252", trv: "windows-1252", "": "windows-1252"
+  });
+});
+
+test("a UTF-8 CSV, with or without a BOM, reads as it always has, and a binary file is still refused", async () => {
+  const text = "Date,Weight (kg),Note\n2026-01-05,84.5,şeker 🍬\n";
+  for (const parts of [[text], [new Uint8Array([0xef, 0xbb, 0xbf]), text]]) {
+    const file = await readImportFile(new File(parts, "weights.csv"), { language: "tr" });
+    assert.deepEqual(file.warnings, []);
+    assert.equal(file.readings[0].note, "şeker 🍬");
+  }
+  const refused = { message: "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export." };
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  await assert.rejects(readImportFile(new File([png], "photo.csv"), { language: "tr" }), refused);
+  await assert.rejects(readImportFile(new File([utf16("Date\tWeight\n2026-01-05\t\u0000\n")], "odd.txt")), refused);
+});
+
 test("Fitbit's monthly files import together, with the dates' order and the unit worked out", async () => {
   const file = await readImportFiles([await fileOf("fitbit-weight-2026-01-01.json"), await fileOf("fitbit-weight-2026-02-01.json")]);
   assert.equal(file.source, "fitbit");
@@ -765,6 +922,74 @@ test("Fitbit's monthly files import together, with the dates' order and the unit
   assert.deepEqual(rowsOf(resolve(file, { unit: "kg" }))[0], ["2026-01-05", 185.2, null]);
   // An empty month is still Fitbit's.
   assert.equal(readJson("[]", "weight-2026-03-01.json").source, "fitbit");
+});
+
+// A Fitbit weight file as Takeout writes one, from the fields that differ.
+const fitbitJson = items => JSON.stringify(items.map((item, index) => ({ logId: 1767600000000 + index, weight: 185.2, bmi: 27.33, time: "07:30:00", source: "API", ...item })));
+
+test("Fitbit's weigh-ins without a weight are turned down, and a weight written as text, an ISO date and extra fields still read", () => {
+  const file = readJson(fitbitJson([
+    { date: "01/05/26", weight: null }, { date: "01/06/26", weight: undefined }, { date: "01/14/26", weight: "184.2" }, { date: "2026-01-15", weight: 183.6, fat: 22.4 }
+  ]), "weight-2026-01-01.json");
+  const result = resolve(file, { unit: "lb" });
+  assert.deepEqual(result.rejected, [
+    { place: "Weigh-in 1", date: "01/05/26 07:30:00", weight: "", reason: "No weight" },
+    { place: "Weigh-in 2", date: "01/06/26 07:30:00", weight: "", reason: "No weight" }
+  ]);
+  assert.deepEqual(rowsOf(result), [["2026-01-14", lb(184.2), null], ["2026-01-15", lb(183.6), null]]);
+  assert.equal(result.ask.dateOrder, null, "01/14/26 settles it");
+});
+
+test("Fitbit's weigh-ins on one day keep the earliest by time, and files across a year end import in order", () => {
+  const day = resolve(readJson(fitbitJson([
+    { date: "01/15/26", time: "21:05:00", weight: 186.1 }, { date: "01/15/26", time: "06:50:00", weight: 184.4 }, { date: "01/16/26", weight: 184.2 }
+  ]), "weight-2026-01-01.json"), { unit: "lb" });
+  assert.deepEqual(rowsOf(day), [["2026-01-15", lb(184.4), null], ["2026-01-16", lb(184.2), null]], "06:50 comes first, though it's listed second");
+  assert.equal(day.collapsed, 1);
+  assert.deepEqual(day.warnings, ["1 date has more than one weigh-in. Baseline keeps the earliest of each day and leaves out the other one."]);
+  // December's last weigh-in and January's first sit a month apart read month first, so nothing is asked.
+  const yearEnd = resolve(readJson(fitbitJson([{ date: "12/01/25", weight: 186 }, { date: "01/02/26", weight: 185 }]), "export.json"), { unit: "lb" });
+  assert.equal(yearEnd.ask.dateOrder, null);
+  assert.deepEqual(rowsOf(yearEnd), [["2025-12-01", lb(186), null], ["2026-01-02", lb(185), null]]);
+});
+
+test("a Fitbit file's name settles a date that reads two ways, but never one the dates settle themselves", async () => {
+  const lone = [{ date: "03/04/26", weight: 180 }];
+  const named = resolve(readJson(fitbitJson(lone), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(named.ask.dateOrder, null, "March's file holds March 4th");
+  assert.deepEqual(rowsOf(named), [["2026-03-04", lb(180), null]]);
+  // Written day first, March's file still says which number is the month.
+  assert.deepEqual(rowsOf(resolve(readJson(fitbitJson([{ date: "04/03/26", weight: 180 }]), "Weight-2026-03-01.JSON"), { unit: "lb" })), [["2026-03-04", lb(180), null]]);
+  // Without the name, Baseline asks, as it always has.
+  const unnamed = resolve(readJson(fitbitJson(lone), "export.json"), { unit: "lb" });
+  assert.equal(unnamed.ask.dateOrder.text, "Is 03/04/26 the 3rd of April or March 4th?");
+  assert.equal(unnamed.ready, false);
+  // A day over 12 settles the order itself, so the name gives way: 03/04/26 is the 3rd of April here.
+  const settled = resolve(readJson(fitbitJson([...lone, { date: "20/04/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(settled.ask.dateOrder, null);
+  assert.deepEqual(settled.rows.map(row => row.date), ["2026-04-03", "2026-04-20"]);
+  const longYears = resolve(readJson(fitbitJson([{ date: "03/04/2026", weight: 180 }, { date: "20/04/2026", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(longYears.ask.dateOrder, null);
+  assert.deepEqual(longYears.rows.map(row => row.date), ["2026-04-03", "2026-04-20"]);
+  // A date the name doesn't settle, as neither of its numbers is March, still asks, about that date.
+  const unsettled = resolve(readJson(fitbitJson([...lone, { date: "05/06/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(unsettled.ask.dateOrder.text, "Is 05/06/26 the 5th of June or May 6th?");
+  // A name that would put a date after today settles nothing, so 12/03/26 in December's file is asked about, never read as March 26th, 2012.
+  const december = resolve(readJson(fitbitJson([{ date: "12/03/26", weight: 180 }]), "weight-2026-12-01.json"), { unit: "lb" });
+  assert.equal(december.ask.dateOrder.text, "Is 12/03/26 the 12th of March or December 3rd?");
+  assert.equal(december.ready, false);
+  // Dates the name reads in both orders settle nothing either.
+  const both = resolve(readJson(fitbitJson([...lone, { date: "04/03/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(both.ask.dateOrder.text, "Is 03/04/26 the 3rd of April or March 4th?");
+  // Short dates that sit closest year first stay year first, whatever the name's month.
+  const yearFirst = resolve(readJson(fitbitJson([{ date: "03/04/05", weight: 180 }, { date: "03/04/06", weight: 181 }]), "weight-2003-04-01.json"), { unit: "lb" });
+  assert.deepEqual(yearFirst.rows.map(row => row.date), ["2003-04-05", "2003-04-06"]);
+  // Each of several files is settled by its own name.
+  const files = resolve(await readImportFiles([
+    new File([fitbitJson([{ date: "04/05/26", weight: 179 }])], "weight-2026-04-01.json"), new File([fitbitJson(lone)], "weight-2026-03-01.json")
+  ]), { unit: "lb" });
+  assert.equal(files.ask.dateOrder, null);
+  assert.deepEqual(files.rows.map(row => row.date), ["2026-03-04", "2026-04-05"]);
 });
 
 // TrendWeight's columns come from apps/web/src/lib/download/csv-export.ts in
@@ -795,6 +1020,58 @@ test("Libra's CSV takes its unit from its #Units line, its notes from its log co
   assert.equal(result.collapsed, 1);
   // In Tokyo the same readings fall a day later, and 00:41 is that day's earliest.
   assert.deepEqual(rowsOf(resolve(file, { timeZone: "Asia/Tokyo" })), [["2026-01-06", lb(185.2), null], ["2026-01-07", lb(184.8), "after travel"]]);
+});
+
+const TRENDWEIGHT_COMPUTED_HEADER = "Date,Actual Weight,Weight Is Interpolated,Trend Weight,Actual Fat %,Fat Is Interpolated,Trend Fat %\n";
+const TRENDWEIGHT_READINGS_HEADER = "Date,Time,Weight,Body Fat %\n";
+
+test("TrendWeight's computed download turns down a weigh-in day without a weight", () => {
+  const result = resolve(readCsv(TRENDWEIGHT_COMPUTED_HEADER + "2026-01-05,84.0,No,84.0,,No,\n2026-01-06,,No,83.9,,No,\n2026-01-07,83.6,Yes,83.8,,No,\n2026-01-08,83.4,No,83.7,,No,\n"));
+  assert.equal(result.source, "trendweight");
+  assert.deepEqual(result.rejected, [{ place: "Row 3", date: "2026-01-06", weight: "", reason: "No weight" }]);
+  assert.deepEqual(rowsOf(result), [["2026-01-05", 84, null], ["2026-01-08", 83.4, null]]);
+  assert.deepEqual(result.warnings, ["1 day TrendWeight filled in between weigh-ins is left out."]);
+});
+
+test("TrendWeight's readings download with US dates and 12-hour times asks the dates' order and keeps each day's earliest time", () => {
+  const file = readCsv(TRENDWEIGHT_READINGS_HEADER + "1/5/2026,9:15 PM,85.1,\n1/5/2026,7:00 AM,84.0,22.1\n1/6/2026,6:45 AM,83.8,\n");
+  assert.equal(file.source, "trendweight");
+  const asked = resolve(file);
+  assert.equal(asked.ask.dateOrder.text, "Is 1/5/2026 the 1st of May or January 5th?");
+  assert.deepEqual(asked.rows, []);
+  const answered = resolve(file, { dateOrder: "month-first", unit: "kg" });
+  assert.deepEqual(rowsOf(answered), [["2026-01-05", 84, null], ["2026-01-06", 83.8, null]], "7:00 AM comes before 9:15 PM, though it's listed second");
+  assert.equal(answered.collapsed, 1);
+  // Only all four columns are TrendWeight's: a Date, Time and Weight file is any CSV.
+  assert.equal(readCsv("Date,Time,Weight\n2026-01-05,07:00,84.0\n").source, "csv");
+  assert.equal(readCsv("Date,Weight,Body Fat %\n2026-01-05,84.0,22.1\n").source, "csv");
+});
+
+const LIBRA_HEADER = "#date;weight;weight trend;body fat;body fat trend;muscle mass;muscle mass trend;log";
+
+test("Libra's CSV in kg reads decimal commas, quoted notes with a semicolon, and turns down a note without a weight", () => {
+  const file = readCsv(["#Version: 6", "#Units: kg", "", LIBRA_HEADER,
+    "2026-01-05T15:30:00.000Z;84,2;84,2;;;;;",
+    "2026-01-06T15:30:00.000Z;;84,2;;;;;skipped",
+    '2026-01-07T15:30:00.000Z;83,9;84,1;;;;;"dinner; late"'].join("\n") + "\n");
+  assert.equal(file.source, "libra");
+  const result = resolve(file);
+  assert.deepEqual(result.ask, { dateOrder: null, unit: null });
+  assert.deepEqual(rowsOf(result), [["2026-01-05", 84.2, null], ["2026-01-07", 83.9, "dinner; late"]]);
+  assert.deepEqual(result.rejected, [{ place: "Row 6", date: "2026-01-06T15:30:00.000Z", weight: "", reason: "No weight" }]);
+});
+
+test("Libra's CSV without a #Units line asks the unit, an older header without muscle mass still has its log, and CRLF lines read", () => {
+  const older = readCsv("#Version: 5\n\n#date;weight;weight trend;body fat;body fat trend;log\n2026-01-05T15:30:00.000Z;84.2;84.2;;;new scale\n");
+  assert.equal(older.source, "libra");
+  const result = resolve(older);
+  assert.deepEqual(result.ask.unit, { guess: "kg", answer: null });
+  assert.deepEqual(rowsOf(result), [["2026-01-05", 84.2, "new scale"]]);
+  const crlf = readCsv(["#Version: 6", "#Units: lbs", "", LIBRA_HEADER, "2026-01-05T15:30:00.000Z;185.2;185.2;;;;;after run", ""].join("\r\n"));
+  assert.equal(crlf.source, "libra");
+  const pounds = resolve(crlf);
+  assert.equal(pounds.ask.unit, null, "#Units: lbs names it");
+  assert.deepEqual(rowsOf(pounds), [["2026-01-05", lb(185.2), "after run"]]);
 });
 
 test("the preview sorts weigh-ins into new dates, the same weight, and a different weight the log keeps", () => {

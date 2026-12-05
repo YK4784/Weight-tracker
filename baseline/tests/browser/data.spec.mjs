@@ -224,6 +224,43 @@ test.describe("importing a file", () => {
   });
 });
 
+test.describe("importing a file Excel saved in another encoding", () => {
+  // The browser's language picks the code page for a file that isn't UTF-8.
+  test.use({ locale: "tr-TR" });
+  test.beforeEach(async ({ store }) => store.seed(USER_ID, { started: true, consent: { version: CONSENT_VERSION, at: "2026-11-24T09:00:00Z" }, units: { weight: "kg", height: "cm" }, entries: [] }));
+  const text = "Date\tWeight (kg)\tNote\n2026-01-05\t84,5\tşeker\n2026-01-06\t84,2\t\n";
+  // Excel's Unicode Text: UTF-16 little endian with a BOM, tab separated.
+  const unicodeText = { name: "weights.txt", mimeType: "text/plain", buffer: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]) };
+  // CSV (Comma delimited) on a Turkish Windows: Windows-1254, where ş is 0xFE.
+  const turkishCsv = { name: "weights.csv", mimeType: "text/csv", buffer: Buffer.concat([Buffer.from("Date,Weight (kg),Note\n2026-01-05,84.5,"), Buffer.from([0xfe, 0x65, 0x6b, 0x65, 0x72, 0x0a]), Buffer.from("2026-01-06,84.2,\n")]) };
+
+  for (const [file, warnings] of [
+    [unicodeText, []],
+    [turkishCsv, ["This file isn’t saved as UTF-8, so its notes were read as Windows-1254 (Turkish). Check them in the preview before importing."]]
+  ]) {
+    test(file.name + " is read in the import worker, with its note as written", async ({ page, changes, problems }) => {
+      await page.goto("/#settings");
+      await expect(page.locator("#settings-view")).toBeVisible();
+      const worker = page.waitForEvent("worker");
+      await page.locator("#import-file").setInputFiles(file);
+      expect(new URL((await worker).url()).pathname).toBe("/import-worker.mjs");
+      await expect(page.locator("#import-summary")).toBeVisible();
+      await expect(page.locator("#import-submit")).toBeEnabled();
+      expect(await numberIn(page.locator("#import-submit"))).toBe(2);
+      await expect(page.locator("#import-groups")).toContainText("şeker");
+      await expect(page.locator("#import-warnings li")).toHaveText(warnings);
+
+      await page.locator("#import-submit").click();
+      await expect.poll(() => ops(changes, "merge-import").length).toBe(1);
+      expect(ops(changes, "merge-import")[0].entries).toEqual([
+        { date: "2026-01-05", weight: 84.5, note: "şeker" },
+        { date: "2026-01-06", weight: 84.2 }
+      ]);
+      await expectClean(page, problems);
+    });
+  }
+});
+
 test.describe("a #log link", () => {
   const WEIGHT = 80.4;
   const NOTE = "after run";
@@ -525,7 +562,7 @@ test.describe("restoring the height and goal from Baseline's own export", () => 
     await expectClean(page, problems);
   });
 
-  test("a part the server turns down isn't reported as restored", async ({ page, store, changes, problems }) => {
+  test("a part the server turns down isn't reported as restored", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     await page.route("**/api/log", route => {
@@ -1105,7 +1142,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     expect(problems.errors).toEqual([]);
   });
 
-  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, changes, problems }) => {
+  test("undoing an import whose past goals failed closes its panel, so Try again can't start the batch again", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     await page.route("**/api/log", route => {
@@ -1125,7 +1162,7 @@ test.describe("restoring past goals from Baseline's own export", () => {
     expect(problems.errors).toEqual([]);
   });
 
-  test("past goals the server leaves out are counted in the result line", async ({ page, store, changes, problems }) => {
+  test("past goals the server leaves out are counted in the result line", async ({ page, store, problems }) => {
     store.seed(USER_ID, { started: true, consent, units });
     await choose(page);
     // As if the second past goal's ID were another account's: only the first reaches the store.

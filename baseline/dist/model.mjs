@@ -1084,7 +1084,8 @@ export function rateAsOf(entries, throughDate, unit = "kg") {
 // clear yet, which has no bold. Amounts are in kg, or in pounds for stones
 // too. The words say "Down" and "Up" rather than signs, so they read aloud.
 // - Moving: "Down about 0.3 kg a week" and " · likely 0.1 to 0.5", the likely
-//   range's sizes, which can't cross zero in this state.
+//   range's sizes, which can't cross zero in this state. When the near end
+//   shows as 0.0, " · likely up to 0.5", so no end reads as no change.
 // - Steady: "Steady" and " · within 0.1 kg a week either way", from the
 //   range's larger bound.
 // - Not clear yet: "Down about 0.2 kg a week · a few more weigh-ins will
@@ -1096,6 +1097,9 @@ export function weeklyTrendWords(rate, unit = "kg") {
   const way = (rate.perWeek < 0 ? "Down about " : "Up about ") + amount(rate.perWeek) + " a week";
   if (rate.state === "moving") {
     const [near, far] = [Math.abs(rate.low), Math.abs(rate.high)].sort((a, b) => a - b);
+    // A near end that shows as 0.0 would read as no change, which a moving
+    // trend's range leaves out, so the range then gives only its far end.
+    if (!toTenths(near, unit)) return { lead: way, rest: " · likely up to " + size(far) };
     return { lead: way, rest: " · likely " + size(near) + " to " + size(far) };
   }
   if (rate.state === "steady") return { lead: "Steady", rest: " · within " + amount(Math.max(-rate.low, rate.high)) + " a week either way" };
@@ -1398,7 +1402,10 @@ function periodReports(entries, today, unit, goals, { name, key, startOf, after,
   const shown = point => ({ date: point.asOf, average: point.average });
   const reports = [];
   const todayDay = dayOf(today);
-  let next = 0;
+  // `next` is the first weigh-in after the periods so far, and `recent` the
+  // first one in the last RATE_DAYS days up to the latest period's last
+  // weigh-in. Both only move forward, so the pass stays linear in the log.
+  let next = 0, recent = 0;
   for (let first = startOf(logged[0].date); first <= today; first = after(first)) {
     const firstDay = dayOf(first);
     const end = after(first);
@@ -1417,7 +1424,13 @@ function periodReports(entries, today, unit, goals, { name, key, startOf, after,
     report.start = shown(start);
     report.end = shown(last);
     if (start.asOf !== last.asOf) report.change = fromTenths(toTenths(last.average, unit) - toTenths(start.average, unit), unit);
-    if (withRate) report.rate = calculateRate(logged, last.asOf, unit);
+    if (withRate) {
+      // calculateRate only fits the weigh-ins of its RATE_DAYS days, so it gets
+      // just those, not the whole log: they all come before `next`.
+      const from = dateOf(dayOf(last.asOf) - RATE_DAYS + 1);
+      while (logged[recent].date < from) recent++;
+      report.rate = calculateRate(logged.slice(recent, next), last.asOf, unit);
+    }
     let low = weighIns[0];
     for (const entry of weighIns) if (entry.weight <= low.weight) low = entry;
     report.low = { date: low.date, weight: low.weight };

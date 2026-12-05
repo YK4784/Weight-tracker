@@ -113,6 +113,7 @@ Sign-in uses the development Clerk key in `baseline/dist/config.mjs`, which work
 | `npm test` | Node's test runner over `baseline/tests/*.test.mjs` and `server/tests/*.test.mjs`. It finds the files itself, so a new `*.test.mjs` in either folder runs without being listed anywhere. It covers the calculations, the goal's wording, the importers and downloads, the request layer and the outbox, the API's checks and consent, push encryption, the reminder schedule, the security headers, the server's log lines, and the page, manifest and service worker's file list. Without `TEST_DATABASE_URL`, it needs no database. |
 | `npm run test:browser` | Playwright in headless Chromium at desktop and phone sizes. A fake Clerk signs in, the real API runs over a log kept in memory, and the CSP is enforced, so no accounts, keys or database are needed. Run `npx playwright install chromium` once first. |
 | `npm run test:rls` | Row-level security against a real Postgres, as described below. |
+| `npm run lint` | ESLint's recommended rules over every script in the repo, with the globals of the place each file runs (see `eslint.config.mjs`). It catches an undefined name or an unused import on lines the tests don't reach. CI runs it as the Lint job. |
 | `npm run screenshots` | Not a test. It remakes `baseline/dist/screenshots/`, the install dialog's screenshots, from a synthetic log with a fixed seed. |
 
 The browser tests are in `baseline/tests/browser/`. Each file starts with a comment that says what it covers:

@@ -70,7 +70,6 @@ const GAPS_LOG = logOf(["2025-03-10", "2025-05-10", "2025-08-10", "2026-02-10", 
 
 // The numbers in a text, with their signs: ["−0.4"] from "−0.4kg/wk".
 const NUMBERS = /[−+]?\d+(?:\.\d+)?/g;
-const numbersIn = text => text.match(NUMBERS) ?? [];
 
 // The figures a weight shows: ["79.1"], or ["12", "6.4"] in stones.
 const figures = (kg, unit) => weightParts(kg, unit).map(([number]) => number);

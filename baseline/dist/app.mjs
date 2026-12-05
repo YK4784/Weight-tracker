@@ -1,6 +1,6 @@
-import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalsOf, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, maxGoalRate, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
+import { CM_PER_IN, CONSENT_VERSION, sourceName, sourcePhrase, GOAL_MILESTONES, GOAL_RATE_CAP, GOAL_STAY_DEFAULT_RANGE, KG_PER_LB, QUEUEABLE_OPS, RATE_MIN_ENTRIES, RATE_MIN_SPAN, SEXES, WINDOW_DAYS, applyOps, averageChanges, bmi, bodyFat, bodyFatChange, bodyFatHistory, calculateRate, changeTarget, calculateTrend, checkWeighIn, cleanNote, dayOf, defaultUnits, fastGoalRate, fastLossCaution, forecastReach, forecastTrend, formatAmount, formatRange, formatWaist, formatWeight, fromTenths, goalProgress, goalsOf, goalHasDirection, goalRateAllowed, goalRateLimit, goalStayRange, hasConsent, heightParts, installHintDue, inverseOf, localToday, logLinkWeight, logStatus, monthlyReports, normalizeGoal, normalizeState, oneDecimal, overallRate, parseLogLink, positive, prettyDate, rateAsOf, recentRange, roundHeight, roundWaist, roundWeight, shiftDate, spokenHeight, spokenWeight, toTenths, todayHeading, todayLabel, validDate, validWaist, waistParts, waistTenths, weeklyReports, weeklyTrendShown, weeklyTrendWords, weighInQuestion, weightParts, yearlyReports } from "./model.mjs";
 import { BodyFatChart, TrendChart, rangeStart, sparklineView, svg } from "./chart.mjs";
-import { claimLegacyLog, clearDeviceData, clearLogCache, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, lastUser, readLogCache, signOutWarning, storageKeyFor, takeLogLink, writeLogCache } from "./account.mjs";
+import { OUTBOX_PREFIX, claimLegacyLog, clearDeviceData, clearLogCache, clearOutbox, clearSignOutMark, discardWarning, dismissInstallHint, fastLossHiddenKeyFor, forgetLogLink, hasLegacyLog, installHintHidden, keepLogLink, keptNotice, lastUser, lostInPageNotice, markSignOut, readLogCache, signOutMarked, signOutWarning, storageKeyFor, takeLogLink, waitingChanges, writeLogCache } from "./account.mjs";
 import { csvFileName, exportJson, jsonFileName, weighInsCsv } from "./export.mjs";
 import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourFormat, hourLabel, icon, lengthMessage, noted, percent, signedPercent, unitNames, unitWords, zoneName } from "./words.mjs";
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
@@ -51,6 +51,11 @@ const SYNC_RETRY = 60_000;
 // Whether a deletion of the log or the account is on its way to the server.
 // Nothing else is sent or read meanwhile, so nothing lands after it.
 let deleting = false;
+// Whether this tab is ending the session on purpose, with Baseline's own Sign
+// out or by deleting the account, so the session end that follows keeps
+// nothing on this device (see showSignedOut). Other tabs learn of it from the
+// mark on this device (see markSignOut in account.mjs).
+let ownSignOut = false;
 let trend;
 let weeklyRate; // The weekly trend as of the last weigh-in (rateAsOf), or null.
 let progress; // goalProgress for today's average, which is as of the last weigh-in, or null without a goal.
@@ -64,7 +69,8 @@ let deletingWaist = null; // The date of the waist measurement waiting for the u
 let rateSource = null; // The rate the forecast uses. Null picks one from the goal.
 let startWeightFrom = "average"; // Where the goal dialog's start weight came from: "average", "saved" or "typed".
 let startingGoal = false; // Whether the goal dialog starts a new goal, keeping the one there is in the history.
-let range = "30";
+const FIRST_RANGE = "30"; // The chart's range as the page starts, which #ranges marks pressed.
+let range = FIRST_RANGE;
 // Whether the chart shows the trend forecast. It starts hidden on every visit,
 // until Show forecast is pressed.
 let trendForecast = false;
@@ -1432,6 +1438,44 @@ function showAuth(view) {
   $("account-bar").hidden = !account;
   $("main-nav").hidden = true;
   document.title = AUTH_TITLES[view] ?? "Baseline";
+  showKeptChanges();
+}
+
+// How many changes wait on this device for whoever signs in next, while
+// nobody is signed in here. Zero where storage is blocked.
+function keptChanges() {
+  if (account) return 0;
+  try { return waitingChanges(localStorage); } catch { return 0; }
+}
+
+// The notice over the sign-in form while changes from a session that ended
+// without Baseline's Sign out wait on this device (see showSignedOut). It
+// gives their count only, and follows other tabs as they send or discard them.
+function showKeptChanges() {
+  const text = $("auth").dataset.view === "sign-in" ? keptNotice(keptChanges()) : null;
+  $("kept-notice-text").textContent = text ?? "";
+  $("kept-notice").hidden = !text;
+  if (!text && $("discard-dialog").open) $("discard-dialog").close();
+}
+
+// Discard them asks first, with Cancel focused, then removes every outbox.
+function discardKept() {
+  const warning = discardWarning(keptChanges());
+  if (!warning) {
+    showKeptChanges();
+    return;
+  }
+  $("discard-warning").textContent = warning;
+  $("discard-dialog").showModal();
+  $("discard-dialog").querySelector(".button.secondary").focus();
+}
+
+function confirmDiscard() {
+  $("discard-dialog").close();
+  if (account) return;
+  try { clearOutbox(localStorage); } catch { /* Storage is blocked, so nothing was kept. */ }
+  showKeptChanges();
+  $("auth").focus();
 }
 
 function emailOf(user) {
@@ -1524,6 +1568,9 @@ function showCachedLog(cached) {
 async function openLog(user) {
   authNotice = null;
   if (account && account.id !== user.id) closeLog();
+  // Changes kept from another account's session go before this log loads, so
+  // they never reach it. The account's own are sent once it has loaded.
+  try { clearOutbox(localStorage, { except: user.id }); } catch { /* Storage is blocked, so nothing was kept. */ }
   const current = beginSession(user.id, emailOf(user), true);
   showAuth("log-loading");
   let result;
@@ -1584,11 +1631,13 @@ async function refreshLog() {
   showState();
 }
 
-// Closes the open log, on sign-out or when another account signs in. The copy
-// kept on this device goes too, with any changes that haven't synced, so a
-// shared device keeps no one's weights. `keepOutbox` keeps those changes when
-// nobody signed out and they exist nowhere else.
+// Closes the open log, on sign-out or when another account signs in. The page
+// is left as it started, and the copy kept on this device goes too, with any
+// changes that haven't synced, so a shared device keeps no one's weights.
+// `keepOutbox` keeps those changes when nobody signed out and they exist
+// nowhere else: the account's own, or every outbox when no log was open.
 function closeLog({ keepOutbox = false } = {}) {
+  const userId = account?.id ?? null;
   // Signing out also removes a #log link that was waiting for sign-in.
   if (account) forgetWaitingLink();
   forgetChanges();
@@ -1604,18 +1653,67 @@ function closeLog({ keepOutbox = false } = {}) {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   closeToast();
   clearPrintSummary();
-  // The summaries' figures leave the page with the log. A list missing from an
-  // older cached page is skipped, so the device's copy below is still cleared.
-  for (const id of ["month-list", "week-list", "year-list"]) $(id)?.replaceChildren();
-  // So does the search in its notes, with its status line, which quotes it.
+  // Nothing of the log or the account stays in the page either, not even in
+  // its hidden views: every view, dialog and field goes back to how the page
+  // started (see blankPage), and the charts drop what they plotted. The views
+  // that follow the page's state start again as on a fresh page.
   setNoteFilter({ notesOnly: false, query: "" });
-  $("note-filter-status").textContent = "";
-  $("note-filter-clear").hidden = true;
-  $("note-filter").hidden = true;
-  try { clearLogCache(localStorage, { keepOutbox }); } catch { /* Storage is blocked, so nothing was cached. */ }
+  chart.clear();
+  fatChart.clear();
+  fieldUnits = null;
+  firstRunOpen = false;
+  range = FIRST_RANGE;
+  trendForecast = false;
+  delete document.body.dataset.weightUnit;
+  blankPage?.();
+  try {
+    clearLogCache(localStorage, { keepOutbox });
+    if (keepOutbox && userId) clearOutbox(localStorage, { except: userId });
+  } catch { /* Storage is blocked, so nothing was cached. */ }
+}
+
+// Puts the page back as it was before any log was on it (see keepBlankPage).
+// Null until the app has started.
+let blankPage = null;
+
+// Remembers the parts of the page that show a log or an account as they are
+// before any has been shown: the log's views (#main), the consent step and
+// every dialog, each element with its attributes and its children, and each
+// field's default. The function it returns puts them all back. It keeps the
+// same elements, so every listener stays, drops whatever render and its
+// helpers added (rows, list items, chart drawings), and empties what was typed
+// or filled in. Whatever a later view shows is covered without being listed,
+// as long as it's inside one of these.
+function keepBlankPage(roots) {
+  const kept = [];
+  const texts = [];
+  const fields = [];
+  for (const element of roots.flatMap(root => [root, ...root.querySelectorAll("*")])) {
+    const children = [...element.childNodes];
+    kept.push({ element, attributes: [...element.attributes].map(({ name, value }) => [name, value]), children });
+    for (const node of children) if (node.nodeType === Node.TEXT_NODE) texts.push([node, node.data]);
+    if (element.matches("input, select, textarea")) fields.push(element);
+  }
+  return () => {
+    for (const { element, attributes, children } of kept) {
+      const names = new Set(attributes.map(([name]) => name));
+      for (const name of element.getAttributeNames()) if (!names.has(name)) element.removeAttribute(name);
+      for (const [name, value] of attributes) if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+      const now = element.childNodes;
+      if (now.length !== children.length || children.some((node, index) => now[index] !== node)) element.replaceChildren(...children);
+    }
+    for (const [node, data] of texts) if (node.data !== data) node.data = data;
+    for (const field of fields) {
+      if (field.matches("select")) for (const option of field.options) option.selected = option.defaultSelected;
+      else if (field.type === "checkbox" || field.type === "radio") field.checked = field.defaultChecked;
+      else field.value = field.type === "file" ? "" : field.defaultValue;
+    }
+  };
 }
 
 function showSignedIn(user) {
+  // Someone is signed in, so no sign-out is under way.
+  try { clearSignOutMark(localStorage); } catch { /* Storage is blocked, so there's no mark. */ }
   if (account?.id !== user.id) openLog(user);
   else if (!account.confirmed) confirmLog(user);
   else {
@@ -1632,9 +1730,10 @@ function showSignedIn(user) {
 }
 
 // The avatar's menu. Clerk's own Sign out (and, with several accounts, Sign
-// out of all accounts) would end the session without signOut()'s checks, and
-// the changes that haven't synced would go with the device's copy, so both
-// are hidden and the menu's Sign out is signOut(). The option names are in
+// out of all accounts) would end the session without signOut()'s checks, as
+// an expired one ends, so the changes that haven't synced would stay on the
+// device for the next sign-in (see showSignedOut). Both are hidden and the
+// menu's Sign out is signOut(). The option names are in
 // @clerk/shared's types, which @clerk/clerk-js@6 and @clerk/ui@1 use:
 // UserButtonProps.customMenuItems, and the userButtonPopoverActionButton
 // element's "signOut" and "signOutAll" ids. Clerk drops an item with onClick
@@ -1666,9 +1765,20 @@ function signOutIcon() {
   return icon;
 }
 
+// Nobody is signed in. Baseline's own Sign out, in this tab or another, keeps
+// nothing on this device. Any other end of the session, such as one that
+// expired while offline or was ended from Clerk's account page, keeps the
+// account's changes that haven't synced, so they sync when it signs in again,
+// and the sign-in screen says how many wait (see showKeptChanges). Changes
+// kept only in the page, where storage is blocked or a write failed, can't
+// outlive the log, so the sign-in screen says how many went, and storage's
+// older copy loses the ones that have synced since (see release in sync.mjs).
 function showSignedOut() {
   const signingOut = account !== null;
-  closeLog();
+  const deliberate = ownSignOut || signingOut && marked(account.id);
+  const lost = deliberate ? 0 : outbox.release();
+  closeLog({ keepOutbox: !deliberate });
+  if (lost) authNotice = lostInPageNotice(lost);
   // Clerk's sign-in steps live in the hash ("#/factor-one"), so drop the app's
   // own views from it. A #log link opened while signed out waits for sign-in
   // (see followLogLink). One still waiting when someone signs out, as from
@@ -1681,6 +1791,11 @@ function showSignedOut() {
   // Clerk styles the node it mounts into, so it gets a child of the centered wrapper.
   clerk.mountSignIn($("sign-in-card"), { withSignUp: true });
   mounted = "sign-in";
+}
+
+// Whether another tab has just signed `userId` out with Baseline's Sign out.
+function marked(userId) {
+  try { return signOutMarked(localStorage, userId); } catch { return false; }
 }
 
 // A #log link opened while signed out, kept in this tab's sessionStorage until
@@ -3154,12 +3269,14 @@ async function deleteAccount() {
   }
   // Set first, since Clerk's listener shows sign-in as soon as the user has gone.
   authNotice = "Your account and all your data have been deleted.";
+  beginOwnSignOut(userId);
   try {
     const instance = await connectClerk();
     if (instance.user?.id !== userId) throw new Error("The account to delete isn't the one signed in.");
     await instance.user.delete();
   } catch (error) {
     authNotice = null;
+    endOwnSignOut({ failed: true });
     if (account?.id !== userId) return;
     console.error(error);
     eraseBusy(false);
@@ -3171,6 +3288,7 @@ async function deleteAccount() {
     try { await clerk.signOut(); } catch (error) { console.error(error); }
   }
   if (account) showSignedOut();
+  endOwnSignOut();
 }
 
 // "Manage account" opens Clerk's account page, where the email, password and
@@ -3223,6 +3341,9 @@ async function finishSignOut() {
     return;
   }
   if (instance.user?.id !== userId) return;
+  // Marked before Clerk is asked, since Clerk tells other tabs the session
+  // has ended before it runs the callback below.
+  beginOwnSignOut(userId);
   try {
     // Without a callback Clerk reloads the page before it says the user has
     // gone, so the copy on this device would outlast the session until the
@@ -3233,6 +3354,7 @@ async function finishSignOut() {
     });
   } catch (error) {
     console.error(error);
+    endOwnSignOut({ failed: true });
     if (account?.id !== userId) return;
     // Still signed in, so the copy on this device comes back.
     try { writeLogCache(localStorage, userId, saved); } catch { /* The next reply caches it. */ }
@@ -3241,6 +3363,22 @@ async function finishSignOut() {
     return;
   }
   if (account?.id === userId && !instance.user) showSignedOut();
+  endOwnSignOut();
+}
+
+// Baseline's own Sign out, or deleting the account, is ending the session
+// for `userId`: this tab knows, and other tabs find the mark (see markSignOut).
+function beginOwnSignOut(userId) {
+  ownSignOut = true;
+  try { markSignOut(localStorage, userId); } catch { /* Storage is blocked, so other tabs share nothing to keep. */ }
+}
+
+// The session has ended, or it hasn't, after all: then the mark goes, so it
+// can't make another tab's later end of the session delete what's waiting.
+function endOwnSignOut({ failed = false } = {}) {
+  ownSignOut = false;
+  if (!failed) return;
+  try { clearSignOutMark(localStorage); } catch { /* Storage is blocked, so there's no mark. */ }
 }
 
 function previewBmi() {
@@ -3834,6 +3972,12 @@ $("confirm-sign-out").addEventListener("click", () => {
   $("sign-out-dialog").close();
   finishSignOut();
 });
+$("kept-discard").addEventListener("click", discardKept);
+$("confirm-discard").addEventListener("click", confirmDiscard);
+// Another tab can send, add to or discard the changes waiting on this device.
+window.addEventListener("storage", event => {
+  if (event.key === null || event.key.startsWith(OUTBOX_PREFIX)) showKeptChanges();
+});
 // Opened from the avatar's menu, the dialog has no button to give focus back
 // to, as the menu closed behind it, so the avatar gets it. Focus is then
 // still in the closed dialog, or on the page itself.
@@ -4007,6 +4151,8 @@ window.addEventListener("beforeunload", event => {
   event.preventDefault();
   event.returnValue = ""; // For browsers that still ask only when this is set.
 });
+// After the setup above and before any log can show (see closeLog).
+blankPage = keepBlankPage([$("main"), $("consent"), ...document.querySelectorAll("dialog")]);
 startAuth();
 startWorker();
 scheduleMidnight();

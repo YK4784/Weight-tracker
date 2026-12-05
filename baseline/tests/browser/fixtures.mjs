@@ -200,7 +200,12 @@ export const test = base.extend({
     await context.route(url => url.hostname !== "127.0.0.1", route => route.abort());
     // The real API handler, over the in-memory store.
     const handle = createHandler({
-      verifyUser: async request => request.headers.get("authorization") === "Bearer " + TOKEN ? USER_ID : null,
+      // The fake Clerk's other accounts send TOKEN with their ID (see __fakeClerkSwitchTo).
+      verifyUser: async request => {
+        const header = request.headers.get("authorization") ?? "";
+        if (header === "Bearer " + TOKEN) return USER_ID;
+        return header.startsWith("Bearer " + TOKEN + ":user_") ? header.slice(("Bearer " + TOKEN + ":").length) : null;
+      },
       getStore: () => store,
       now: () => NOW
     });
