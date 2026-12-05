@@ -5,7 +5,7 @@ import test from "node:test";
 import { exportJson, weighInsCsv } from "../dist/export.mjs";
 import {
   ImportError, appleHealthScanner, csvDelimiter, dateOrderOf, findColumns, guessUnit, importParts, parseCsv, previewImport,
-  readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, overlapWarning, pastGoalImport, pastGoalRestore, resolveImport, restoreChanges,
+  legacyCodePage, readCsv, readDate, readImportFile, readImportFiles, readJson, readWeight, overlapWarning, pastGoalImport, pastGoalRestore, resolveImport, restoreChanges,
   waistImportParts, waistRestore
 } from "../dist/importers.mjs";
 import { KG_PER_LB, applyOps, normalizeState, roundWeight, saveWeight } from "../dist/model.mjs";
@@ -111,6 +111,41 @@ test("a file whose dates read both ways asks instead of guessing, then reads the
   assert.deepEqual(answered.rows.map(row => row.date), ["2026-04-03", "2026-04-13"]);
   assert.deepEqual(answered.rejected.map(row => [row.place, row.date, row.reason]), [["Row 4", "04/14/2026", "Date not recognized"]]);
   assert.equal(resolve(readCsv("Date,Weight\n2026-02-30,84.5\n")).rejected[0].reason, "Date not recognized");
+});
+
+test("dates written as three two-digit numbers can be year first, and the reading whose dates sit closest wins", () => {
+  const dated = (lines, options) => {
+    const result = resolve(readCsv("Date,Weight\n" + lines.join("\n") + "\n"), options);
+    return { asked: result.ask.dateOrder?.text ?? null, ready: result.ready, dates: result.rows.map(row => row.date) };
+  };
+  const daily = dates => dates.map(date => date + ",84.5");
+  // yy-MM-dd, as some Japanese, Chinese, Korean and Swedish settings and many scales write it, with any separator and a time.
+  for (const dates of [["26-01-05", "26-01-06", "26-01-07"], ["26/01/05", "26/01/06", "26/01/07"], ["26.01.05 07:30", "26.01.06 07:31", "26.01.07 07:29"]]) {
+    assert.deepEqual(dated(daily(dates)), { asked: null, ready: true, dates: ["2026-01-05", "2026-01-06", "2026-01-07"] }, dates[0]);
+  }
+  // Day first, which would have asked, is settled the same way.
+  assert.deepEqual(dated(daily(["05-01-26", "06-01-26", "07-01-26"])), { asked: null, ready: true, dates: ["2026-01-05", "2026-01-06", "2026-01-07"] });
+  const days = [5, 6, 7, 8, 9].map(day => "2025-11-0" + day);
+  assert.deepEqual(dated(daily(["25/11/05", "25/11/06", "25/11/07", "25/11/08", "25/11/09"])), { asked: null, ready: true, dates: days });
+  assert.deepEqual(dated(daily(["11/05/25", "11/06/25", "11/07/25", "11/08/25", "11/09/25"])), { asked: null, ready: true, dates: days }, "month first");
+  // A reading that puts a date after today isn't weighed: 26-12-01 isn't December 1st this year.
+  assert.deepEqual(dated(daily(["26-12-01", "26-12-02"])).dates, ["2001-12-26", "2002-12-26"]);
+  assert.deepEqual(dated(daily(["26-11-20", "26-11-23"])).dates, ["2026-11-20", "2026-11-23"]);
+  // A tie keeps reading the year last: one date asks as before, and is read as answered.
+  assert.deepEqual(dated(["05-06-07,84.5"]), { asked: "Is 05-06-07 the 5th of June or May 6th?", ready: false, dates: [] });
+  assert.deepEqual(dated(["05-06-07,84.5"], { dateOrder: "day-first" }).dates, ["2007-06-05"]);
+  assert.deepEqual(dated(["05-06-07,84.5"], { dateOrder: "month-first" }).dates, ["2007-05-06"]);
+  assert.deepEqual(dated(daily(["01/01/01", "02/02/02"])), { asked: null, ready: true, dates: ["2001-01-01", "2002-02-02"] }, "every reading the same");
+  // Four-digit years keep their reading, and the short dates are weighed among themselves.
+  assert.deepEqual(dated(daily(["2026-01-03", "26-01-05", "26-01-06"])).dates, ["2026-01-03", "2026-01-05", "2026-01-06"]);
+  assert.deepEqual(dated(daily(["03/01/2026", "26-01-05", "26-01-06"])).dates, ["2005-01-26", "2006-01-26", "2026-01-03"], "a year written last in full says the file writes it last");
+  assert.deepEqual(dated(daily(["26-01-05", "6-01-06"])).dates, ["2005-01-26", "2006-01-06"], "a one-digit first number isn't a year");
+  // One date that isn't real read year first (February 30th) rules that reading out.
+  assert.deepEqual(dated(daily(["26-01-05", "26-01-06", "26-01-07", "26-02-30"])).dates, ["1930-02-26", "2005-01-26", "2006-01-26", "2007-01-26"]);
+  // When no reading leaves every date real and no later than today, the dates are read as before.
+  const result = resolve(readCsv("Date,Weight\n26-01-05,84.5\n31-04-31,84.2\n"));
+  assert.deepEqual(result.rows.map(row => row.date), ["2005-01-26"]);
+  assert.deepEqual(result.rejected.map(row => [row.date, row.reason]), [["31-04-31", "Date not recognized"]]);
 });
 
 test("a time with an offset keeps the date written with it, and a time in UTC moves to the device's time zone", () => {
@@ -826,6 +861,50 @@ test("files Baseline can't read say what to do instead", async () => {
   assert.equal(await message([new Uint8Array([1, 2, 0, 4, 5])], "photo.csv"), "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.");
   assert.equal(await message(["Date,Weight\n2026-01-05,84.5\n"], "a.csv").then(() => readImportFiles([new File(["Date,Weight\n"], "a.csv"), new File(["[]"], "weight-2026-01-01.json")]).catch(error => error.message)),
     "These files come from different apps. Choose files from one app at a time.");
+});
+
+const utf16 = (text, bigEndian = false) => new Uint8Array([bigEndian ? [0xfe, 0xff] : [0xff, 0xfe], ...[...text].map(char => {
+  const code = char.charCodeAt(0);
+  return bigEndian ? [code >> 8, code & 255] : [code & 255, code >> 8];
+})].flat());
+
+test("Excel's Unicode Text, UTF-16 with a BOM and tab separated, reads like any CSV", async () => {
+  const text = "Date\tWeight (kg)\tNote\n2026-01-05\t84,5\tşeker\n2026-01-06\t84,2\t\n";
+  for (const bigEndian of [false, true]) {
+    const file = await readImportFiles([new File([utf16(text, bigEndian)], "weights.txt")]);
+    assert.deepEqual(file.warnings, [], bigEndian ? "big endian" : "little endian");
+    assert.deepEqual(rowsOf(resolve(file)), [["2026-01-05", 84.5, "şeker"], ["2026-01-06", 84.2, null]], bigEndian ? "big endian" : "little endian");
+  }
+});
+
+test("a CSV that isn't UTF-8 is read in the code page Excel uses for the browser's language, with a warning", async () => {
+  const bytes = new Uint8Array([...new TextEncoder().encode("Date,Weight (kg),Note\n2026-01-05,84.5,"), 0xfe, 0x65, 0x6b, 0x65, 0x72, 0x0a]);
+  const turkish = await readImportFiles([new File([bytes], "weights.csv")], { language: "tr-TR" });
+  assert.deepEqual(rowsOf(resolve(turkish)), [["2026-01-05", 84.5, "şeker"]]);
+  assert.deepEqual(turkish.warnings, ["This file isn’t saved as UTF-8, so its notes were read as Windows-1254 (Turkish). Check them in the preview before importing."]);
+  const english = await readImportFile(new File([bytes], "weights.csv"), { language: "en-US" });
+  assert.equal(english.readings[0].note, "þeker");
+  assert.deepEqual(english.warnings, ["This file isn’t saved as UTF-8, so its notes were read as Windows-1252 (Western European). Check them in the preview before importing."]);
+  // Each language's code page.
+  const languages = ["tr", "ru-RU", "uk", "bg", "sr", "sr-Cyrl-RS", "sr-Latn-RS", "pl", "cs", "sk", "hu", "hr", "sl", "ro-RO", "el", "de-DE", "en", "trv", ""];
+  assert.deepEqual(Object.fromEntries(languages.map(language => [language, legacyCodePage(language).encoding])), {
+    tr: "windows-1254", "ru-RU": "windows-1251", uk: "windows-1251", bg: "windows-1251", sr: "windows-1251", "sr-Cyrl-RS": "windows-1251", "sr-Latn-RS": "windows-1250",
+    pl: "windows-1250", cs: "windows-1250", sk: "windows-1250", hu: "windows-1250", hr: "windows-1250", sl: "windows-1250", "ro-RO": "windows-1250",
+    el: "windows-1253", "de-DE": "windows-1252", en: "windows-1252", trv: "windows-1252", "": "windows-1252"
+  });
+});
+
+test("a UTF-8 CSV, with or without a BOM, reads as it always has, and a binary file is still refused", async () => {
+  const text = "Date,Weight (kg),Note\n2026-01-05,84.5,şeker 🍬\n";
+  for (const parts of [[text], [new Uint8Array([0xef, 0xbb, 0xbf]), text]]) {
+    const file = await readImportFile(new File(parts, "weights.csv"), { language: "tr" });
+    assert.deepEqual(file.warnings, []);
+    assert.equal(file.readings[0].note, "şeker 🍬");
+  }
+  const refused = { message: "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export." };
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  await assert.rejects(readImportFile(new File([png], "photo.csv"), { language: "tr" }), refused);
+  await assert.rejects(readImportFile(new File([utf16("Date\tWeight\n2026-01-05\t\u0000\n")], "odd.txt")), refused);
 });
 
 test("Fitbit's monthly files import together, with the dates' order and the unit worked out", async () => {

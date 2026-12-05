@@ -618,9 +618,48 @@ export const MAX_TEXT_BYTES = 64 * 1024 * 1024;
 
 const isHealthData = head => /<HealthData[\s>]|<!DOCTYPE HealthData[\s[]/.test(head);
 
+const NOT_READABLE = "Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.";
+
+// The Windows code page Excel saves a CSV in where the language is
+// `language`, such as "tr-TR": { encoding, name }. Western European where
+// it's none of the others.
+const CODE_PAGES = [
+  [/^tr\b/, "windows-1254", "Windows-1254 (Turkish)"],
+  [/^sr-latn\b|^(pl|cs|sk|hu|hr|sl|ro)\b/, "windows-1250", "Windows-1250 (Central European)"],
+  [/^(ru|uk|bg|sr)\b/, "windows-1251", "Windows-1251 (Cyrillic)"],
+  [/^el\b/, "windows-1253", "Windows-1253 (Greek)"],
+  [/(?:)/, "windows-1252", "Windows-1252 (Western European)"]
+];
+export function legacyCodePage(language = "") {
+  const tag = String(language).toLowerCase().replace(/_/g, "-");
+  const [, encoding, name] = CODE_PAGES.find(([pattern]) => pattern.test(tag));
+  return { encoding, name };
+}
+
+const browserLanguage = () => globalThis.navigator?.languages?.[0] ?? globalThis.navigator?.language ?? "";
+
+// A text file's text: UTF-16 where it starts with that BOM, as Excel's
+// "Unicode Text" does, then UTF-8, and otherwise the code page Excel uses for
+// `language` (legacyCodePage), with a warning, since that's only a guess.
+async function decodeText(file, language) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+  if (utf16) return { text: new TextDecoder(utf16).decode(bytes), warning: null };
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), warning: null };
+  } catch {
+    const { encoding, name } = legacyCodePage(language);
+    return {
+      text: new TextDecoder(encoding).decode(bytes),
+      warning: "This file isn’t saved as UTF-8, so its notes were read as " + name + ". Check them in the preview before importing."
+    };
+  }
+}
+
 // Reads one file, a File or Blob with a name. `onProgress({ read, total })`
-// follows the bytes of an Apple Health export as they stream.
-export async function readImportFile(file, { onProgress = () => {} } = {}) {
+// follows the bytes of an Apple Health export as they stream. `language`, the
+// browser's by default, picks the code page for a CSV that isn't UTF-8.
+export async function readImportFile(file, { onProgress = () => {}, language = browserLanguage() } = {}) {
   const name = file.name ?? "";
   if (!file.size) throw new ImportError("This file is empty.");
   const magic = new Uint8Array(await file.slice(0, 4).arrayBuffer());
@@ -628,17 +667,21 @@ export async function readImportFile(file, { onProgress = () => {} } = {}) {
   if (/\.zip$/i.test(name) || magic[0] === 0x50 && magic[1] === 0x4b && (magic[2] === 3 && magic[3] === 4 || magic[2] === 5 && magic[3] === 6)) {
     return readZip(file, onProgress);
   }
-  const head = (await file.slice(0, HEAD_BYTES).text()).replace(/^\uFEFF/, "").trimStart();
+  // Excel's "Unicode Text" is UTF-16 with a BOM, and tab separated: it's read as a CSV.
+  const utf16 = magic[0] === 0xff && magic[1] === 0xfe || magic[0] === 0xfe && magic[1] === 0xff;
+  const head = utf16 ? "" : (await file.slice(0, HEAD_BYTES).text()).replace(/^\uFEFF/, "").trimStart();
   if (head.startsWith("<")) {
     if (/<ClinicalDocument[\s>]/.test(head)) throw new ImportError("This is export_cda.xml. Choose export.xml, which is in the same folder.");
     if (!isHealthData(head)) throw new ImportError("Baseline can’t read this XML file. It reads Apple Health’s export.xml.");
     return scanAppleHealth(file, onProgress);
   }
   if (file.size > MAX_TEXT_BYTES) throw new ImportError("This file is too large to be a list of weigh-ins.");
-  const text = await file.text();
-  if (/^[[{]/.test(head)) return readJson(text, name);
-  if (text.includes("\u0000")) throw new ImportError("Baseline can’t read this file. Choose a CSV, a JSON export or Apple Health’s export.");
-  return readCsv(text);
+  if (/^[[{]/.test(head)) return readJson(await file.text(), name);
+  const { text, warning } = await decodeText(file, language);
+  if (text.includes("\u0000")) throw new ImportError(NOT_READABLE);
+  const result = readCsv(text);
+  if (warning) result.warnings.push(warning);
+  return result;
 }
 
 // Streams an export.xml through the scanner: the bytes of `blob`, inflated by
@@ -848,6 +891,40 @@ function calendarDate(date, order, today, timeZone) {
   return validDate(local.date) ? local : null;
 }
 
+// A date written as three two-digit numbers, such as 26-01-05 or 05/01/26,
+// which can be year first (yy-MM-dd) as well as year last.
+const isShortDate = ({ text, date }) => Boolean(date) && !date.yearFirst && date.year.length === 2 && /^\d{2}\D/.test(text.trim());
+
+// A short date read year first: 26-01-05 as January 5th, 2026.
+const asYearFirst = date => ({ ...date, yearFirst: true, year: pad(date.first), first: date.second, second: Number(date.year) });
+
+const dayNumber = iso => Date.parse(iso + "T00:00:00Z") / 86_400_000;
+
+// How a file reads its dates when every one written with the year last is a
+// short date (see isShortDate): "year-first", "day-first" or "month-first",
+// whichever leaves all of them real and no later than `today` while spanning
+// the fewest days, since a log's dates sit close together. Day-first and
+// month-first are weighed only where `order` (dateOrderOf) allows them.
+// Returns null to read them as any year-last date: when no date is short,
+// when another year-last date isn't, when no reading works, or when the
+// fewest days are a tie, as with a file of one date.
+function shortDateReading(dates, order, today, timeZone) {
+  const yearLast = dates.filter(({ date }) => date && !date.yearFirst);
+  if (!yearLast.length || !yearLast.every(isShortDate)) return null;
+  const spans = ["year-first", ...(order.order ? [order.order] : ["day-first", "month-first"])].flatMap(reading => {
+    const days = [];
+    for (const { date } of yearLast) {
+      const when = reading === "year-first" ? calendarDate(asYearFirst(date), null, today, timeZone) : calendarDate(date, reading, today, timeZone);
+      if (!when || when.date > today) return [];
+      days.push(dayNumber(when.date));
+    }
+    return [{ reading, span: Math.max(...days) - Math.min(...days) }];
+  });
+  const fewest = Math.min(...spans.map(({ span }) => span));
+  const best = spans.filter(({ span }) => span === fewest);
+  return best.length === 1 ? best[0].reading : null;
+}
+
 // ---------------------------------------------------------------------------
 // Weights
 
@@ -927,12 +1004,17 @@ export const REJECT_REASONS = {
 //   A goal that starts after `today` is left out, and so are waists after
 //   `today` and past goals that end after it.
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
-  const dates = file.readings.map(reading => {
+  let dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
     return { text, date: text.trim() ? readDate(text) : null };
   });
   const weights = file.readings.map(reading => readWeight(reading.weight, reading.decimalComma ?? file.decimalComma));
-  const order = dateOrderOf(dates);
+  const order = { ...dateOrderOf(dates) };
+  // Dates such as 26-01-05 may be year first, and their span may settle
+  // which way round they are without asking.
+  const short = shortDateReading(dates, order, today, timeZone);
+  if (short === "year-first") dates = dates.map(item => isShortDate(item) ? { ...item, date: asYearFirst(item.date) } : item);
+  if (short) Object.assign(order, { order: short === "year-first" ? null : short, needed: false });
   const effectiveOrder = order.order ?? (order.needed ? dateOrder : null);
   const ready = !order.needed || dateOrder === "day-first" || dateOrder === "month-first";
   const unstated = weights.filter((weight, index) => weight && !weight.unit && !file.readings[index].unit).map(weight => weight.amount);
