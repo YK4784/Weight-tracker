@@ -1,6 +1,6 @@
 import { DELETE_WORD } from "../../../server/ops.mjs";
 import { normalizeState } from "../../dist/model.mjs";
-import { LAST_USER_KEY, LEGACY_STORAGE_KEY, SIGN_OUT_KEY, discardWarning, keptNotice, logCacheKeyFor, lostInPageNotice, outboxKeyFor, storageKeyFor } from "../../dist/account.mjs";
+import { LAST_USER_KEY, LEGACY_STORAGE_KEY, OUTBOX_PREFIX, SIGN_OUT_KEY, discardWarning, keptNotice, logCacheKeyFor, lostInPageNotice, outboxKeyFor, storageKeyFor } from "../../dist/account.mjs";
 import { TODAY, USER_ID, expect, outbox, seededLog, test, violations } from "./fixtures.mjs";
 
 // Deleting the account: the button shows only with Clerk's setting that lets
@@ -500,6 +500,35 @@ test.describe("a session that ends without Baseline's Sign out", () => {
     expect(await page.evaluate(key => localStorage.getItem(key), LAST_USER_KEY)).toBeNull();
     // Other tabs learn it was a Sign out from a mark with the user and the time only.
     expect(Object.keys(JSON.parse(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_KEY))).sort()).toEqual(["at", "userId"]);
+    await expectClean(page, problems);
+  });
+
+  test("when a write to the outbox fails, the copy left in storage goes rather than be kept, and the sign-in page says how many changes couldn't be kept", async ({ page, network, problems }, testInfo) => {
+    await openOverview(page);
+    await network.offline();
+    // A change saved earlier, which storage still lists, then writes to the
+    // outbox fail, as when storage is full, so it lives only in the page.
+    await leaveKept(page, KEPT.slice(0, 1));
+    await page.evaluate(prefix => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (String(key).startsWith(prefix)) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+        return setItem.call(this, key, value);
+      };
+    }, OUTBOX_PREFIX);
+    const name = testInfo.project.name === "phone" ? "sheet" : "entry";
+    if (name === "sheet") await page.locator("#log-bar-button").click();
+    await page.locator("#" + name + "-weight").fill("77.7");
+    await page.locator("#" + name + "-save").click();
+    await expect(page.locator("#toast-message")).toContainText("Kept in this tab only");
+
+    await endSession(page);
+    await expect(page.locator("#sign-in")).toBeVisible();
+    await expect(page.locator("#auth-notice")).toHaveText(lostInPageNotice(1));
+    await expect(page.locator("#kept-notice")).toBeHidden();
+    expect(await rawOutbox(page)).toBeNull();
+    // Offline, the app logs the change it couldn't send yet, and nothing else.
+    problems.consoleErrors = problems.consoleErrors.filter(text => !/^Unreachable:/.test(text));
     await expectClean(page, problems);
   });
 

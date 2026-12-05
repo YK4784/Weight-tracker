@@ -291,6 +291,38 @@ test("Sign out in one tab ends the session in another as a sign-out too: nothing
   await expectClean([page, other], problems);
 });
 
+test("a tab that hears the session has ended before the signing-out tab's Sign out has run its course keeps nothing either", async ({ page, changes, problems, network }, testInfo) => {
+  const other = await secondTab(page, problems);
+  await page.goto("/#settings");
+  await expect(page.locator("#settings-view")).toBeVisible();
+  await other.goto("/#overview");
+  await expect(other.locator("#hero")).toBeVisible();
+
+  // Clerk tells other tabs before it runs Sign out's callback, so the first
+  // tab's Sign out waits there while the second tab hears of it.
+  await page.evaluate(() => { window.__fakeClerkHoldSignOut = new Promise(resolve => { window.__fakeClerkReleaseSignOut = resolve; }); });
+  await page.locator("#sign-out").click();
+  await expect.poll(() => page.evaluate(() => window.Clerk.user)).toBeUndefined();
+
+  // A change made meanwhile in the second tab, offline, waits on the device.
+  await network.offline();
+  await saveToday(other, 80.4, testInfo);
+  await expect.poll(() => outbox(other)).toHaveLength(1);
+  await other.evaluate(() => window.__fakeClerkEndSession());
+  await expect(other.locator("#sign-in")).toBeVisible();
+  expect(await outbox(other)).toEqual([]);
+  await expect(other.locator("#kept-notice")).toBeHidden();
+
+  await page.evaluate(() => window.__fakeClerkReleaseSignOut());
+  await expect(page.locator("#sign-in")).toBeVisible();
+  for (const tab of [page, other]) {
+    await expect(tab.locator("#kept-notice")).toBeHidden();
+    await expect(tab.locator("#auth-notice")).toBeHidden();
+  }
+  expect(changes).toEqual([]);
+  await expectClean([page, other], problems);
+});
+
 test("where the browser refuses Web Locks, as it does with storage blocked, one tab still sends what's waiting", async ({ page, store, changes, problems }) => {
   await page.addInitScript(() => {
     LockManager.prototype.request = () => Promise.reject(new DOMException("The request was denied.", "SecurityError"));
