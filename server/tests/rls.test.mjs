@@ -7,6 +7,7 @@ import { neon, neonConfig } from "@neondatabase/serverless";
 import { CONSENT_VERSION, dateOf, dayOf } from "../../baseline/dist/model.mjs";
 import { parseOp } from "../ops.mjs";
 import { sendReminders } from "../reminders.mjs";
+import { schema } from "../schema.mjs";
 import { createStore } from "../store.mjs";
 
 // Proves the row-level security in schema.mjs against a real Neon database.
@@ -155,6 +156,100 @@ test("every table has row-level security on, with the own_rows policy", { skip }
   ]);
   assert.deepEqual(secured.map(row => row.relname).sort(), [...TABLES].sort());
   assert.deepEqual(policies.map(row => row.tablename).sort(), [...TABLES].sort());
+});
+
+// The locks that block neither reads nor writes: what SELECT, SELECT FOR
+// UPDATE and INSERT, UPDATE or DELETE take.
+const WEAK_LOCKS = ["AccessShareLock", "RowShareLock", "RowExclusiveLock"];
+const applySchema = () => schema.map(text => owner.query(text));
+// The tables' shape: their columns, indexes, constraints and policies, and the
+// schema's functions, in the current schema. Column order is left out, since a
+// column added later goes last.
+const shape = () => owner`
+  SELECT 'column' AS kind, table_name || '.' || column_name AS name,
+         concat_ws(' ', data_type, numeric_precision, numeric_scale, is_nullable, column_default) AS definition
+    FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ANY(${TABLES})
+  UNION ALL
+  SELECT 'index', indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ANY(${TABLES})
+  UNION ALL
+  SELECT 'constraint', conrelid::regclass::text || '.' || conname, pg_get_constraintdef(oid)
+    FROM pg_constraint WHERE conrelid = ANY(SELECT to_regclass(name) FROM unnest(${TABLES}::text[]) AS name)
+  UNION ALL
+  SELECT 'policy', tablename || '.' || policyname, concat_ws(' ', cmd, qual, with_check)
+    FROM pg_policies WHERE schemaname = current_schema() AND tablename = ANY(${TABLES})
+  UNION ALL
+  SELECT 'row security', relname, relrowsecurity::text
+    FROM pg_class WHERE oid = ANY(SELECT to_regclass(name) FROM unnest(${TABLES}::text[]) AS name)
+  UNION ALL
+  SELECT 'function', proname, pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace
+  ORDER BY 1, 2`;
+
+test("on an up-to-date database, a cold start's schema takes no lock that blocks the app's reads or writes", { skip }, async () => {
+  await owner.transaction(applySchema());
+  // As the last statement of the same transaction, so every lock it took is still held.
+  const [held, advisory] = (await owner.transaction([
+    ...applySchema(),
+    owner`SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+          WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' AND c.relnamespace = current_schema()::regnamespace
+          ORDER BY 1, 2`,
+    owner`SELECT objid FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'`
+  ])).slice(-2);
+  assert.deepEqual(held.filter(lock => !WEAK_LOCKS.includes(lock.mode)), [], "no table or index of the app's is locked against writes");
+  assert.deepEqual(advisory, [], "nor does it wait for another cold start");
+  for (const table of TABLES) assert.ok(!held.some(lock => lock.relname === table && !WEAK_LOCKS.includes(lock.mode)), table);
+});
+
+test("applying the schema again changes nothing", { skip }, async () => {
+  await owner.transaction(applySchema());
+  const [before] = await owner.transaction([shape()]);
+  await owner.transaction(applySchema());
+  const [after] = await owner.transaction([shape()]);
+  assert.ok(before.some(row => row.kind === "index" && row.name === "past_goals_user_id"));
+  assert.deepEqual(after, before);
+});
+
+test("a database made before later columns and indexes gets them, and ends the same as a new one", { skip }, async () => {
+  // A schema of its own, so the app's tables keep every column throughout.
+  // Behind it on the search path, a schema with a table named like one of the
+  // indexes, which mustn't pass for the index.
+  const scratch = "rls_schema_test_" + tag;
+  const decoy = "rls_schema_decoy_" + tag;
+  const inScratch = queries => owner.transaction([owner`SELECT set_config('search_path', ${scratch + ", " + decoy}, true)`, ...queries])
+    .then(results => results.slice(1));
+  await owner.query("CREATE SCHEMA " + scratch);
+  await owner.query("CREATE SCHEMA " + decoy);
+  await owner.query("CREATE TABLE " + decoy + ".import_batches_user_id (id int)");
+  try {
+    await inScratch(applySchema());
+    const [fresh] = await inScratch([shape()]);
+    assert.ok(fresh.some(row => row.name === "past_goals.import_batch"));
+    assert.ok(fresh.some(row => row.kind === "index" && row.name === "import_batches_user_id"), "made, despite the decoy");
+    await inScratch(applySchema());
+    assert.deepEqual((await inScratch([shape()]))[0], fresh, "applying it again changes nothing");
+    // As a database made before these existed: one column of a pair, a
+    // column on its own, a later table's column and an index.
+    await inScratch([
+      owner.query("ALTER TABLE profiles DROP COLUMN goal_stay_range_kg, DROP COLUMN preferences"),
+      owner.query("ALTER TABLE past_goals DROP COLUMN import_batch"),
+      owner.query("DROP INDEX " + scratch + ".import_batches_user_id")
+    ]);
+    const [older] = await inScratch([shape()]);
+    assert.ok(!older.some(row => ["profiles.goal_stay_range_kg", "profiles.preferences", "past_goals.import_batch", "import_batches_user_id"].includes(row.name)));
+    await inScratch(applySchema());
+    assert.deepEqual((await inScratch([shape()]))[0], fresh);
+    // Several cold starts at once, after a deploy that adds a column and an
+    // index to one table: they take turns, so none deadlocks or fails.
+    await inScratch([
+      owner.query("ALTER TABLE past_goals DROP COLUMN import_batch"),
+      owner.query("DROP INDEX " + scratch + ".past_goals_user_id")
+    ]);
+    const starts = await Promise.allSettled(Array.from({ length: 6 }, () => inScratch(applySchema())));
+    assert.deepEqual(failures(starts), "[]");
+    assert.deepEqual((await inScratch([shape()]))[0], fresh);
+  } finally {
+    await owner.query("DROP SCHEMA " + scratch + " CASCADE");
+    await owner.query("DROP SCHEMA " + decoy + " CASCADE");
+  }
 });
 
 test("app.user_id lasts for every statement of one HTTP transaction, and ends with it", { skip }, async () => {
