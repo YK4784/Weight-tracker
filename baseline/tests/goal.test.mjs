@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, maxGoalRate, normalizeGoal, prettyDate, toTenths } from "../dist/model.mjs";
+import { FAST_LOSS_DAYS, FORECAST_MAX_DAYS, KG_PER_LB, OVERALL_MIN_DAYS, RATE_DAYS, dateOf, dayOf, forecastGoal, formatAmount, formatWeight, fromTenths, goalProgress, maxGoalRate, normalizeGoal, overallRate, prettyDate, toTenths } from "../dist/model.mjs";
 import { duration } from "../dist/words.mjs";
 import { HOLD_TENTHS, expected, fastLossText, forecastView, holdingOf, progressView, signedRate } from "../dist/goal.mjs";
 
@@ -480,8 +480,9 @@ test("forecastView labels the three rates, signed toward the goal, and marks the
 });
 
 test("forecastView says a slow change since the start is too small to forecast from, not that there's none", () => {
-  // 0.6 kg over 13 weeks is about 0.05 kg a week, which shows as 0.0. A gain
-  // goal's slow gain, and a slow change away from the goal, read the same.
+  // The rate passed as 0 stands for one that shows as 0.0 while the average,
+  // as shown, has moved. A gain goal's slow gain, and a slow change away from
+  // the goal, read the same.
   for (const unit of UNITS) {
     const per = unit === "kg" ? "kg" : "lb";
     const slow = "Your 10-day average has moved less than 0.1 " + per + " a week since " + short(LOSE.startDate) + ", so there’s no date to forecast.";
@@ -499,6 +500,17 @@ test("forecastView says a slow change since the start is too small to forecast f
       const view = forecastView(forecastOf(unit, { average, source: "overall", overall: 0 }));
       assert.deepEqual(view.rates.overall, { text: "No change", empty: true }, unit + " " + average);
       assert.deepEqual(view.lead, { text: still }, unit + " " + average);
+    }
+    // From overallRate itself: 0.15 kg in the 61 days from Oct 1 to the last
+    // weigh-in today is about 0.02 kg (0.04 lb) a week, which shows as 0.0,
+    // while the average shows 0.1 kg (0.4 lb) off the start.
+    for (const [goal, average] of [[LOSE, 79.85], [GAIN, 80.15]]) {
+      const overall = overallRate(goal, average, TODAY, unit);
+      assert.equal(overall, 0, unit + " " + average);
+      assert.notEqual(toTenths(average, unit), toTenths(goal.startWeight, unit));
+      const view = forecastView(forecastOf(unit, { goal, average, source: "overall", overall }));
+      assert.deepEqual(view.rates.overall, { text: "Under 0.1 " + per + "/wk", empty: true }, unit + " " + average);
+      assert.deepEqual(view.lead, { text: slow }, unit + " " + average);
     }
     // One tenth of the unit off the start, as shown, is a change.
     const tenthOff = forecastView(forecastOf(unit, { average: fromTenths(toTenths(80, unit) - 1, unit), source: "overall", overall: 0 }));

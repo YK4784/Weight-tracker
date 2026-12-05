@@ -156,11 +156,11 @@ export function forecastView({ goal, progress, source, weeklyRate, overall, last
   // there's no change only when the average, as shown, is still the start
   // weight, and otherwise that it's moved too slowly to show.
   const unchanged = toTenths(progress.current, unit) === toTenths(progress.start, unit);
-  const slow = "0.1 " + rateUnit(unit);
+  const tenth = "0.1 " + rateUnit(unit);
   const rates = {
     committed: { text: goal.rate ? signedRate(sign * goal.rate, unit) : "Not set", empty: !goal.rate },
     current: { text: !weeklyRate ? "Not yet" : moving ? signedRate(weeklyRate.perWeek, unit) : weeklyRate.state === "steady" ? "Steady" : "Not clear yet", empty: !moving },
-    overall: { text: overall === null ? "Not yet" : overall ? signedRate(overall, unit) : unchanged ? "No change" : "Under " + slow + "/wk", empty: !overall }
+    overall: { text: overall === null ? "Not yet" : overall ? signedRate(overall, unit) : unchanged ? "No change" : "Under " + tenth + "/wk", empty: !overall }
   };
   const view = { open: true, checked, rates, overallName: "Since " + shortDate(goal.startDate, today), table: false, rows: null };
 
@@ -180,7 +180,7 @@ export function forecastView({ goal, progress, source, weeklyRate, overall, last
     } else {
       view.lead = {
         text: overall === null ? overallPending(goal, today)
-          : !overall ? "Your 10-day average " + (unchanged ? "hasn’t changed" : "has moved less than " + slow + " a week") + " since " + shortDate(goal.startDate, today) + ", so there’s no date to forecast."
+          : !overall ? "Your 10-day average " + (unchanged ? "hasn’t changed" : "has moved less than " + tenth + " a week") + " since " + shortDate(goal.startDate, today) + ", so there’s no date to forecast."
           : "Your 10-day average is " + (overall > 0 ? "higher" : "lower") + " than when you started, " + away
       };
     }
