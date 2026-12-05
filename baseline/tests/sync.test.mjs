@@ -58,6 +58,7 @@ const FAILURES = {
   "too many": new Refused(429),
   "server error": new Refused(500),
   "bad gateway": new Refused(502),
+  unavailable: new Refused(503),
   "other account": new Error("The log's account isn't the one signed in."),
   "auth setup": new AuthSetupError("Sign-in isn't set up.")
 };
@@ -91,7 +92,7 @@ test("a change that had waited and is turned down is dropped, and the user told"
 
 test("a change the user is waiting for that fails, for any reason but the connection, is undone with Try again", () => {
   // Turned down while fresh is "failed", not "rejected", so the user gets Try again.
-  for (const name of ["bad request", "not found", "conflict", "too large", "invalid", "sign-in", "timeout", "too many", "server error", "bad gateway", "other account", "auth setup", "none"]) {
+  for (const name of ["bad request", "not found", "conflict", "too large", "invalid", "sign-in", "timeout", "too many", "server error", "bad gateway", "unavailable", "other account", "auth setup", "none"]) {
     assert.deepEqual(syncOutcome({ failure: FAILURES[name], fresh: true }), { kind: "failed", remove: true }, name);
   }
 });
@@ -104,7 +105,7 @@ test("offline, a change stays and the outbox stops, even while the user waits fo
 
 test("a change that had waited stops the outbox for a sign-in or a server failure, and stays", () => {
   assert.deepEqual(syncOutcome({ failure: FAILURES["sign-in"], fresh: false }), { kind: "stop", remove: false, problem: "sign-in" });
-  for (const name of ["server error", "bad gateway", "timeout", "too many", "other account", "auth setup", "none"]) {
+  for (const name of ["server error", "bad gateway", "unavailable", "timeout", "too many", "other account", "auth setup", "none"]) {
     assert.deepEqual(syncOutcome({ failure: FAILURES[name], fresh: false }), { kind: "stop", remove: false, problem: "server" }, name);
   }
 });
@@ -127,8 +128,11 @@ test("a server error starts a change's run or adds to it, and any other outcome 
     assert.deepEqual(failedRun(null, FAILURES[name], START), { count: 1, since: START }, name);
     assert.deepEqual(failedRun(run(3), FAILURES[name], LATER), { count: 4, since: START }, name);
   }
+  // A 503 never counts and leaves the run as it was.
+  assert.equal(failedRun(null, FAILURES.unavailable, LATER), null);
+  assert.deepEqual(failedRun(run(3), FAILURES.unavailable, LATER), run(3));
   // Being offline or signed out, or any other outcome, never counts, and ends the run.
-  for (const name of Object.keys(FAILURES).filter(name => !["server error", "bad gateway"].includes(name))) {
+  for (const name of Object.keys(FAILURES).filter(name => !["server error", "bad gateway", "unavailable"].includes(name))) {
     assert.equal(failedRun(run(3), FAILURES[name], LATER), null, name);
     assert.equal(failedRun(null, FAILURES[name], LATER), null, name);
   }
@@ -157,6 +161,19 @@ test("once it has failed five times over an hour and the log was read since, it'
       assert.deepEqual(syncOutcome({ failure: FAILURES[name], failed: run(count), readAt: READ, now }), { kind: "rejected", remove: true }, name);
     }
   }
+});
+
+test("a 503, as the API answers when sign-in can't be checked, never drops a change that waited, however long its run", () => {
+  // During an outage of Clerk's keys, one server can answer a read from its
+  // cached keys while another answers the change with a 503.
+  for (const [count, now] of [[GIVE_UP_FAILURES, LATER], [GIVE_UP_FAILURES * 20, LATER + GIVE_UP_AFTER]]) {
+    const failed = failedRun(run(count), FAILURES.unavailable, now);
+    for (const readAt of [null, READ]) {
+      assert.deepEqual(syncOutcome({ failure: FAILURES.unavailable, failed, readAt, now }), { kind: "stop", remove: false, problem: "server" }, `${count}, read at ${readAt}`);
+    }
+  }
+  // A change the user is waiting for is undone with Try again, as for any other server error.
+  assert.deepEqual(syncOutcome({ failure: FAILURES.unavailable, fresh: true }), { kind: "failed", remove: true });
 });
 
 test("a long run of server errors changes nothing for any other outcome", () => {
@@ -198,9 +215,12 @@ test("syncProblemOf says why the outbox stopped", () => {
   assert.equal(syncProblemOf(FAILURES.offline), "offline");
   assert.equal(syncProblemOf(new Unreachable(new Error("No session token."))), "offline");
   assert.equal(syncProblemOf(FAILURES["sign-in"]), "sign-in");
-  for (const name of ["server error", "bad gateway", "timeout", "too many", "consent", "bad request", "other account", "auth setup", "none"]) {
+  for (const name of ["server error", "bad gateway", "unavailable", "timeout", "too many", "consent", "bad request", "other account", "auth setup", "none"]) {
     assert.equal(syncProblemOf(FAILURES[name]), "server", name);
   }
+  // The API answers 503 when Clerk's signing keys can't be fetched: that's the
+  // server's problem, retried like any other, never a reason to sign in again.
+  assert.equal(syncProblemOf(new Refused(503)), "server");
 });
 
 test("edits keep the order the changes were made in and are written to storage", () => {

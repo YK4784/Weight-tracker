@@ -46,30 +46,78 @@ export function dueReminders(accounts, now) {
   return due;
 }
 
+// Statuses with which a push service turns a device down for good, other than
+// 404 and 410 (the subscription has ended, so the device goes at once): 400
+// for a malformed or expired subscription, 403 for one bound to another VAPID
+// key. A device is forgotten only once it has been turned down like this
+// REFUSALS_TO_FORGET times, over at least DAYS_TO_FORGET days, without a
+// delivery in between, so a day's misconfiguration can't wipe every device.
+// The store decides from the count it holds (see recordDeliveries in
+// store.mjs), never from what this run read before sending. Anything else
+// (401, 413, 429, 5xx, a timeout or a network error) is the server's or the
+// network's fault, not the device's, and neither counts nor resets the count.
+export const REFUSED = [400, 403];
+export const FORGET_AFTER = { refusals: 3, days: 7 };
+
 // One run: claims the accounts that are due (see store.claimReminders), sends
 // to their devices with `send` (see createPusher in push.mjs) and forgets
-// devices whose subscription has ended. Returns counts for the log, without
-// any account or device details.
+// devices whose subscription has ended or that keep being turned down. An
+// account for which no push service accepted the reminder (no 2xx) is
+// released, so the next run in its catch-up window tries again; one
+// acceptance is enough to keep the claim. A send that timed out after the
+// push service accepted it looks like a failure, so a retry can then repeat
+// a reminder; the shared topic only replaces one still waiting to be shown. Returns counts for the log, without any account or device details:
+// `retry` is the accounts released, and `dropped` the devices forgotten after
+// repeated refusals.
 export async function sendReminders({ store, send, now = new Date() }) {
   const due = dueReminders(await store.reminderAccounts(), now);
-  const summary = { due: due.length, sent: 0, gone: 0, failed: 0 };
+  const summary = { due: due.length, sent: 0, gone: 0, failed: 0, retry: 0, dropped: 0 };
   if (!due.length) return summary;
   const devices = await store.claimReminders(due);
-  const ttl = new Map(due.map(item => [item.userId, item.ttl]));
+  const dueBy = new Map(due.map(item => [item.userId, item]));
   // One topic, so a push service holding an undelivered reminder replaces it.
-  const results = await Promise.allSettled(devices.map(device => send(device, MESSAGE, { ttl: ttl.get(device.userId), topic: "weigh-in" })));
+  const results = await Promise.allSettled(devices.map(device => send(device, MESSAGE, { ttl: dueBy.get(device.userId).ttl, topic: "weigh-in" })));
+  const reached = new Set();
   const gone = [];
+  const delivered = [];
+  const refused = [];
   results.forEach((result, index) => {
+    const device = devices[index];
     const status = result.status === "fulfilled" ? result.value : null;
-    if (status >= 200 && status < 300) summary.sent++;
-    else if (status === 404 || status === 410) gone.push(devices[index].endpoint);
+    if (status >= 200 && status < 300) {
+      summary.sent++;
+      reached.add(device.userId);
+      delivered.push(device.endpoint);
+    } else if (status === 404 || status === 410) gone.push(device.endpoint);
     else {
       summary.failed++;
+      if (REFUSED.includes(status)) refused.push({ endpoint: device.endpoint, enrolledAt: device.enrolledAt });
       // The push service's status, or the kind of error, never the device's endpoint.
       console.error("A reminder couldn't be sent: " + (status ?? describeError(result.reason)));
     }
   });
+  const release = new Map();
+  for (const device of devices) {
+    if (!reached.has(device.userId) && !release.has(device.userId)) {
+      release.set(device.userId, { userId: device.userId, day: dueBy.get(device.userId).day, previous: device.previous ?? null });
+    }
+  }
+  // The counts and the ended devices first, so a run that claims a released
+  // account sees the counts and no longer finds those devices. The release
+  // happens even if they fail, so a database error doesn't cost an account
+  // its reminder for the day; the first error is then thrown.
+  let failure = null;
+  if (delivered.length || refused.length) {
+    try {
+      summary.dropped = await store.recordDeliveries({ delivered, refused, now, forgetAfter: FORGET_AFTER });
+    } catch (error) {
+      failure ??= error;
+    }
+  }
   summary.gone = gone.length;
-  if (gone.length) await store.removeDevices(gone);
+  if (gone.length) await store.removeDevices(gone).catch(error => { failure ??= error; });
+  summary.retry = release.size;
+  if (release.size) await store.releaseReminders([...release.values()]).catch(error => { failure ??= error; });
+  if (failure) throw failure;
   return summary;
 }

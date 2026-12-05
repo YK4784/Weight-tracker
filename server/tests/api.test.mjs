@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHandler } from "../api.mjs";
+import { KeysUnavailable } from "../auth.mjs";
 import { readFile } from "node:fs/promises";
 import { CONSENT_ERROR_CODE, ConsentRequired, DELETE_WORD, MAX_IMPORT_ENTRIES, MAX_MERGE_ENTRIES, MAX_MERGE_PAST_GOALS, MAX_MERGE_WAISTS, OPS_WITHOUT_CONSENT, latestDate, needsConsent, parseOp } from "../ops.mjs";
 import { schema } from "../schema.mjs";
@@ -83,6 +84,34 @@ async function capturingErrors(run) {
   try { await run(); } finally { console.error = original; }
   return lines;
 }
+
+test("when the session token can't be checked, the answer is 503 or 500, not 401, and the store isn't reached", async () => {
+  const cases = [
+    [new KeysUnavailable(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })), 503, "KeysUnavailable ECONNREFUSED"],
+    [new TypeError("Cannot read properties of undefined (reading 'Bearer secret')"), 500, "TypeError"]
+  ];
+  for (const [error, status, logged] of cases) {
+    let reached = false;
+    const handle = createHandler({
+      verifyUser: async () => { throw error; },
+      getStore: () => { reached = true; return { run: async () => ({}) }; },
+      now: () => NOW
+    });
+    let response;
+    const lines = await capturingErrors(async () => {
+      response = await handle(new Request("https://baseline.test/api/log", { method: "POST", headers: { Authorization: "Bearer secret.token.value" }, body: JSON.stringify({ op: "start" }) }));
+    });
+    assert.equal(response.status, status, logged);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("retry-after"), status === 503 ? "30" : null);
+    assert.deepEqual(await response.json(), { error: status === 503 ? "Sign-in couldn't be checked just now. Try again." : "Your log couldn't be reached. Try again." });
+    assert.equal(reached, false);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], new RegExp("^\\[[0-9a-f]{8}\\] POST /api/log sign-in check failed: " + logged + "$"));
+    assert.doesNotMatch(lines[0], /secret|Bearer/);
+  }
+});
+
 
 test("a change the database turns down for its data answers 422, and the log names only the kind of error and its code", async () => {
   for (const code of ["22008", "22003", "22P02", "23502", "23514"]) {
@@ -537,9 +566,12 @@ test("requests run as the app's role, and the schema and the reminder job as the
   await store.run("user_1", parseOp({ op: "save-weight", date: "2026-11-22", weight: 80 }, NOW));
   await store.reminderAccounts();
   await store.claimReminders([{ userId: "user_1", day: "2026-11-22" }]);
+  await store.releaseReminders([{ userId: "user_1", day: "2026-11-22", previous: null }]);
+  await store.recordDeliveries({ delivered: [], refused: [{ endpoint: "https://fcm.googleapis.com/1", enrolledAt: "2026-11-01 00:00:00+00" }], forgetAfter: { refusals: 3, days: 7 } });
   await store.removeDevices(["https://fcm.googleapis.com/1"]);
   assert.deepEqual(ran.map(([role, what]) => [role, what.split(";")[0]]), [
-    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"], ["owner", "DELETE FROM"]
+    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"],
+    ["owner", "UPDATE profiles"], ["owner", "UPDATE push_subscriptions"], ["owner", "UPDATE profiles"]
   ]);
 });
 
@@ -606,7 +638,7 @@ test("on an up-to-date database the schema checks the catalog before each change
     assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT oid FROM pg_namespace WHERE nspname = current_schema\\(\\)\\)\\) THEN"));
   }
   const alters = schema.filter(text => /ADD COLUMN/.test(text));
-  assert.equal(alters.length, 11);
+  assert.equal(alters.length, 12);
   for (const text of alters) {
     const [, table] = /ALTER TABLE (\w+)/.exec(text);
     const wanted = /ARRAY\[([^\]]*)\]/.exec(text)[1].split(", ").map(name => name.replace(/'/g, ""));
