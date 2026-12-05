@@ -76,8 +76,8 @@ export function syncProblemOf(failure) {
 
 // A change the server keeps failing with an error of its own (a 5xx) is
 // dropped, as one it turned down is, once it has failed GIVE_UP_FAILURES times
-// in a row over at least GIVE_UP_AFTER, and the log has been read since the
-// first of those failures. Without that read, the server may be down
+// in a row over at least GIVE_UP_AFTER, and a read of the log right after the
+// last of them succeeded. Without that read, the server may be down
 // altogether, and the change waits for it. Until then the change waits, and
 // so does every change behind it, so nothing goes out of order.
 export const GIVE_UP_FAILURES = 5;
@@ -99,8 +99,9 @@ export function failedRun(failed, failure, now) {
 // `failure`. `fresh` is whether it was made in this page and the user hasn't
 // been told it's saved on this device, so they're still waiting for it.
 // `failed` is the change's run of server errors, this send's included (see
-// failedRun), `readAt` when the log was last read from the server, or null,
-// and `now` the time, all in ms.
+// failedRun), `readAt` when the log was read from the server to confirm it can
+// be reached, or null, and `now` the time, all in ms. sendOutbox asks without
+// a read first, and reads the log only when `unread` says it would decide.
 // `kind` is one of:
 // - "consent": the account hasn't agreed to the health data policy, so the
 //   change waits for the agreement (unless one has gone ahead of it meanwhile).
@@ -112,8 +113,8 @@ export function failedRun(failed, failure, now) {
 //   message offers Try again.
 // - "stop": it can wait, so the outbox stops there until it can try again,
 //   for the reason `problem` (see syncProblemOf). With `unread`, the change
-//   would be dropped but for a read of the log since its run began, so
-//   sendOutbox reads the log and asks again.
+//   would be dropped but for a read of the log after its run began, so
+//   sendOutbox reads the log and asks again with the time of that read.
 // `remove` is whether the change leaves the outbox.
 export function syncOutcome({ result = null, failure = null, fresh = false, failed = null, readAt = null, now = Date.now() }) {
   if (lacksConsent(failure)) return { kind: "consent", remove: false };

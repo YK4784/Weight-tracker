@@ -288,14 +288,23 @@ test.describe("a change the server keeps failing", () => {
     await expectServerFailures(page, problems);
   });
 
-  test("is kept past the thresholds while the log can't be read either", async ({ page, store, sent, problems, network }, testInfo) => {
-    const server = { reads: false, failed: 0 };
+  test("is kept past the thresholds while the log can't be read now, even after an earlier read worked", async ({ page, store, sent, problems, network }, testInfo) => {
+    const server = { reads: true, failed: 0 };
     await queueBehindFailure(page, network, testInfo, server);
     for (let count = 2; count <= 5; count++) await retry(page, server, count);
-    await page.clock.setFixedTime(NOW.getTime() + 2 * HOUR);
-    await retry(page, server, 6);
+    // Half an hour on, a reload reads the log, after the run began, and sends again.
+    await page.clock.setFixedTime(NOW.getTime() + HOUR / 2);
+    await page.reload();
+    await expect(page.locator("#entries")).toBeVisible();
+    await expect.poll(() => server.failed).toBe(6);
+    await expect.poll(async () => (await outbox(page))[0]?.failed?.count).toBe(6);
 
-    // The server is down for reads too, so nothing is dropped.
+    // Then the server is down for reads too, past the thresholds.
+    server.reads = false;
+    await page.clock.setFixedTime(NOW.getTime() + 2 * HOUR);
+    await retry(page, server, 7);
+
+    // The read before dropping it fails, so nothing is dropped.
     expect((await outbox(page)).map(item => item.change.op)).toEqual(["save-weight", "delete-weight"]);
     await expect(page.locator("#log-status")).toContainText("not synced yet");
     await expect.poll(() => rowWeight(page, TODAY)).toBe(80.1);
@@ -308,7 +317,7 @@ test.describe("a change the server keeps failing", () => {
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect.poll(() => outbox(page)).toEqual([]);
     await expect.poll(async () => (await stored(store)).entries).toEqual(seeded.filter(entry => entry.date !== deleted.date));
-    expect(server.failed).toBe(7);
+    expect(server.failed).toBe(8);
     await expectServerFailures(page, problems);
   });
 });

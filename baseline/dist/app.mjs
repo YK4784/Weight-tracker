@@ -48,7 +48,6 @@ let waitingTurn = null; // The open log while its syncOutbox waits for another t
 let syncProblem = null; // Why the outbox stopped: "offline", "server", "sign-in" or "consent". Null when it didn't.
 let syncTimer; // Tries the outbox again while the device seems to have a connection.
 const SYNC_RETRY = 60_000;
-let readAt = null; // When the open log was last read from the server, in ms, or null (see syncOutcome).
 // Whether a deletion of the log or the account is on its way to the server.
 // Nothing else is sent or read meanwhile, so nothing lands after it.
 let deleting = false;
@@ -302,13 +301,16 @@ async function sendItems(current) {
     if (session !== current) return false;
     // The change's run of server errors, which a change the server keeps failing ends with.
     const failed = failedRun(item.failed, failure, Date.now());
-    let outcome = syncOutcome({ result, failure, fresh, failed, readAt, now: Date.now() });
+    let outcome = syncOutcome({ result, failure, fresh, failed, now: Date.now() });
     if (outcome.unread) {
-      // Before giving up on it, read the log: a server that can't be read
-      // either may be down altogether, and then the change waits.
+      // Before giving up on it, read the log, every time: a server that can't
+      // be read now either may be down altogether, and then the change waits.
+      // A read from before this send doesn't count.
+      let readAt = null;
       try {
         const read = await enqueue(() => sendLog(null, userId));
         if (session !== current) return false;
+        readAt = Date.now();
         receive(read.log);
         showState();
       } catch (error) {
@@ -429,7 +431,6 @@ function reconnect() {
 // Takes the log as the server returned it. It becomes the saved copy and the
 // copy kept on this device, and the screen no longer shows an older copy.
 function receive(log) {
-  readAt = Date.now();
   saved = normalizeState(log);
   cachedAt = null;
   try { writeLogCache(localStorage, account.id, saved); } catch { /* Nothing is cached, so the next start shows the skeleton. */ }
@@ -1466,7 +1467,6 @@ function beginSession(id, email, confirmed) {
   session = {};
   account = { id, email, confirmed };
   state = saved = null;
-  readAt = null;
   cachedAt = null;
   cacheUpdating = false;
   resetQueue();
