@@ -53,6 +53,9 @@ const F = "rls_test_f_" + tag;
 const G = "rls_test_g_" + tag;
 const H = "rls_test_h_" + tag;
 const I = "rls_test_i_" + tag;
+const J = "rls_test_j_" + tag;
+const K = "rls_test_k_" + tag;
+const L = "rls_test_l_" + tag;
 
 // The endpoint's host without "-pooler": a Neon branch has hosts of its own.
 const endpointOf = url => {
@@ -128,7 +131,7 @@ before(async () => {
 after(async () => {
   if (skip || !owner) return;
   await owner.transaction([
-    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E, F, G, H, I]]))
+    ...TABLES.map(table => owner.query("DELETE FROM " + table + " WHERE user_id = ANY($1)", [[A, B, C, D, E, F, G, H, I, J, K, L]]))
   ]);
   if (createdRole) {
     const [[{ schema }]] = await owner.transaction([owner`SELECT current_schema() AS schema`]);
@@ -583,6 +586,85 @@ test("reminders still send: the owner reads across accounts", { skip }, async ()
   assert.ok(summary.sent >= 1);
   const [[profile]] = await owner.transaction([owner`SELECT to_char(reminded_on, 'YYYY-MM-DD') AS day FROM profiles WHERE user_id = ${A}`]);
   assert.equal(profile.day, today);
+});
+
+// Turns reminders on for `userId` at the current UTC hour with a new device,
+// so a run at NOW finds it due, and returns the device's subscription.
+const remindWith = (userId, device) => store.run(userId, change({ op: "set-reminder", hour: NOW.getUTCHours(), timeZone: "UTC", subscription: device }));
+async function remindable(userId, name) {
+  const device = subscription(name + "-" + tag);
+  await store.run(userId, change({ op: "consent", version: CONSENT_VERSION }));
+  await remindWith(userId, device);
+  return device;
+}
+const remindedOn = async userId => (await owner.transaction([owner`SELECT to_char(reminded_on, 'YYYY-MM-DD') AS day FROM profiles WHERE user_id = ${userId}`]))[0][0]?.day ?? null;
+const deviceRow = async endpoint => (await owner.transaction([owner`
+  SELECT user_id, failed_count, (extract(epoch FROM failed_since) * 1000)::float8 AS failed_since FROM push_subscriptions WHERE endpoint = ${endpoint}`]))[0][0] ?? null;
+// One run at `now`, in which the push service answers `status` (or throws
+// it) for `endpoint` and takes every other device's reminder.
+const runWith = (endpoint, status, now = NOW) => {
+  const original = console.error;
+  console.error = () => {};
+  return sendReminders({ store, now, send: async target => {
+    if (target.endpoint !== endpoint) return 201;
+    if (status instanceof Error) throw status;
+    return status;
+  } }).finally(() => { console.error = original; });
+};
+
+test("a run no device took the reminder from leaves reminded_on as it was, and the next run in the window sends", { skip }, async () => {
+  const { endpoint } = await remindable(J, "rls-test-retry");
+  await owner.transaction([owner`UPDATE profiles SET reminded_on = ${daysAgo(1)}::date WHERE user_id = ${J}`]);
+  for (const status of [503, 429, Object.assign(new Error("timed out"), { name: "TimeoutError" })]) {
+    const summary = await runWith(endpoint, status);
+    assert.ok(summary.retry >= 1, String(status));
+    assert.equal(await remindedOn(J), daysAgo(1), "back to its earlier value after " + status);
+    assert.equal((await deviceRow(endpoint)).failed_count, 0, String(status) + " doesn't count toward forgetting the device");
+  }
+  await runWith(endpoint, 201);
+  assert.equal(await remindedOn(J), today, "the next run sent it");
+  const sent = [];
+  await sendReminders({ store, now: NOW, send: async target => { sent.push(target.endpoint); return 201; } });
+  assert.ok(!sent.includes(endpoint), "and no later run that day sends again");
+});
+
+test("a release never undoes a later claim, and overlapping runs can't both claim an account", { skip }, async () => {
+  await remindable(K, "rls-test-release");
+  await owner.transaction([owner`UPDATE profiles SET reminded_on = ${daysAgo(-1)}::date WHERE user_id = ${K}`]);
+  await store.releaseReminders([{ userId: K, day: today, previous: daysAgo(1) }]);
+  assert.equal(await remindedOn(K), daysAgo(-1), "claimed for another day since: left alone");
+  await owner.transaction([owner`UPDATE profiles SET reminded_on = ${today}::date WHERE user_id = ${K}`]);
+  await store.releaseReminders([{ userId: K, day: today, previous: null }]);
+  assert.equal(await remindedOn(K), null, "back to never reminded");
+  const claims = await Promise.all([0, 1].map(() => store.claimReminders([{ userId: K, day: today }])));
+  assert.deepEqual(claims.map(rows => rows.length).sort(), [0, 1], "one run claims it, the other gets nothing");
+  const [row] = claims.find(rows => rows.length);
+  assert.deepEqual([row.userId, row.previous, row.failedCount, row.failedSince], [K, null, 0, null]);
+});
+
+test("refusals are counted on the device, a delivery resets them, and a device refused for a week is forgotten", { skip }, async () => {
+  const device = await remindable(L, "rls-test-refused");
+  const { endpoint } = device;
+  await runWith(endpoint, 403);
+  assert.deepEqual(await deviceRow(endpoint), { user_id: L, failed_count: 1, failed_since: NOW.getTime() });
+  assert.equal(await remindedOn(L), null, "released: no device took it");
+  await runWith(endpoint, 400);
+  assert.deepEqual(await deviceRow(endpoint), { user_id: L, failed_count: 2, failed_since: NOW.getTime() }, "the run's start stays");
+  await runWith(endpoint, 201);
+  assert.deepEqual(await deviceRow(endpoint), { user_id: L, failed_count: 0, failed_since: null }, "a delivery starts again");
+  // Turning reminders on again with the device starts its count again too.
+  await owner.transaction([owner`UPDATE push_subscriptions SET failed_count = 2, failed_since = now() WHERE endpoint = ${endpoint}`]);
+  await remindWith(L, device);
+  assert.equal((await deviceRow(endpoint)).failed_count, 0);
+  // Two refusals, the first 7 days ago: the third is one too many.
+  const weekAgo = new Date(NOW.getTime() - 7 * 86_400_000);
+  await owner.transaction([owner`UPDATE push_subscriptions SET failed_count = 2, failed_since = ${weekAgo.toISOString()}::timestamptz WHERE endpoint = ${endpoint}`,
+    owner`UPDATE profiles SET reminded_on = NULL WHERE user_id = ${L}`]);
+  const summary = await runWith(endpoint, 400);
+  assert.ok(summary.dropped >= 1);
+  assert.equal(await deviceRow(endpoint), null, "forgotten");
+  const [[profile]] = await owner.transaction([owner`SELECT reminder_hour FROM profiles WHERE user_id = ${L}`]);
+  assert.equal(profile.reminder_hour, null, "its last device: reminders are off");
 });
 
 test("importing, deleting the data and deleting the account work as the app's role", { skip }, async () => {

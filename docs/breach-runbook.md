@@ -64,7 +64,7 @@ Neon's restore history holds 6 hours on the Free plan. To keep the database as i
 - **Which tables and when.** The data is in `profiles`, `weigh_ins`, `waist_measurements` and `push_subscriptions` (see `server/schema.mjs`), all keyed by Clerk `user_id`.
   - `profiles` holds height, sex, the goal, units, preferences, the reminder hour and time zone, and the consent version and time.
   - `weigh_ins` holds weights and notes.
-  - `push_subscriptions` holds each device's endpoint and keys.
+  - `push_subscriptions` holds each device's endpoint and keys, and a count of recent refusals by its push service.
   - Work out which of these the attacker could read, and for which period.
 - **Whose.** List the affected `user_id`s with a query on the tables in question, for example `SELECT DISTINCT user_id FROM weigh_ins`. Match them to email addresses in the Clerk Dashboard. The database holds no emails.
 - **Where they live.** The deadlines below depend on where people live, which Baseline doesn't record. The `time_zone` of those with reminders gives a rough idea. Otherwise treat everyone as possibly in each place below.
