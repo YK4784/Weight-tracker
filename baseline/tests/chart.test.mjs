@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SPARK_MIN_SPAN, SPARK_SIZE, calendarTicks, forecastWording, goalRange, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, sparklineView, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
+import { GOAL_MIN_PX, SPARK_MIN_SPAN, SPARK_SIZE, calendarTicks, forecastWording, goalDates, goalLineStart, goalRange, goalSegments, goalRangeWords, lineParts, nearestIndex, rangeStart, roomForStems, separateLabel, sparklineView, stoneTick, weekdayOf, weekends, yDomain } from "../dist/chart.mjs";
 import { KG_PER_LB, THIN_COUNT, calculateTrend, dateOf, dayOf, forecastTrend, formatAmount, formatRange, goalsOf, monthlyReports, normalizeGoal, normalizeState, spokenRange, spokenWeight, weightParts, yearlyReports } from "../dist/model.mjs";
 
 const points = [{ average: 70, weight: 70.5 }, { average: 69.8, weight: null }, { average: 69.6, weight: 69.2 }];
@@ -835,4 +835,124 @@ test("a year draws each goal over its own dates, past goals included", () => {
   assert.equal(y2026.view.ranges.length, 1);
   assert.equal(y2026.view.ranges[0].x + y2026.view.ranges[0].width, y2026.view.goals[0].x2);
   assert.ok(y2026.view.low > 75, "the far goal leaves the scale alone");
+});
+
+// The weight chart's and the printed chart's goals (goalSegments), over a
+// plot from START to END, days counted as dayOf counts them.
+const SEG_START = dayOf("2026-06-01");
+const SEG_END = dayOf("2026-12-04");
+const segGoal = (weight, startDate, extra = {}) => ({ weight, startDate, startWeight: 90, rate: null, milestones: 4, stay: null, stayRange: null, ...extra });
+const pastSeg = (weight, startDate, endDate, extra = {}) => ({ id: "goal-" + startDate, ...segGoal(weight, startDate, extra), endDate });
+const segments = (goals, domain = {}) => goalSegments(goals, { start: SEG_START, end: SEG_END, ...domain });
+// A plot 600 px wide from 40 px, as the caller maps days.
+const segX = day => 40 + (day - SEG_START) / (SEG_END - SEG_START) * 600;
+
+test("with no past goals, the current goal runs across the whole plot, as it always has", () => {
+  const goal = segGoal(70, "2026-11-01");
+  const view = segments([goal]);
+  assert.deepEqual(view.past, []);
+  assert.deepEqual(view.current, { goal, weight: 70, band: null, from: SEG_START, to: SEG_END });
+  // From the plot's left edge, wherever the goal started.
+  assert.equal(goalLineStart(view.current.from, SEG_START, segX, 40, 640), 40);
+  assert.deepEqual(segments([segGoal(70, "2020-01-01")]).current.from, SEG_START);
+  assert.deepEqual(goalSegments([], { start: SEG_START, end: SEG_END }), { current: null, past: [] });
+  assert.deepEqual(goalSegments(null, { start: SEG_START, end: SEG_END }), { current: null, past: [] });
+});
+
+test("a handover inside the plot draws the past goal up to it and the current goal on from it, meeting on one day", () => {
+  const past = pastSeg(82, "2026-03-01", "2026-09-15");
+  const goal = segGoal(75, "2026-09-15");
+  const view = segments([past, goal]);
+  const handover = dayOf("2026-09-15");
+  assert.deepEqual(view.past, [{ goal: past, weight: 82, from: SEG_START, to: handover }]);
+  assert.equal(view.current.from, handover);
+  assert.equal(view.current.to, SEG_END);
+  assert.equal(goalLineStart(view.current.from, SEG_START, segX, 40, 640), segX(handover));
+  assert.equal(segX(view.past[0].to), goalLineStart(view.current.from, SEG_START, segX, 40, 640));
+  // A past goal that started inside the plot starts there.
+  const later = pastSeg(82, "2026-07-01", "2026-09-15");
+  assert.equal(segments([later, goal]).past[0].from, dayOf("2026-07-01"));
+  // Two past goals in a row meet too, and the current goal starts at the newest's end.
+  const older = pastSeg(85, "2026-01-01", "2026-07-01");
+  const two = segments([older, later, goal]);
+  assert.deepEqual(two.past.map(segment => [segment.weight, segment.from, segment.to]), [[85, SEG_START, dayOf("2026-07-01")], [82, dayOf("2026-07-01"), handover]]);
+  assert.equal(two.current.from, handover);
+});
+
+test("a past goal that ended before the plot starts draws nothing, and the current goal runs from the left edge", () => {
+  const goal = segGoal(75, "2026-05-01");
+  for (const endDate of ["2026-05-01", "2026-06-01"]) {
+    const view = segments([pastSeg(82, "2026-01-01", endDate), goal]);
+    assert.deepEqual(view.past, [], endDate);
+    assert.equal(view.current.from, SEG_START, endDate);
+    assert.equal(goalLineStart(view.current.from, SEG_START, segX, 40, 640), 40);
+  }
+  // A goal that ended on the plot's second day has a day's width.
+  assert.equal(segments([pastSeg(82, "2026-01-01", "2026-06-02"), goal]).past[0].to, SEG_START + 1);
+});
+
+test("a past goal outside the axis the rest of the chart needs is left out, so the axis never widens for it", () => {
+  const goal = segGoal(75, "2026-09-15");
+  const points = [{ average: 76, weight: 76.4 }, { average: 74.5, weight: 74 }];
+  for (const unit of ["kg", "lb"]) {
+    const scale = unit === "kg" ? 1 : 1 / KG_PER_LB;
+    const scaled = points.map(point => ({ average: point.average * scale, weight: point.weight * scale }));
+    const domain = yDomain(scaled, goal.weight * scale);
+    const far = pastSeg(95, "2026-03-01", "2026-09-15");
+    const near = pastSeg(76, "2026-03-01", "2026-09-15");
+    const view = segments([far, goal], { bottom: domain.bottom, top: domain.top, scale });
+    assert.deepEqual(view.past, [], unit);
+    // The current goal still hands over on the past goal's end day.
+    assert.equal(view.current.from, dayOf("2026-09-15"), unit);
+    assert.deepEqual(segments([near, goal], { bottom: domain.bottom, top: domain.top, scale }).past.map(segment => segment.weight), [76], unit);
+    // Just inside the padding still draws; just past it doesn't.
+    assert.equal(segments([pastSeg(domain.top / scale - .01, "2026-03-01", "2026-09-15"), goal], { ...domain, scale }).past.length, 1, unit);
+    assert.equal(segments([pastSeg(domain.top / scale + .01, "2026-03-01", "2026-09-15"), goal], { ...domain, scale }).past.length, 0, unit);
+    assert.equal(segments([pastSeg(domain.bottom / scale - .01, "2026-03-01", "2026-09-15"), goal], { ...domain, scale }).past.length, 0, unit);
+  }
+});
+
+test("a current goal started on the plot's last day keeps a stub of GOAL_MIN_PX before its label", () => {
+  assert.equal(GOAL_MIN_PX, 24);
+  const view = segments([pastSeg(82, "2026-03-01", "2026-12-04"), segGoal(75, "2026-12-04")]);
+  assert.equal(view.current.from, SEG_END);
+  assert.equal(goalLineStart(view.current.from, SEG_START, segX, 40, 640), 640 - GOAL_MIN_PX);
+  // So does one whose handover falls a day before, closer than the stub.
+  const dayBefore = segments([pastSeg(82, "2026-03-01", "2026-12-03"), segGoal(75, "2026-12-03")]);
+  assert.ok(segX(dayBefore.current.from) > 640 - GOAL_MIN_PX);
+  assert.equal(goalLineStart(dayBefore.current.from, SEG_START, segX, 40, 640), 640 - GOAL_MIN_PX);
+  // A handover further back than the stub starts the line at the handover.
+  const earlier = segments([pastSeg(82, "2026-03-01", "2026-11-01"), segGoal(75, "2026-11-01")]);
+  assert.equal(goalLineStart(earlier.current.from, SEG_START, segX, 40, 640), segX(dayOf("2026-11-01")));
+  // A handover after the plot's last day (as on the printed chart, after the last weigh-in) is the last day.
+  assert.equal(goalSegments([pastSeg(82, "2026-03-01", "2026-12-06"), segGoal(75, "2026-12-06")], { start: SEG_START, end: SEG_END }).current.from, SEG_END);
+});
+
+test("the current goal's band covers its own days, from the handover, and past goals have no band", () => {
+  const around = { stay: "around", stayRange: 1 };
+  const goal = segGoal(75, "2026-09-15", around);
+  const view = segments([pastSeg(82, "2026-03-01", "2026-09-15", around), goal]);
+  assert.deepEqual(view.current.band, { low: 74, high: 76 });
+  assert.equal(view.current.from, dayOf("2026-09-15"));
+  assert.equal(view.past.length, 1);
+  assert.ok(!("band" in view.past[0]));
+  assert.equal(segments([goal]).current.from, SEG_START);
+  assert.equal(segments([segGoal(75, "2026-09-15")]).current.band, null);
+});
+
+test("a past goal that lasted one day draws a day's width, and one replaced the day it started draws nothing", () => {
+  const goal = segGoal(75, "2026-09-16");
+  const oneDay = segments([pastSeg(82, "2026-09-15", "2026-09-16"), goal]);
+  assert.deepEqual(oneDay.past.map(segment => [segment.from, segment.to]), [[dayOf("2026-09-15"), dayOf("2026-09-16")]]);
+  const sameDay = segments([pastSeg(82, "2026-09-16", "2026-09-16"), goal]);
+  assert.deepEqual(sameDay.past, []);
+  assert.equal(sameDay.current.from, dayOf("2026-09-16"));
+  // A past goal without a current one is still drawn, and a goal without a weight is left out.
+  assert.deepEqual(segments([pastSeg(82, "2026-03-01", "2026-09-15")]), { current: null, past: [{ goal: pastSeg(82, "2026-03-01", "2026-09-15"), weight: 82, from: SEG_START, to: dayOf("2026-09-15") }] });
+  assert.equal(segments([{ ...goal, weight: null }]).current, null);
+});
+
+test("a past goal's dates read from its start through its end, with the year once within a year", () => {
+  assert.equal(goalDates(pastSeg(82, "2026-06-01", "2026-11-20")), "Jun 1 through Nov 20, 2026");
+  assert.equal(goalDates(pastSeg(82, "2025-12-01", "2026-01-20")), "Dec 1, 2025 through Jan 20, 2026");
 });

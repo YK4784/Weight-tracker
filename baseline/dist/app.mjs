@@ -976,6 +976,8 @@ function printChart(view) {
     if (date.grid) chart.append(svg("line", { class: "print-grid-v", x1: date.grid.x, x2: date.grid.x, y1: date.grid.y1, y2: date.grid.y2 }));
     chart.append(text(date, { "text-anchor": "middle" }));
   }
+  // Past goals are gray hairlines over their own days, under the goal's line.
+  for (const line of view.pastGoals) chart.append(svg("line", { class: "print-goal-past", x1: line.x1, x2: line.x2, y1: line.y, y2: line.y }));
   if (view.goal) chart.append(svg("line", { class: "print-goal", x1: view.goal.x1, x2: view.goal.x2, y1: view.goal.y, y2: view.goal.y }));
   for (const piece of view.pieces) chart.append(svg("path", { class: piece.thin ? "print-avg is-thin" : "print-avg", d: piece.d }));
   for (const point of view.points) chart.append(svg("circle", { class: point.thin ? "print-avg-single is-thin" : "print-avg-single", cx: point.cx, cy: point.cy, r: 2.5 }));
@@ -1171,7 +1173,7 @@ function drawChart(announce = false) {
   const span = dayOf(today) - rangeStart(trend, range, today) + 1;
   const forecast = trendForecast ? forecastTrend(state.entries, today, forecastReach(span), unit()) : null;
   showTrendForecast(forecast, announce);
-  chart.update(trend, range, today, state.goal, unit(), forecast);
+  chart.update(trend, range, today, goalsOf(state), unit(), forecast);
 }
 
 // The first weeks of a loss often include water, which makes the pace look

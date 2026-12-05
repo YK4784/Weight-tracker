@@ -182,6 +182,38 @@ for (const theme of THEMES) {
           await expectNoSideScroll(page);
         });
 
+        // The overview on All with a past goal before the goal there is now, so
+        // the past goal's line and its key show, and the printed summary of the
+        // same log, as it prints, with the past goal's line on its chart.
+        const handedOver = () => ({
+          ...seededLog(60),
+          goal: { weight: 79, startDate: "2026-11-20", startWeight: 81, rate: null, milestones: 4, stay: "around", stayRange: 0.5 },
+          pastGoals: [{ id: "goal-earlier", weight: 81.5, startDate: "2026-10-01", startWeight: 84, rate: null, milestones: 4, stay: null, stayRange: null, endDate: "2026-11-20" }]
+        });
+        test("the overview with a past goal on the chart", async ({ page, store }) => {
+          store.seed(USER_ID, handedOver());
+          await open(page, { theme, width, hash: "#overview" });
+          await expect(page.locator("#overview-view")).toBeVisible();
+          await page.locator('[data-range="all"]').click();
+          await expect(page.locator("#trend-chart .goal-past")).toHaveCount(1);
+          await expect(page.locator("#legend-past-goal")).toBeVisible();
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
+        test("the printed summary with a past goal on its chart", async ({ page, store }) => {
+          await page.addInitScript(() => { window.print = () => {}; });
+          store.seed(USER_ID, handedOver());
+          await open(page, { theme, width, hash: "#your-data" });
+          await page.locator("#print-data").click();
+          await page.emulateMedia({ media: "print" });
+          await expect(page.locator("#print-summary line.print-goal-past")).toHaveCount(1);
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await page.emulateMedia({ media: "screen" });
+        });
+
         // The monthly summary's small charts, with a goal to stay around set
         // partway through November, so December's and November's show the
         // goal's line and band, and a past goal to stay around before it, so
