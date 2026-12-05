@@ -301,3 +301,20 @@ test("a database error while recording outcomes still releases the accounts nobo
   assert.deepEqual(store.accounts.map(item => item.remindedOn), ["2026-11-21", "2026-11-22"]);
   assert.deepEqual(store.calls.removed, ["https://fcm.googleapis.com/a2"]);
 });
+
+test("when releasing fails too, the run fails with the first error; a release that fails alone fails the run", async () => {
+  const run = async (recordFails) => {
+    const store = fakeStore([account(8, "UTC", null, "a")], [{ userId: "a", endpoint: "https://fcm.googleapis.com/1" }]);
+    if (recordFails) store.recordDeliveries = async () => { throw Object.assign(new Error("record"), { code: "first" }); };
+    store.releaseReminders = async () => { throw Object.assign(new Error("release"), { code: "second" }); };
+    const original = console.error;
+    console.error = () => {};
+    try {
+      return await sendReminders({ store, now: at("2026-11-22T08:05:00Z"), send: async () => 400 }).catch(error => error.code);
+    } finally {
+      console.error = original;
+    }
+  };
+  assert.equal(await run(true), "first");
+  assert.equal(await run(false), "second");
+});

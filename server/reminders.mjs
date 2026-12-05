@@ -117,7 +117,7 @@ export async function sendReminders({ store, send, now = new Date() }) {
   summary.gone = gone.length;
   if (gone.length) await store.removeDevices(gone).catch(error => { failure ??= error; });
   summary.retry = release.size;
-  if (release.size) await store.releaseReminders([...release.values()]);
+  if (release.size) await store.releaseReminders([...release.values()]).catch(error => { failure ??= error; });
   if (failure) throw failure;
   return summary;
 }

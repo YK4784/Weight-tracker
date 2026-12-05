@@ -487,9 +487,15 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     // many it forgot.
     async recordDeliveries({ delivered = [], refused = [], now = new Date(), forgetAfter }) {
       await ensureSchema();
+      // On its own, so a delivery's reset holds even if the refusals' part fails.
+      if (delivered.length) {
+        await owner.transaction([
+          owner`UPDATE push_subscriptions SET failed_count = 0, failed_since = NULL WHERE endpoint = ANY(${delivered}::text[]) AND failed_count > 0`
+        ]);
+      }
+      if (!refused.length) return 0;
       const endpoints = refused.map(item => item.endpoint);
       const results = await owner.transaction([
-        owner`UPDATE push_subscriptions SET failed_count = 0, failed_since = NULL WHERE endpoint = ANY(${delivered}::text[]) AND failed_count > 0`,
         owner`UPDATE push_subscriptions s SET failed_count = s.failed_count + 1, failed_since = COALESCE(s.failed_since, ${now.toISOString()}::timestamptz)
             FROM unnest(${endpoints}::text[], ${refused.map(item => item.enrolledAt)}::timestamptz[]) AS r(endpoint, enrolled_at)
             WHERE s.endpoint = r.endpoint AND s.created_at = r.enrolled_at`,
