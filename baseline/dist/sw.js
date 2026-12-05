@@ -103,8 +103,9 @@ const CURRENT = new URL("__baseline/current", self.location).href;
 const PAGE = new URL("__baseline/page/", self.location).href;
 const NETWORK = "network";
 
-// The records already read or written, by client id, so most files needn't
-// wait on the cache.
+// The records already read or written, by client id, as { source, at }, so
+// most files needn't wait on the cache. A record the cache couldn't take
+// lives only here, and prune keeps its set too.
 const sources = new Map();
 
 // Fills the first set, and a new version takes over at once. A file that
@@ -172,9 +173,10 @@ const recordKey = clientId => PAGE + encodeURIComponent(clientId);
 // long as this worker, and the page still gets its answer.
 async function record(clientId, source) {
   if (!clientId) return;
-  sources.set(clientId, source);
+  const at = Date.now();
+  sources.set(clientId, { source, at });
   try {
-    await (await caches.open(CACHE)).put(recordKey(clientId), new Response(JSON.stringify({ source, at: Date.now() })));
+    await (await caches.open(CACHE)).put(recordKey(clientId), new Response(JSON.stringify({ source, at })));
   } catch { /* Kept in memory only. */ }
 }
 
@@ -200,11 +202,11 @@ const pageFromCopy = (page, keys) => exclusive(async () => {
 // Where a page's files come from, or null for a page without a record.
 async function sourceOf(clientId) {
   if (!clientId) return null;
-  if (sources.has(clientId)) return sources.get(clientId);
+  if (sources.has(clientId)) return sources.get(clientId).source;
   const saved = await (await caches.open(CACHE)).match(recordKey(clientId));
   let source = null;
   try { source = saved ? (await saved.json()).source : null; } catch { /* Unreadable: no record. */ }
-  if (source) sources.set(clientId, source);
+  if (source) sources.set(clientId, { source, at: 0 });
   return source;
 }
 
@@ -239,14 +241,15 @@ async function fillSet() {
     // Fetched twice, and kept only if nothing changed in between: a deploy
     // that lands during the first pass changes a file by the second, so a
     // set never mixes two deploys.
-    const files = await within(REFRESH_TIMEOUT, (async () => {
+    // The time limit covers storing the files too, so a set that misses it
+    // is never made current.
+    await within(REFRESH_TIMEOUT, (async () => {
       const first = await fetchShell();
       const second = await fetchShell();
       for (let i = 0; i < SHELL.length; i++) if (!await sameBytes(first[i], second[i])) throw new Error("Changed while stored: " + SHELL[i]);
-      return first;
+      const set = await caches.open(name);
+      for (let i = 0; i < SHELL.length; i++) await set.put(new URL(SHELL[i], self.location).href, first[i]);
     })());
-    const set = await caches.open(name);
-    for (let i = 0; i < SHELL.length; i++) await set.put(new URL(SHELL[i], self.location).href, files[i]);
     // Current before it leaves `filling`, so prune never sees it as neither.
     await (await caches.open(CACHE)).put(CURRENT, new Response(name));
   } catch (error) {
@@ -278,6 +281,10 @@ const prune = () => exclusive(async () => {
     }
     sources.delete(clientId);
     await records.delete(key);
+  }
+  for (const [clientId, entry] of sources) {
+    if (open.has(clientId) || Date.now() - entry.at < RECORD_GRACE) keep.add(entry.source);
+    else sources.delete(clientId);
   }
   for (const name of names) {
     if (!name.startsWith(SETS) || keep.has(name)) continue;

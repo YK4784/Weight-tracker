@@ -51,11 +51,13 @@ function startWorker({ network = offline, windows = [], clients = () => [], navi
   const claimed = [];
   const opened = [];
   const shown = [];
+  // Writes fail in every cache over these stores, as when storage is full.
+  if (failWrites) stores.failWrites = true;
   const keyOf = key => new URL(typeof key === "string" ? key : key.url).href;
   class FakeCache {
     constructor() { this.entries = new Map(); }
     async put(key, response) {
-      if (failWrites) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      if (stores.failWrites) throw new DOMException("Quota exceeded", "QuotaExceededError");
       this.entries.set(keyOf(key), response);
     }
     async match(key) { return this.entries.get(keyOf(key))?.clone(); }
@@ -199,17 +201,31 @@ test("a deploy that lands while the copy is refreshed leaves no set mixing the t
   assert.deepEqual(await deployOf(worker.stores.get(await currentName(worker))), new Set(["B"]));
 });
 
-test("where the cache can't be written, pages still get their answers, and keep their source while the worker runs", async () => {
+test("where the cache can't be written, pages still get their answers, and keep their source and its set while the worker runs", async () => {
   let online = true;
+  let now = 0;
+  let served = deploy("A");
   const stores = new Map();
-  const network = request => online ? serve(deploy(request.mode === "navigate" ? "B" : "A"))(request) : offline();
-  await dispatch(startWorker({ network: serve(deploy("A")), stores }), "install");
-  const worker = startWorker({ network, stores, failWrites: true });
+  const network = request => online ? serve(served)(request) : offline();
+  await dispatch(startWorker({ network, stores, now: () => now }), "install");
+  const [a] = setsOf({ stores });
+  const worker = startWorker({ network, stores, failWrites: true, now: () => now, clients: () => [{ id: "page-old" }] });
+  served = deploy("B");
   assert.equal(await page(worker, "./", "page-new"), "B ./");
   online = false;
   assert.equal(await page(worker, "./", "page-old"), "A ./");
+  // Neither record reached the cache.
+  assert.deepEqual((await stores.get(CACHE).keys()).map(request => request.url), [at("__baseline/current")]);
   assert.equal(await text(worker, "app.mjs", "page-old"), "A app.mjs");
   assert.equal((await file(worker, "app.mjs", "page-new")).response.type, "error");
+  // Storage works again and deploy B becomes the copy, long after: set A stays for the open page.
+  stores.failWrites = false;
+  online = true;
+  now += 5 * 60_000;
+  assert.equal(await page(worker, "./", "page-b"), "B ./");
+  assert.deepEqual(setsOf(worker).sort(), [a, await currentName(worker)].sort());
+  online = false;
+  assert.equal(await text(worker, "importers.mjs", "page-old"), "A importers.mjs");
 });
 
 test("a refresh with one failing file leaves the copy exactly as it was, and the next whole one replaces it as a whole", async () => {
