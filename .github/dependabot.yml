@@ -1,0 +1,30 @@
+# Dependabot opens at most one version-update PR per ecosystem a month, into
+# main. Security updates aren't grouped: each still opens its own PR as soon as
+# GitHub knows about it (when Dependabot security updates are on for the repo).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      # @playwright/test stays in this group. CI installs the browser that
+      # matches it (`npx playwright install`), so a bump needs nothing else
+      # here. Browser tests run in Docker instead must use the image tag that
+      # matches the new version, mcr.microsoft.com/playwright:v<version>-noble.
+      npm:
+        applies-to: version-updates
+        patterns:
+          - "*"
