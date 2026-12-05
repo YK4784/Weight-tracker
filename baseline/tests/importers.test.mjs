@@ -200,6 +200,63 @@ test("a day with several readings keeps its earliest, by time or else by the fil
   assert.deepEqual(newest.warnings, ["1 date has more than one weigh-in. Baseline keeps the earliest of each day and leaves out the other one."]);
 });
 
+test("in a comma file, a quoted weight with a decimal comma reads as a spreadsheet wrote it, and \"1,234\" still doesn't", () => {
+  // Google Sheets and LibreOffice in a European language write the comma's cell in quotes.
+  const sheets = resolve(readCsv('Date,Weight (kg)\n2026-01-05,"84,5"\n2026-01-06,"84,2"\n'));
+  assert.deepEqual(rowsOf(sheets), [["2026-01-05", 84.5, null], ["2026-01-06", 84.2, null]]);
+  assert.deepEqual(sheets.rejected, []);
+  assert.deepEqual(rowsOf(resolve(readCsv('Date,Weight\n2026-01-05,"84,55 kg"\n2026-01-06,"13 st 2,5"\n'))), [["2026-01-05", 84.55, null], ["2026-01-06", lb(13 * 14 + 2.5), null]]);
+  // A comma followed by three digits is a thousands separator, not a decimal comma.
+  const thousands = resolve(readCsv('Date,Weight (kg)\n2026-01-05,"1,234"\n2026-01-06,84.5\n'));
+  assert.deepEqual(thousands.rejected.map(row => [row.place, row.weight, row.reason]), [["Row 2", "1,234", "Weight not recognized"]]);
+  assert.deepEqual(rowsOf(thousands), [["2026-01-06", 84.5, null]]);
+  // Unquoted, the comma splits the row as before, so 84,5 is 84 with a stray field.
+  assert.deepEqual(rowsOf(resolve(readCsv("Date,Weight (kg)\n2026-01-05,84,5\n"))), [["2026-01-05", 84, null]]);
+  // Semicolon and tab files read any decimal comma, as before.
+  assert.deepEqual(rowsOf(resolve(readCsv("Date;Weight (kg)\n2026-01-05;84,5\n2026-01-06;\"1,234\"\n"))), [["2026-01-05", 84.5, null], ["2026-01-06", 1.23, null]]);
+  assert.deepEqual(rowsOf(resolve(readCsv("Date\tWeight (kg)\n2026-01-05\t84,25\n"))), [["2026-01-05", 84.25, null]]);
+});
+
+test("rows with only empty fields, as Excel writes at the end of a file, are left out, and rows keep the file's numbers", () => {
+  const result = resolve(readCsv("Date,Weight (kg)\r\n2026-01-05,84.5\r\n,\r\n,\r\n"));
+  assert.deepEqual(rowsOf(result), [["2026-01-05", 84.5, null]]);
+  assert.deepEqual(result.rejected, []);
+  const records = parseCsv('a,b\n , \n"",""\n1,\n;\n', ",");
+  assert.deepEqual(records.map(record => [...record]), [["a", "b"], ["1", ""], [";"]]);
+  assert.deepEqual(records.map(record => record.line), [1, 4, 5], "the line each record starts on, empty ones counted");
+  // A row with a date and no weight still says so, under its own row number.
+  const missing = resolve(readCsv("Date,Weight (kg)\n,\n2026-01-05,\n2026-01-06,84.5\n"));
+  assert.deepEqual(missing.rejected.map(row => [row.place, row.reason]), [["Row 3", "No weight"]]);
+});
+
+test("with several files, each file's own order says which of a day's readings came first, whatever order they're chosen in", async () => {
+  const csv = (name, text) => new File([text], name);
+  const january = () => csv("jan.csv", "Date,Weight (kg)\n2026-01-30,85.2\n2026-01-31,85.0\n2026-02-01,84.9\n");
+  const february = () => csv("feb.csv", "Date,Weight (kg)\n2026-02-01,86.0\n2026-02-02,84.7\n2026-02-03,84.6\n");
+  for (const files of [[january(), february()], [february(), january()]]) {
+    const result = resolve(await readImportFiles(files));
+    assert.deepEqual(rowsOf(result).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84.9, null], files.map(file => file.name).join(" + "));
+    assert.equal(result.collapsed, 1);
+  }
+  // Newest first, each file is read from its end, and the earlier file still comes first.
+  const janNewest = () => csv("jan.csv", "Date,Weight (kg)\n2026-02-01,84.9\n2026-01-31,85.0\n2026-01-30,85.2\n");
+  const febNewest = () => csv("feb.csv", "Date,Weight (kg)\n2026-02-03,84.6\n2026-02-02,84.7\n2026-02-01,86.0\n");
+  for (const files of [[janNewest(), febNewest()], [febNewest(), janNewest()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84.9, null], files.map(file => file.name).join(" + "));
+  }
+  // A file listed newest first next to one listed oldest first: each keeps its own order.
+  const sameDay = () => csv("b.csv", "Date,Weight (kg)\n2026-02-05,84.1\n2026-02-04,84.3\n2026-02-04,84.2\n");
+  for (const files of [[january(), sameDay()], [sameDay(), january()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-04"), ["2026-02-04", 84.2, null]);
+  }
+  // Readings with times are still compared by their times.
+  const morning = () => csv("m.csv", "Date,Time,Weight (kg)\n2026-02-01,07:00,84.0\n");
+  const evening = () => csv("e.csv", "Date,Time,Weight (kg)\n2026-01-31,08:00,85.0\n2026-02-01,21:00,85.5\n");
+  for (const files of [[morning(), evening()], [evening(), morning()]]) {
+    assert.deepEqual(rowsOf(resolve(await readImportFiles(files))).find(row => row[0] === "2026-02-01"), ["2026-02-01", 84, null]);
+  }
+});
+
 test("notes are cleaned and cut to 100 characters, and the preview says so", () => {
   const long = "x".repeat(120);
   const result = resolve(readCsv('Date,Weight (kg),Comment\n2026-01-05,84.5,"two\nlines  here"\n2026-01-06,84.4,' + long + "\n2026-01-07,84.3,   \n"));
