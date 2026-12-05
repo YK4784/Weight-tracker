@@ -6,7 +6,7 @@ import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourForm
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
-import { Outbox, syncOutcome } from "./sync.mjs";
+import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
 import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell, yearEntries, yearView } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
@@ -44,6 +44,7 @@ const outbox = new Outbox(() => localStorage);
 const madeHere = new Map();
 let sending = []; // Changes that skip the outbox, sent and not yet answered: [{ change }].
 let syncing = null; // The running syncOutbox, or null.
+let waitingTurn = null; // The open log while its syncOutbox waits for another tab to finish sending the outbox (see sendOutbox), or null.
 let syncProblem = null; // Why the outbox stopped: "offline", "server", "sign-in" or "consent". Null when it didn't.
 let syncTimer; // Tries the outbox again while the device seems to have a connection.
 const SYNC_RETRY = 60_000;
@@ -209,6 +210,8 @@ function forgetConsent() {
 // order, and tries again on the next sign-in, `online` event, return to the
 // tab or SYNC_RETRY. A change the server turns down is dropped. Resolves once
 // it has stopped; while it runs, calling it again returns the same promise.
+// While it waits for another tab to finish sending, a change made here is
+// saved on this device at once, so the user isn't left waiting for it.
 function syncOutbox() {
   if (!syncing && account && !deleting) {
     const current = session;
@@ -217,15 +220,51 @@ function syncOutbox() {
       if (syncing === run) syncing = null;
       if (session === current) showLogStatus();
     });
+  } else if (syncing && waitingTurn === session) {
+    announceKept("tab");
   }
   return syncing;
 }
 
+// One tab at a time sends a user's outbox: the one holding its Web Lock (see
+// outboxLock in sync.mjs), for as long as it sends. A tab that finds the lock
+// taken leaves the sending to that tab, tells the user the changes made here
+// are saved on this device, and waits its turn. Once the lock is free, it
+// sends whatever is left, which is often nothing, since the other tab sends
+// every change in the outbox, this tab's too, and then reads the log again
+// for what that tab sent (see sentElsewhere).
+// A page that closes releases its lock, and one whose log has closed returns
+// at once, so no tab waits forever. Where there are no Web Locks, the tab
+// sends without one, as before them.
 async function sendOutbox(current) {
+  const locks = navigator.locks;
+  if (!locks) return sendItems(current);
+  const name = outboxLock(account.id);
+  let turn = false;
+  await locks.request(name, { ifAvailable: true }, async lock => {
+    if (!lock || session !== current) return;
+    turn = true;
+    await sendItems(current);
+  });
+  if (turn || session !== current) return;
+  waitingTurn = current;
+  announceKept("tab");
+  await locks.request(name, async () => {
+    if (waitingTurn === current) waitingTurn = null;
+    if (session === current) await sendItems(current);
+  });
+}
+
+// Sends the outbox, holding its lock where there is one (see sendOutbox).
+async function sendItems(current) {
   const userId = account.id;
   clearTimeout(syncTimer);
   syncProblem = null;
   let synced = false; // Whether a change that had waited on this device reached the server.
+  // The changes this page knew were waiting, and those it took out of the
+  // outbox itself, to tell the ones another tab sent meanwhile.
+  const known = [...outbox.items.map(item => item.id), ...madeHere.keys()];
+  const removed = new Set();
   showLogStatus();
   for (;;) {
     outbox.load();
@@ -251,6 +290,7 @@ async function sendOutbox(current) {
     if (outcome.remove) {
       outbox.edit(items => items.filter(other => other.id !== item.id));
       madeHere.delete(item.id);
+      removed.add(item.id);
     }
     if (outcome.kind === "saved") {
       receive(result.log);
@@ -276,22 +316,33 @@ async function sendOutbox(current) {
     syncProblem = outcome.problem;
     break;
   }
+  // Changes that another tab sent while this one waited its turn are no
+  // longer waiting here: the server's copy comes with the log read below.
+  const elsewhere = sentElsewhere(known.filter(id => !removed.has(id)), outbox.items);
+  for (const id of elsewhere) {
+    const local = madeHere.get(id);
+    if (!local) continue;
+    madeHere.delete(id);
+    if (!local.announced) local.kept?.();
+    local.resolve(null);
+  }
   if (syncProblem) {
     announceKept();
     // Without the agreement, trying again changes nothing until the user agrees (see agree).
     if (navigator.onLine !== false && syncProblem !== "consent") syncTimer = setTimeout(reconnect, SYNC_RETRY);
     return;
   }
-  if (!synced) return;
+  if (!synced && !elsewhere.length) return;
   // The last reply was the whole log, and reading it again picks up anything
   // another tab sent from this outbox.
-  notify("Synced.");
+  if (synced) notify("Synced.");
   setTimeout(refreshLog);
 }
 
 // Tells the user that changes made in this page that the server doesn't have
-// yet are saved on this device, once each.
-function announceKept() {
+// yet are saved on this device, once each. `reason` is why they're waiting
+// (see keptMessage).
+function announceKept(reason = syncProblem) {
   let told = false;
   let offer = null; // What one of them offers, if any (see changeState).
   for (const item of outbox.items) {
@@ -305,11 +356,7 @@ function announceKept() {
     told = true;
     offer = local.offer ?? offer;
   }
-  if (told) {
-    notify(syncProblem === "offline" ? "Saved on this device. It’ll sync when you’re back online."
-      : syncProblem === "consent" ? "Saved on this device. It’ll sync once you agree to the health data policy."
-      : "Saved on this device. It’ll sync once Baseline can reach your account.", offered(offer));
-  }
+  if (told) notify(keptMessage(reason), offered(offer));
   showLogStatus();
 }
 
@@ -1390,6 +1437,7 @@ function forgetChanges() {
   outbox.reset();
   sending = [];
   syncing = null;
+  waitingTurn = null;
   syncProblem = null;
   clearTimeout(syncTimer);
 }
