@@ -968,15 +968,28 @@ test("a Fitbit file's name settles a date that reads two ways, but never one the
   const settled = resolve(readJson(fitbitJson([...lone, { date: "20/04/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
   assert.equal(settled.ask.dateOrder, null);
   assert.deepEqual(settled.rows.map(row => row.date), ["2026-04-03", "2026-04-20"]);
+  const longYears = resolve(readJson(fitbitJson([{ date: "03/04/2026", weight: 180 }, { date: "20/04/2026", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(longYears.ask.dateOrder, null);
+  assert.deepEqual(longYears.rows.map(row => row.date), ["2026-04-03", "2026-04-20"]);
   // A date the name doesn't settle, as neither of its numbers is March, still asks, about that date.
   const unsettled = resolve(readJson(fitbitJson([...lone, { date: "05/06/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
   assert.equal(unsettled.ask.dateOrder.text, "Is 05/06/26 the 5th of June or May 6th?");
+  // A name that would put a date after today settles nothing, so 12/03/26 in December's file is asked about, never read as March 26th, 2012.
+  const december = resolve(readJson(fitbitJson([{ date: "12/03/26", weight: 180 }]), "weight-2026-12-01.json"), { unit: "lb" });
+  assert.equal(december.ask.dateOrder.text, "Is 12/03/26 the 12th of March or December 3rd?");
+  assert.equal(december.ready, false);
+  // Dates the name reads in both orders settle nothing either.
+  const both = resolve(readJson(fitbitJson([...lone, { date: "04/03/26", weight: 181 }]), "weight-2026-03-01.json"), { unit: "lb" });
+  assert.equal(both.ask.dateOrder.text, "Is 03/04/26 the 3rd of April or March 4th?");
+  // Short dates that sit closest year first stay year first, whatever the name's month.
+  const yearFirst = resolve(readJson(fitbitJson([{ date: "03/04/05", weight: 180 }, { date: "03/04/06", weight: 181 }]), "weight-2003-04-01.json"), { unit: "lb" });
+  assert.deepEqual(yearFirst.rows.map(row => row.date), ["2003-04-05", "2003-04-06"]);
   // Each of several files is settled by its own name.
-  const both = resolve(await readImportFiles([
+  const files = resolve(await readImportFiles([
     new File([fitbitJson([{ date: "04/05/26", weight: 179 }])], "weight-2026-04-01.json"), new File([fitbitJson(lone)], "weight-2026-03-01.json")
   ]), { unit: "lb" });
-  assert.equal(both.ask.dateOrder, null);
-  assert.deepEqual(both.rows.map(row => row.date), ["2026-03-04", "2026-04-05"]);
+  assert.equal(files.ask.dateOrder, null);
+  assert.deepEqual(files.rows.map(row => row.date), ["2026-03-04", "2026-04-05"]);
 });
 
 // TrendWeight's columns come from apps/web/src/lib/download/csv-export.ts in

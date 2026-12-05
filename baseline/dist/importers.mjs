@@ -832,10 +832,13 @@ export function readDate(text) {
 // ways (both numbers 12 or less, and different), and the rest don't settle
 // it. `example` is the first such date, for the question.
 // A date can carry the month its file's name gives (`month`, see readFitbit):
-// where only one of its numbers is that month, the name settles which way
-// round it is. That's only a hint: it counts when no date settles the order
-// itself, every date that reads two ways has one, and they all agree.
-// Otherwise `example` is the first date the name doesn't settle, if any.
+// where only one of its numbers is that month, the name says which way round
+// it is. That's only a hint, `hint`, and it's given when no date settles the
+// order itself, every date that reads two ways has one, and they all agree;
+// then nothing needs asking. Otherwise `example` is the first date the name
+// doesn't settle, if any. resolveImport takes the hint only where it fits
+// every date, and the dates' span (shortDateReading) still decides whether
+// short dates are year first.
 export function dateOrderOf(dates) {
   let dayFirst = false;
   let monthFirst = false;
@@ -853,9 +856,9 @@ export function dateOrderOf(dates) {
       else unnamed ??= { date, text };
     }
   }
-  let order = dayFirst === monthFirst ? null : dayFirst ? "day-first" : "month-first";
-  if (!dayFirst && !monthFirst && !unnamed && named.size === 1) order = [...named][0];
-  return { needed: Boolean(example) && !order, order, example: unnamed ?? example };
+  const order = dayFirst === monthFirst ? null : dayFirst ? "day-first" : "month-first";
+  const hint = !dayFirst && !monthFirst && !unnamed && named.size === 1 ? [...named][0] : null;
+  return { needed: Boolean(example) && !order && !hint, order, example: unnamed ?? example, hint };
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -1034,6 +1037,14 @@ export function resolveImport(file, { dateOrder = null, unit = null, today, time
   });
   const weights = file.readings.map(reading => readWeight(reading.weight, reading.decimalComma ?? file.decimalComma));
   const order = { ...dateOrderOf(dates) };
+  // A Fitbit file's name says which way round its dates are, as an answer
+  // would, but only where that leaves each of them real and no later than
+  // today. Otherwise the file is read, and asked about, as any other.
+  if (order.hint) {
+    const fits = dates.every(({ date }) => !date || date.yearFirst || calendarDate(date, order.hint, today, timeZone)?.date <= today);
+    if (fits) order.order = order.hint;
+    else order.needed = true;
+  }
   // Dates such as 26-01-05 may be year first, and their span may settle
   // which way round they are without asking.
   const short = shortDateReading(dates, order, today, timeZone);
