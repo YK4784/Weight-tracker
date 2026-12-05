@@ -23,10 +23,10 @@ export const DELETE_WORD = "delete";
 export const OPS_WITHOUT_CONSENT = ["consent", "delete-weight", "delete-waist", "clear-goal", "clear-reminder", "delete-data", "delete-account"];
 
 // Whether a change needs the account's agreement to the current policy (see
-// require_consent in schema.mjs). Reading the log never does.
+// require_consent_locked in schema.mjs). Reading the log never does.
 export const needsConsent = change => Boolean(change) && !OPS_WITHOUT_CONSENT.includes(change.op);
 
-// The SQLSTATE require_consent raises, and the error the store turns it into.
+// The SQLSTATE require_consent_locked raises, and the error the store turns it into.
 export const CONSENT_ERROR_CODE = "BL403";
 export class ConsentRequired extends Error {
   constructor() {

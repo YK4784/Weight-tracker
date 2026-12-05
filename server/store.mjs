@@ -53,7 +53,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
 
   // Every row that belongs to a user, in every table. A new table keyed by
   // user_id must be added here too (npm test checks). The profile goes first:
-  // a change already under way holds it (see require_consent in schema.mjs),
+  // a change already under way holds it (see require_consent_locked in schema.mjs),
   // so the deletion waits for that change to commit, and each later statement
   // then sees, and deletes, the rows it added. A change that starts after
   // finds no profile and is turned down.
@@ -336,7 +336,7 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       // user_id. The `true` keeps the setting to this transaction, so it never
       // carries over to another request on the same connection.
       const account = [sql`SELECT set_config('app.user_id', ${userId}, true)`];
-      const guard = needsConsent(change) ? [sql`SELECT require_consent(${userId}, ${CONSENT_VERSION})`] : [];
+      const guard = needsConsent(change) ? [sql`SELECT require_consent_locked(${userId}, ${CONSENT_VERSION})`] : [];
       const queries = writes(userId, change);
       let results;
       try {

@@ -431,7 +431,7 @@ test("the store sets the user for row-level security first, then checks the agre
   const [setting, guard, ...rest] = transactions[0];
   assert.match(setting.text, SETTING);
   assert.deepEqual(setting.params, ["user_1"]);
-  assert.match(guard.text, /^SELECT require_consent\(\$/);
+  assert.match(guard.text, /^SELECT require_consent_locked\(\$/);
   assert.deepEqual(guard.params, ["user_1", CONSENT_VERSION]);
   assert.equal(rest.length, 2 + 5, "the weigh-in's two writes, then the five reads");
   for (const op of ["delete-weight", "consent", "delete-data", "clear-goal"]) {
@@ -599,11 +599,18 @@ test("the log carries the agreement as the server recorded it", async () => {
 test("the agreement's columns and the guard are added to existing databases", () => {
   const columns = schema.find(text => /consent_version/.test(text));
   assert.match(columns, /ALTER TABLE profiles\s+ADD COLUMN IF NOT EXISTS consent_version text[^,]*,\s+ADD COLUMN IF NOT EXISTS consented_at timestamptz/);
-  const guard = schema.find(text => /require_consent/.test(text));
+  const guard = schema.find(text => /CREATE FUNCTION require_consent_locked\(/.test(text));
   assert.match(guard, /^DO \$\$/, "made once, in a block that can run again");
   assert.match(guard, /EXCEPTION WHEN duplicate_function OR unique_violation THEN NULL/);
   assert.match(guard, new RegExp("ERRCODE = '" + CONSENT_ERROR_CODE + "'"));
-  assert.match(guard, /FOR SHARE/);
+  // The lock the change's own update of the profile needs, so two changes for
+  // one account queue on the row instead of deadlocking, and a deletion still waits.
+  assert.match(guard, /FROM profiles WHERE user_id = account AND consent_version = version FOR NO KEY UPDATE;/);
+  // The first check stays as it was, for a deployment still running the older code.
+  const first = schema.find(text => /CREATE FUNCTION require_consent\(/.test(text));
+  assert.match(first, /FOR SHARE/);
+  assert.match(first, /EXCEPTION WHEN duplicate_function OR unique_violation THEN NULL/);
+  assert.ok(schema.indexOf(first) < schema.indexOf(guard));
 });
 
 test("the server takes the change that undoes a deletion as the app sends it", async () => {
@@ -685,7 +692,7 @@ test("an import adds weigh-ins only on dates the log doesn't have, to a batch of
   assert.equal(result.added, 2);
   const [setting, guard, profile, batch, insert] = transactions[0];
   assert.match(setting.text, SETTING);
-  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(guard.text, /^SELECT require_consent_locked\(/);
   assert.match(profile.text, /INSERT INTO profiles \(user_id, started\) VALUES \(\$, true\)\s+ON CONFLICT \(user_id\) DO UPDATE SET started = true/);
   assert.match(batch.text, /^INSERT INTO import_batches \(id, user_id, source\) VALUES \(\$, \$, \$\) ON CONFLICT \(id\) DO NOTHING$/);
   assert.deepEqual(batch.params, [BATCH, "user_1", "apple-health"]);
@@ -772,7 +779,7 @@ test("an import adds waist measurements only on dates the log doesn't have, to a
   const [setting, guard, profile, batch, insert] = transactions[0];
   assert.equal(transactions[0].length, 5 + 5);
   assert.match(setting.text, SETTING);
-  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(guard.text, /^SELECT require_consent_locked\(/);
   assert.match(profile.text, /INSERT INTO profiles \(user_id, started\) VALUES \(\$, true\)\s+ON CONFLICT \(user_id\) DO UPDATE SET started = true/);
   assert.match(batch.text, /^INSERT INTO import_batches \(id, user_id, source\) VALUES \(\$, \$, \$\) ON CONFLICT \(id\) DO NOTHING$/);
   assert.deepEqual(batch.params, [BATCH, "user_1", "baseline"]);
@@ -879,7 +886,7 @@ test("starting a new goal archives the whole goal and sets the new one in one st
   assert.equal(result.replaced, true);
   const [setting, guard, replace, ...reads] = transactions[0];
   assert.match(setting.text, SETTING);
-  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(guard.text, /^SELECT require_consent_locked\(/);
   assert.equal(reads.length, 5);
   const text = replace.text.replace(/\s+/g, " ").trim();
   // Every goal column, copied from the profile, only while there is a goal that started by the end date.
@@ -898,7 +905,7 @@ test("restoring a past goal moves it back to the profile exactly as kept, and ch
   const result = await store.run("user_1", parseOp({ op: "restore-goal", id: ARCHIVE }, NOW));
   assert.equal(result.restored, false);
   const [, guard, restore] = transactions[0];
-  assert.match(guard.text, /^SELECT require_consent\(/);
+  assert.match(guard.text, /^SELECT require_consent_locked\(/);
   assert.match(restore.text, /WITH restored AS \(DELETE FROM past_goals WHERE user_id = \$ AND id = \$ RETURNING \*\)/);
   assert.match(restore.text, /SELECT \$, true, goal_kg, start_date, start_kg, rate_kg_week, milestones, stay, stay_range_kg FROM restored/);
   assert.match(restore.text, /goal_rate_kg_week = excluded\.goal_rate_kg_week/);
@@ -1008,8 +1015,8 @@ test("an import adds past goals the account doesn't have, to a batch of this acc
   const [setting, guard, profile, batch, insert] = transactions[0];
   assert.equal(transactions[0].length, 5 + 5);
   assert.match(setting.text, SETTING);
-  assert.match(guard.text, /^SELECT require_consent\(/);
-  // The profile's upsert holds its row, so a second import at once waits for this one.
+  assert.match(guard.text, /^SELECT require_consent_locked\(/);
+  // The guard holds the profile's row, so a second import at once waits for this one.
   assert.match(profile.text, /INSERT INTO profiles \(user_id, started\) VALUES \(\$, true\)\s+ON CONFLICT \(user_id\) DO UPDATE SET started = true/);
   assert.match(batch.text, /^INSERT INTO import_batches \(id, user_id, source\) VALUES \(\$, \$, \$\) ON CONFLICT \(id\) DO NOTHING$/);
   assert.deepEqual(batch.params, [BATCH, "user_1", "baseline"]);
