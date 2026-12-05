@@ -4,7 +4,7 @@ import test from "node:test";
 import { outboxKeyFor, readOutbox, writeOutbox } from "../dist/account.mjs";
 import { AuthSetupError } from "../dist/auth.mjs";
 import { Refused, Unreachable, turnedDown } from "../dist/request.mjs";
-import { Outbox, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
+import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
 
 const USER = "user_a";
 
@@ -262,4 +262,26 @@ test("starting over empties the outbox and goes back to storage, for the next us
   outbox.load();
   assert.deepEqual(outbox.items, []);
   assert.deepEqual(ids(readOutbox(storage, USER)), ["1"]);
+});
+
+test("each user's outbox has its own lock, so tabs take turns only over the same outbox", () => {
+  assert.equal(outboxLock("user_a"), "baseline.outbox:user_a");
+  assert.notEqual(outboxLock("user_a"), outboxLock("user_b"));
+});
+
+test("sentElsewhere finds the changes this page knew of that another tab took out of the outbox", () => {
+  const items = [weighIn("2"), weighIn("4", "2026-11-22")];
+  assert.deepEqual(sentElsewhere(new Map([["1", {}], ["2", {}], ["3", {}]]).keys(), items), ["1", "3"]);
+  assert.deepEqual(sentElsewhere(["2", "4"], items), []);
+  assert.deepEqual(sentElsewhere([], items), []);
+  assert.deepEqual(sentElsewhere(["1", "2"], []), ["1", "2"]);
+});
+
+test("keptMessage says why a change saved on this device hasn't synced yet", () => {
+  assert.equal(keptMessage("offline"), "Saved on this device. It’ll sync when you’re back online.");
+  assert.equal(keptMessage("consent"), "Saved on this device. It’ll sync once you agree to the health data policy.");
+  assert.equal(keptMessage("tab"), "Saved on this device. It’ll sync once another Baseline tab has finished syncing.");
+  for (const reason of ["server", "sign-in", null]) {
+    assert.equal(keptMessage(reason), "Saved on this device. It’ll sync once Baseline can reach your account.", String(reason));
+  }
 });
