@@ -1,3 +1,7 @@
+// The advisory lock that cold starts take in turn to apply the schema: any
+// number, as long as nothing else on the database uses it.
+const SCHEMA_LOCK = 4108201901;
+
 // Adds `columns` to `table`, each a column definition as ADD COLUMN takes it,
 // but only while one of them is missing. ADD COLUMN IF NOT EXISTS takes the
 // table's AccessExclusiveLock before it finds the column is there, and holds
@@ -37,6 +41,13 @@ const createIndex = (name, table, columns) => `DO $$
 // there. Every table holds rows keyed by the Clerk user_id, and deleting an
 // account or its data deletes them from each (see deleteRows in store.mjs).
 export const schema = [
+  // Cold starts apply the schema one at a time. Two that both find something
+  // missing could otherwise each take a lock the other then waits for, such as
+  // the ShareLock of a new index and the AccessExclusiveLock of a new column
+  // on the same table, and deadlock. The lock is the transaction's, so it ends
+  // when the schema commits or fails. It's an advisory lock, not a table's, so
+  // the app's requests never wait for it.
+  `SELECT pg_advisory_xact_lock(${SCHEMA_LOCK})`,
   `CREATE TABLE IF NOT EXISTS profiles (
     user_id text PRIMARY KEY,
     started boolean NOT NULL DEFAULT false,

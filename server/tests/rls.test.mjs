@@ -235,6 +235,15 @@ test("a database made before later columns and indexes gets them, and ends the s
     assert.ok(!older.some(row => ["profiles.goal_stay_range_kg", "profiles.preferences", "past_goals.import_batch", "import_batches_user_id"].includes(row.name)));
     await inScratch(applySchema());
     assert.deepEqual((await inScratch([shape()]))[0], fresh);
+    // Several cold starts at once, after a deploy that adds a column and an
+    // index to one table: they take turns, so none deadlocks or fails.
+    await inScratch([
+      owner.query("ALTER TABLE past_goals DROP COLUMN import_batch"),
+      owner.query("DROP INDEX " + scratch + ".past_goals_user_id")
+    ]);
+    const starts = await Promise.allSettled(Array.from({ length: 6 }, () => inScratch(applySchema())));
+    assert.deepEqual(failures(starts), "[]");
+    assert.deepEqual((await inScratch([shape()]))[0], fresh);
   } finally {
     await owner.query("DROP SCHEMA " + scratch + " CASCADE");
     await owner.query("DROP SCHEMA " + decoy + " CASCADE");
