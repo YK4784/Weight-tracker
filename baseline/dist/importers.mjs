@@ -24,8 +24,9 @@ export class ImportError extends Error {
 // from (a key of IMPORT_SOURCES in model.mjs), and each reading as written.
 // A reading is { place, date, weight, unit, note, source? }: `place` says where
 // it is in the file ("Row 14"), `date` and `weight` are as written, `unit` is
-// the unit the file states for it, or null, and `source` is a weigh-in's own
-// source in Baseline's export. `decimalComma` says whether "84,5" is a weight
+// the unit the file states for it, or null, `source` is a weigh-in's own
+// source in Baseline's export, and `month` is the month a Fitbit file's name
+// says its weigh-ins are in (see readFitbit). `decimalComma` says whether "84,5" is a weight
 // (see readWeight); a CSV reading carries its own, which wins.
 // `warnings` are things to tell the user about the file as a whole.
 // `restore` is what Baseline's JSON export holds beside its weigh-ins that an
@@ -391,15 +392,21 @@ function readBaselineJson(data) {
 // Data/weight-YYYY-MM-DD.json), one a month: [{ logId, weight, bmi, date,
 // time, source }]. Neither the date's format nor the weight's unit is
 // documented, so dates are read as any file's are, and the user confirms the unit.
+// Each reading carries the month the file's name gives (`month`), which
+// settles a date that reads two ways, such as 03/04/26 in March's file (see
+// dateOrderOf). A file named otherwise gives none.
 const isFitbit = data => Array.isArray(data) && data.some(item => item && typeof item === "object" && "logId" in item && "bmi" in item);
+const FITBIT_NAME = /^weight-\d{4}-(\d{2})-\d{2}\.json$/i;
 
-function readFitbit(data) {
+function readFitbit(data, name) {
+  const month = Number(FITBIT_NAME.exec(name)?.[1]);
   const readings = data.filter(item => item && typeof item === "object").map((item, index) => ({
     place: "Weigh-in " + (index + 1),
     date: [item.date, item.time].filter(part => typeof part === "string" && part).join(" "),
     weight: item.weight ?? "",
     unit: null,
-    note: null
+    note: null,
+    ...month >= 1 && month <= 12 && { month }
   }));
   return read("fitbit", readings);
 }
@@ -408,7 +415,7 @@ export function readJson(text, name = "") {
   let data;
   try { data = JSON.parse(text.replace(/^\uFEFF/, "")); } catch { throw new ImportError("This file isn’t valid JSON, so Baseline can’t read it."); }
   if (data?.format === "baseline-export") return readBaselineJson(data);
-  if (isFitbit(data) || Array.isArray(data) && !data.length && /^weight-\d{4}-\d{2}-\d{2}\.json$/i.test(name)) return readFitbit(data);
+  if (isFitbit(data) || Array.isArray(data) && !data.length && FITBIT_NAME.test(name)) return readFitbit(data, name);
   throw new ImportError("Baseline can’t read this JSON file. It reads Baseline’s own export, and Fitbit’s weight files from Google Takeout.");
 }
 
@@ -824,18 +831,31 @@ export function readDate(text) {
 // otherwise null. `needed` says the user has to answer: some date reads two
 // ways (both numbers 12 or less, and different), and the rest don't settle
 // it. `example` is the first such date, for the question.
+// A date can carry the month its file's name gives (`month`, see readFitbit):
+// where only one of its numbers is that month, the name settles which way
+// round it is. That's only a hint: it counts when no date settles the order
+// itself, every date that reads two ways has one, and they all agree.
+// Otherwise `example` is the first date the name doesn't settle, if any.
 export function dateOrderOf(dates) {
   let dayFirst = false;
   let monthFirst = false;
   let example = null;
-  for (const { date, text } of dates) {
+  let unnamed = null;
+  const named = new Set();
+  for (const { date, text, month } of dates) {
     if (!date || date.yearFirst) continue;
     if (date.first > 12) dayFirst = true;
     else if (date.second > 12) monthFirst = true;
-    else if (date.first !== date.second) example ??= { date, text };
+    else if (date.first !== date.second) {
+      example ??= { date, text };
+      const hint = date.first === month ? "month-first" : date.second === month ? "day-first" : null;
+      if (hint) named.add(hint);
+      else unnamed ??= { date, text };
+    }
   }
-  const order = dayFirst === monthFirst ? null : dayFirst ? "day-first" : "month-first";
-  return { needed: Boolean(example) && !order, order, example };
+  let order = dayFirst === monthFirst ? null : dayFirst ? "day-first" : "month-first";
+  if (!dayFirst && !monthFirst && !unnamed && named.size === 1) order = [...named][0];
+  return { needed: Boolean(example) && !order, order, example: unnamed ?? example };
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -1010,7 +1030,7 @@ export const REJECT_REASONS = {
 export function resolveImport(file, { dateOrder = null, unit = null, today, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone, log = [], accountUnit = "kg" } = {}) {
   let dates = file.readings.map(reading => {
     const text = typeof reading.date === "string" ? reading.date : "";
-    return { text, date: text.trim() ? readDate(text) : null };
+    return { text, date: text.trim() ? readDate(text) : null, month: reading.month ?? null };
   });
   const weights = file.readings.map(reading => readWeight(reading.weight, reading.decimalComma ?? file.decimalComma));
   const order = { ...dateOrderOf(dates) };
