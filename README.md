@@ -12,7 +12,7 @@ It's an installable web app that works offline and keeps one log in sync across 
 - **Finding notes** in the weight log: search them, ignoring case and accents, or list only the weigh-ins with a note.
 - **A chart** of every weigh-in and the 10-day average over 14 days, 30 days, 90 days, a year or all time, with weekends shaded and notes marked. You can read it by pointer, touch or keyboard.
 - **A weekly trend** with a likely range. It says whether your weight is moving, steady, or not clear yet.
-- **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace. **Start a new goal** keeps the old one in your history, so earlier summaries still show the milestones it reached.
+- **Goals** split into milestones, with a forecast date for each one. The target rate is capped at a safe pace. **Start a new goal** keeps the old one in your history, so earlier summaries still show the milestones it reached, and the weight chart and the printed chart draw it over its own dates.
 - **A chart forecast** that carries the average forward at the current trend, with an 80% band.
 - **A monthly summary** with each month's start, end, change, trend, lowest weigh-in and milestones, and a small chart of its 10-day average with each goal's line over its own dates, past goals included.
 - **A weekly summary** of each Monday-to-Sunday week, with the same figures.

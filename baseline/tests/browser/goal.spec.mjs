@@ -1084,3 +1084,100 @@ test.describe("starting a new goal", () => {
     await expect.poll(() => replaces(changes).map(change => change.endedOn)).toEqual([dateBefore(10)]);
   });
 });
+
+test.describe("past goals on the chart", () => {
+  // 150 days down from 95 to 80 kg. A past goal of 86 kg ran from the first
+  // day to 30 days ago, when a goal of 78 kg took over.
+  const log = logOf(MOVING, { days: 150 });
+  const PAST = { id: "goal-earlier", weight: 86, startDate: dateBefore(150), startWeight: 95, rate: null, milestones: 4, stay: null, stayRange: null, endDate: dateBefore(30) };
+  const CURRENT = { weight: 78, startDate: dateBefore(30), startWeight: 83, rate: null, milestones: 4 };
+  const pastLines = page => page.locator("#trend-chart line.goal-past");
+  const key = page => page.locator("#legend-past-goal");
+  const numbers = (locator, names) => locator.evaluate((node, names) => names.map(name => Number(node.getAttribute(name))), names);
+  // The plot's left edge: where the gridlines start.
+  const leftEdge = page => page.locator("#trend-chart line.grid").first().getAttribute("x1").then(Number);
+  async function showRange(page, range) {
+    await page.locator(`[data-range="${range}"]`).click();
+    await expect(page.locator(`[data-range="${range}"]`)).toHaveAttribute("aria-pressed", "true");
+  }
+
+  test("on All, the past goal runs up to the handover, where the current goal's line starts, and its key shows", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [PAST] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(pastLines(page)).toHaveCount(1);
+    await expect(key(page)).toBeVisible();
+    await expect(page.locator("#legend-goal")).toBeVisible();
+    const [x1, x2, y1, y2] = await numbers(pastLines(page), ["x1", "x2", "y1", "y2"]);
+    const [goalX1, goalX2, goalY] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2", "y1"]);
+    expect(x1).toBe(await leftEdge(page));
+    expect(x2).toBe(goalX1);
+    expect(goalX1).toBeGreaterThan(x1);
+    expect(goalX2).toBeGreaterThan(goalX1);
+    // Flat, and higher than the lighter current goal.
+    expect(y1).toBe(y2);
+    expect(y1).toBeLessThan(goalY);
+    // Under the current goal's line, and only the current goal has a label.
+    const order = await page.locator("#trend-chart").evaluate(svg => [...svg.children].indexOf(svg.querySelector(".goal-past")) < [...svg.children].indexOf(svg.querySelector(".goal")));
+    expect(order).toBe(true);
+    await expect(page.locator("#trend-chart .goal-label")).toHaveCount(1);
+    await expect(page.locator("#trend-chart")).toHaveAttribute("aria-label", new RegExp(escape(" Goal " + spokenWeight(78) + ". Earlier goal " + spokenWeight(86) + ", ")));
+  });
+
+  test("on 14D, after the handover, there's no past goal, its key is hidden, and the goal runs across the plot", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [PAST] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(key(page)).toBeVisible();
+    await showRange(page, "14");
+    await expect(pastLines(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    const [goalX1] = await numbers(page.locator("#trend-chart line.goal"), ["x1"]);
+    expect(goalX1).toBe(await leftEdge(page));
+    await expect(page.locator("#trend-chart")).not.toHaveAttribute("aria-label", /Earlier goal/);
+  });
+
+  test("a past goal outside the axis the rest of the chart needs is left out, and the axis doesn't change", async ({ page, store }) => {
+    const gridOf = page => page.locator("#trend-chart").evaluate(svg => [...svg.querySelectorAll("line.grid")].map(line => [line.getAttribute("y1"), line.nextElementSibling.textContent]));
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [] });
+    await openOverview(page);
+    await showRange(page, "all");
+    const without = await gridOf(page);
+    store.seed(USER_ID, { ...log, goal: CURRENT, pastGoals: [{ ...PAST, weight: 120 }] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart line.goal")).toHaveCount(1);
+    await expect(pastLines(page)).toHaveCount(0);
+    await expect(key(page)).toBeHidden();
+    expect(await gridOf(page)).toEqual(without);
+    // The current goal still starts at the handover.
+    const [goalX1] = await numbers(page.locator("#trend-chart line.goal"), ["x1"]);
+    expect(goalX1).toBeGreaterThan(await leftEdge(page));
+  });
+
+  test("a goal started today, without the forecast, keeps a short line and its label", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: { ...CURRENT, startDate: TODAY }, pastGoals: [{ ...PAST, endDate: TODAY }] });
+    await openOverview(page);
+    // On 30D the past goal of 86 kg is outside the axis, so only the goal shows.
+    await expect(pastLines(page)).toHaveCount(0);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart .forecast")).toHaveCount(0);
+    const [goalX1, goalX2] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2"]);
+    expect(goalX2 - goalX1).toBeGreaterThanOrEqual(24 - .01);
+    await expect(page.locator("#trend-chart .goal-label")).toBeVisible();
+    await expect(pastLines(page)).toHaveCount(1);
+  });
+
+  test("a goal to stay around has its band from the handover on, and the past goal none", async ({ page, store }) => {
+    store.seed(USER_ID, { ...log, goal: { ...CURRENT, stay: "around", stayRange: 1 }, pastGoals: [{ ...PAST, stay: "around", stayRange: 1 }] });
+    await openOverview(page);
+    await showRange(page, "all");
+    await expect(page.locator("#trend-chart .goal-range")).toHaveCount(1);
+    const [bandX, bandWidth] = await numbers(page.locator("#trend-chart .goal-range"), ["x", "width"]);
+    const [goalX1, goalX2] = await numbers(page.locator("#trend-chart line.goal"), ["x1", "x2"]);
+    expect(bandX).toBe(goalX1);
+    expect(bandX + bandWidth).toBeCloseTo(goalX2, 1);
+    expect(bandX).toBeGreaterThan(await leftEdge(page));
+    await expect(pastLines(page)).toHaveCount(1);
+  });
+});

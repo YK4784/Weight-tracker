@@ -5,7 +5,7 @@ import { CONSENT_VERSION, averageChanges, bmi, bodyFatHistory, calculateTrend, d
 import { forecastView, progressView } from "../dist/goal.mjs";
 import { monthView, signedAmount } from "../dist/log-views.mjs";
 import { percent } from "../dist/words.mjs";
-import { STONE_STEPS, goalRange, goalRangeWords, lineLabel, lineParts, stoneTick, yDomain } from "../dist/chart.mjs";
+import { STONE_STEPS, coord as coordOf, goalRange, goalRangeWords, lineLabel, lineParts, stoneTick, yDomain } from "../dist/chart.mjs";
 import { KG_PER_LB, THIN_COUNT } from "../dist/model.mjs";
 import { PRINT_CHART_DAYS, PRINT_CHART_SIZE, PRINT_MONTHS, printChartView, printView } from "../dist/print.mjs";
 
@@ -510,4 +510,76 @@ test("the months keep the milestones of a goal that came before the one there is
   assert.ok(view.months.some(month => month.note.includes("your goal of " + formatWeight(95, "kg"))), "the past goal was reached in a month printed");
   // Without the past goal, as before it was kept, that note is gone.
   assert.ok(!printView({ ...log, pastGoals: [] }, TODAY).months.some(month => month.note.includes(formatWeight(95, "kg"))));
+});
+
+// A log with a past goal that handed over to the goal there is now `handover`
+// days before today.
+const handedOver = (handover, past = {}, goal = {}) => normalizeState({
+  ...LONG,
+  goal: { weight: 75, startDate: before(handover), startWeight: 85, rate: null, milestones: 5, ...goal },
+  pastGoals: [{ id: "goal-a", weight: 86, startDate: before(150), startWeight: 92, rate: null, milestones: 3, stay: null, stayRange: null, endDate: before(handover), ...past }]
+});
+
+test("a past goal within the 90 days prints as a line up to the handover, where the goal's line starts", () => {
+  for (const unit of UNITS) {
+    const log = inUnit(handedOver(40), unit);
+    const view = printChartView(log, TODAY);
+    const left = view.grid[0].x1;
+    assert.equal(view.pastGoals.length, 1, unit);
+    const [line] = view.pastGoals;
+    // From the plot's left edge, since the past goal started before the 90 days.
+    assert.equal(line.x1, left);
+    assert.equal(line.x2, view.goal.x1, "the two goals meet at the handover");
+    assert.ok(view.goal.x1 > left && view.goal.x1 < view.goal.x2);
+    // At the handover day's x: 40 days before the last weigh-in, today, of 89 days across.
+    const right = view.goal.x2;
+    assert.ok(Math.abs(view.goal.x1 - (left + (PRINT_CHART_DAYS - 1 - 40) / (PRINT_CHART_DAYS - 1) * (right - left))) <= .01, JSON.stringify(view.goal));
+    // Higher on the plot than the current goal, which is lighter.
+    assert.ok(line.y < view.goal.y);
+    assert.ok(view.label.includes(" Goal " + formatWeight(75, unit) + ". Earlier goal " + formatWeight(86, unit) + ", " + prettyDate(before(150)) + " through " + full(before(40)) + "."), view.label);
+    for (const [x, y] of [[line.x1, line.y], [line.x2, line.y]]) assert.ok(x >= 0 && x <= 680 && y >= 0 && y <= 110, JSON.stringify([x, y]));
+    // The chart's size, axis and line don't move for it.
+    const without = printChartView(inUnit(normalizeState({ ...log, pastGoals: [] }), unit), TODAY);
+    assert.equal(view.viewBox, without.viewBox);
+    assert.deepEqual(view.grid, without.grid);
+    assert.deepEqual(view.pieces, without.pieces);
+    assert.equal(without.goal.x1, left);
+  }
+});
+
+test("a past goal that started inside the 90 days prints from its own start", () => {
+  const view = printChartView(handedOver(20, { startDate: before(60) }), TODAY);
+  const left = view.grid[0].x1;
+  const right = view.goal.x2;
+  const at = days => left + (PRINT_CHART_DAYS - 1 - days) / (PRINT_CHART_DAYS - 1) * (right - left);
+  assert.ok(Math.abs(view.pastGoals[0].x1 - at(60)) <= .01);
+  assert.ok(Math.abs(view.pastGoals[0].x2 - at(20)) <= .01);
+  assert.equal(view.pastGoals[0].x2, view.goal.x1);
+});
+
+test("a past goal that ended before the 90 days, or outside the axis, prints nothing, and the chart is as without it", () => {
+  for (const log of [handedOver(120), handedOver(40, { weight: 120 })]) {
+    const view = printChartView(log, TODAY);
+    const without = printChartView(normalizeState({ ...log, pastGoals: [] }), TODAY);
+    assert.deepEqual(view.pastGoals, []);
+    if (log.pastGoals[0].weight === 120) {
+      // The goal still starts at the handover; only the past goal is left out.
+      assert.deepEqual(view.grid, without.grid);
+      assert.ok(view.goal.x1 > without.goal.x1);
+      assert.equal(view.label, without.label);
+    } else assert.deepEqual(view, without);
+  }
+  // Without past goals there are none to print.
+  assert.deepEqual(printChartView(goalOf({ weight: 60, startWeight: 92 }), TODAY).pastGoals, []);
+  assert.deepEqual(printChartView(LONG, TODAY).pastGoals, []);
+});
+
+test("a goal started on the last weigh-in's day keeps a short line before its label, and a goal to stay around its band from the handover", () => {
+  const today = printChartView(handedOver(0), TODAY);
+  assert.equal(today.goal.x1, coordOf(today.goal.x2 - 24));
+  assert.equal(today.pastGoals[0].x2, today.goal.x2);
+  const around = printChartView(handedOver(40, {}, { stay: "around", stayRange: 1 }), TODAY);
+  assert.equal(around.range.x, around.goal.x1);
+  assert.ok(Math.abs(around.range.x + around.range.width - around.goal.x2) <= .01);
+  assert.ok(around.range.x > around.grid[0].x1);
 });
