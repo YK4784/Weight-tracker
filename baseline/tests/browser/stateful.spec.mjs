@@ -1,5 +1,5 @@
 import { calculateTrend, normalizeState } from "../../dist/model.mjs";
-import { TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations } from "./fixtures.mjs";
+import { NOW, TODAY, USER_ID, expect, numberIn, outbox, seededLog, test, violations } from "./fixtures.mjs";
 
 // The paths where a change can be lost or saved wrong: a weigh-in saved
 // offline, the question before saving a weight that looks mistyped, and Undo
@@ -196,5 +196,119 @@ test.describe("Undo after deleting a weigh-in", () => {
     await expect.poll(() => rowWeight(page, deleted.date)).toBe(deleted.weight);
     await expect(page.locator("#log-status")).toBeHidden();
     await expectClean(page, problems, { offline: true });
+  });
+});
+
+// A change the server keeps failing with a 500, which it may never stop doing
+// (see GIVE_UP_FAILURES in sync.mjs): today's weigh-in, saved offline, with
+// the deletion of another weigh-in queued behind it.
+test.describe("a change the server keeps failing", () => {
+  const HOUR = 3_600_000;
+
+  // Saves today's weigh-in and deletes `deleted` offline, so both wait in the
+  // outbox, told as saved on this device. Then the server fails every save of
+  // a weigh-in, and every read too while `server.reads` is false, counting the
+  // failed saves in `server.failed`, and the browser is back online.
+  async function queueBehindFailure(page, network, testInfo, server) {
+    await page.goto("/");
+    await expect(page.locator("#hero")).toBeVisible();
+    await network.offline();
+    const form = await openLogForm(page, testInfo);
+    await form.weight.fill("80.1");
+    await form.save.click();
+    await expect.poll(() => rowWeight(page, TODAY)).toBe(80.1);
+    await page.goto("/#weight-log");
+    await expect(page.locator("#entries")).toBeVisible();
+    await page.locator('#entry-table button[data-edit="' + deleted.date + '"]').click();
+    await expect(page.locator("#edit-dialog")).toBeVisible();
+    await page.locator("#delete-entry").click();
+    await page.locator("#confirm-delete").click();
+    await expect(page.locator("#edit-dialog")).toBeHidden();
+    await expect.poll(async () => (await outbox(page)).map(item => item.change.op)).toEqual(["save-weight", "delete-weight"]);
+
+    await page.route("**/api/log", route => {
+      const request = route.request();
+      if (request.method() === "POST" && JSON.parse(request.postData()).op === "save-weight") {
+        server.failed++;
+        return route.fulfill({ status: 500, body: "{}" });
+      }
+      if (request.method() === "GET" && !server.reads) return route.fulfill({ status: 500, body: "{}" });
+      return route.fallback();
+    });
+    await network.online();
+    await expect.poll(() => server.failed).toBe(1);
+  }
+
+  // Sends the outbox again, as coming back online does, and waits for the
+  // weigh-in's run of server errors to reach `count`.
+  async function retry(page, server, count) {
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => server.failed).toBe(count);
+    await expect.poll(async () => (await outbox(page))[0]?.failed?.count).toBe(count);
+  }
+
+  // Only the failed requests, and why the outbox stopped, are logged.
+  async function expectServerFailures(page, problems) {
+    expect(await violations(page)).toEqual([]);
+    expect(problems.reports).toEqual([]);
+    expect(problems.errors).toEqual([]);
+    expect(problems.consoleErrors.filter(text => !/^(Unreachable|Refused):|status of 500/.test(text))).toEqual([]);
+  }
+
+  test("is kept while it's within the thresholds, then dropped with a message, and the change behind it syncs", async ({ page, store, sent, problems, network }, testInfo) => {
+    const server = { reads: true, failed: 0 };
+    await queueBehindFailure(page, network, testInfo, server);
+    for (let count = 2; count <= 5; count++) await retry(page, server, count);
+
+    // Five failures, but within the hour: nothing is lost, and the deletion waits behind it.
+    const waiting = await outbox(page);
+    expect(waiting.map(item => item.change.op)).toEqual(["save-weight", "delete-weight"]);
+    expect(waiting[0].failed).toEqual({ count: 5, since: NOW.getTime() });
+    await expect(page.locator("#log-status")).toContainText("not synced yet");
+    expect(count(sent, "delete-weight")).toBe(0);
+    expect((await stored(store)).entries).toEqual(seeded);
+    // The run survives a reload.
+    await page.reload();
+    await expect(page.locator("#entries")).toBeVisible();
+    await expect.poll(() => server.failed).toBe(6);
+    await expect.poll(async () => (await outbox(page))[0]?.failed?.count).toBe(6);
+    await expect(page.locator("#log-status")).toContainText("not synced yet");
+
+    // An hour on, with the log read since, the weigh-in is dropped and the deletion goes.
+    await page.clock.setFixedTime(NOW.getTime() + HOUR + 60_000);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => outbox(page)).toEqual([]);
+    await expect(page.locator("#toast")).toContainText("Couldn’t sync the weigh-in for Dec 14. Baseline didn’t accept it, so it wasn’t saved.");
+    expect(server.failed).toBe(7);
+    expect(count(sent, "delete-weight")).toBe(1);
+    await expect.poll(async () => (await stored(store)).entries).toEqual(seeded.filter(entry => entry.date !== deleted.date));
+    await expect(row(page, TODAY)).toHaveCount(0);
+    await expect(row(page, deleted.date)).toHaveCount(0);
+    await expect(page.locator("#log-status")).toBeHidden();
+    await expectServerFailures(page, problems);
+  });
+
+  test("is kept past the thresholds while the log can't be read either", async ({ page, store, sent, problems, network }, testInfo) => {
+    const server = { reads: false, failed: 0 };
+    await queueBehindFailure(page, network, testInfo, server);
+    for (let count = 2; count <= 5; count++) await retry(page, server, count);
+    await page.clock.setFixedTime(NOW.getTime() + 2 * HOUR);
+    await retry(page, server, 6);
+
+    // The server is down for reads too, so nothing is dropped.
+    expect((await outbox(page)).map(item => item.change.op)).toEqual(["save-weight", "delete-weight"]);
+    await expect(page.locator("#log-status")).toContainText("not synced yet");
+    await expect.poll(() => rowWeight(page, TODAY)).toBe(80.1);
+    expect(count(sent, "delete-weight")).toBe(0);
+    expect((await stored(store)).entries).toEqual(seeded);
+    await expect(page.locator("#toast")).not.toContainText("didn’t accept");
+
+    // Once the server can be read again, it's dropped, and the deletion goes.
+    server.reads = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => outbox(page)).toEqual([]);
+    await expect.poll(async () => (await stored(store)).entries).toEqual(seeded.filter(entry => entry.date !== deleted.date));
+    expect(server.failed).toBe(7);
+    await expectServerFailures(page, problems);
   });
 });

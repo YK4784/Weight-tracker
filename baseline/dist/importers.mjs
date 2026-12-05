@@ -804,10 +804,12 @@ const zoneFormats = new Map();
 // The date and time on the clock in `timeZone` at a UTC date and time.
 function localTo(date, time, timeZone) {
   if (!zoneFormats.has(timeZone)) {
-    zoneFormats.set(timeZone, new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }));
+    zoneFormats.set(timeZone, new Intl.DateTimeFormat("en-CA", { timeZone, era: "short", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }));
   }
   const parts = Object.fromEntries(zoneFormats.get(timeZone).formatToParts(Date.parse(date + "T" + time + "Z")).map(part => [part.type, part.value]));
-  return { date: parts.year + "-" + parts.month + "-" + parts.day, time: parts.hour + ":" + parts.minute + ":" + parts.second };
+  // The year is written without leading zeros, and the year before 1 AD as 1 BC: that's year 0000.
+  const year = parts.era === "BC" ? 1 - Number(parts.year) : Number(parts.year);
+  return { date: String(year).padStart(4, "0") + "-" + parts.month + "-" + parts.day, time: parts.hour + ":" + parts.minute + ":" + parts.second };
 }
 
 // The calendar date and time a reading was made, as YYYY-MM-DD and HH:MM:SS
@@ -823,7 +825,10 @@ function calendarDate(date, order, today, timeZone) {
   const [month, day] = monthFirst ? [date.first, date.second] : [date.second, date.first];
   const iso = String(year).padStart(4, "0") + "-" + pad(month) + "-" + pad(day);
   if (!validDate(iso)) return null;
-  return date.time && date.utc ? localTo(iso, date.time, timeZone) : { date: iso, time: date.time };
+  if (!date.time || !date.utc) return { date: iso, time: date.time };
+  // Moved to the time zone, a date on the first day of year 0001 can land in year 0000.
+  const local = localTo(iso, date.time, timeZone);
+  return validDate(local.date) ? local : null;
 }
 
 // ---------------------------------------------------------------------------

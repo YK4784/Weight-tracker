@@ -6,7 +6,7 @@ import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourForm
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
-import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
+import { Outbox, failedRun, keptMessage, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
 import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell, yearEntries, yearView } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
@@ -48,6 +48,7 @@ let waitingTurn = null; // The open log while its syncOutbox waits for another t
 let syncProblem = null; // Why the outbox stopped: "offline", "server", "sign-in" or "consent". Null when it didn't.
 let syncTimer; // Tries the outbox again while the device seems to have a connection.
 const SYNC_RETRY = 60_000;
+let readAt = null; // When the open log was last read from the server, in ms, or null (see syncOutcome).
 // Whether a deletion of the log or the account is on its way to the server.
 // Nothing else is sent or read meanwhile, so nothing lands after it.
 let deleting = false;
@@ -299,7 +300,27 @@ async function sendItems(current) {
     let failure = null;
     try { result = await enqueue(() => sendLog(item.change, userId)); } catch (error) { failure = error; }
     if (session !== current) return false;
-    const outcome = syncOutcome({ result, failure, fresh });
+    // The change's run of server errors, which a change the server keeps failing ends with.
+    const failed = failedRun(item.failed, failure, Date.now());
+    let outcome = syncOutcome({ result, failure, fresh, failed, readAt, now: Date.now() });
+    if (outcome.unread) {
+      // Before giving up on it, read the log: a server that can't be read
+      // either may be down altogether, and then the change waits.
+      try {
+        const read = await enqueue(() => sendLog(null, userId));
+        if (session !== current) return false;
+        receive(read.log);
+        showState();
+      } catch (error) {
+        if (session !== current) return false;
+        console.error(error);
+      }
+      outcome = syncOutcome({ result, failure, fresh, failed, readAt, now: Date.now() });
+    }
+    // A change that stays keeps its run, so it survives a reload, and a run that ended is cleared.
+    if (!outcome.remove && (item.failed || failed)) {
+      outbox.edit(items => items.map(other => other.id !== item.id ? other : failed ? { ...other, failed } : { id: other.id, change: other.change }));
+    }
     if (outcome.kind === "consent") {
       outbox.load();
       // An agreement made meanwhile has gone to the front, so it goes next.
@@ -408,6 +429,7 @@ function reconnect() {
 // Takes the log as the server returned it. It becomes the saved copy and the
 // copy kept on this device, and the screen no longer shows an older copy.
 function receive(log) {
+  readAt = Date.now();
   saved = normalizeState(log);
   cachedAt = null;
   try { writeLogCache(localStorage, account.id, saved); } catch { /* Nothing is cached, so the next start shows the skeleton. */ }
@@ -1444,6 +1466,7 @@ function beginSession(id, email, confirmed) {
   session = {};
   account = { id, email, confirmed };
   state = saved = null;
+  readAt = null;
   cachedAt = null;
   cacheUpdating = false;
   resetQueue();

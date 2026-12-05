@@ -120,7 +120,7 @@ The browser tests are in `baseline/tests/browser/`. Each file starts with a comm
 | Spec | Covers |
 |---|---|
 | `smoke` | A new account's consent step and first weigh-in, a month of weigh-ins on the overview, the phone's log bar, and every view loading without errors or CSP violations |
-| `stateful` | A weigh-in saved offline and sent exactly once, the question about a mistyped weight, and Undo after a delete |
+| `stateful` | A weigh-in saved offline and sent exactly once, the question about a mistyped weight, Undo after a delete, and a change the server keeps failing dropped only past the thresholds |
 | `data` | Importing a CSV and Apple Health's `export.zip` (preview, merge and undo), `#log` links, and Delete my data |
 | `account` | Delete my account, including when Clerk fails partway |
 | `toast` | How long messages stay, on Playwright's clock |

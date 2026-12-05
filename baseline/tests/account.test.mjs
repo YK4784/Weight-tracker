@@ -226,6 +226,27 @@ test("an outbox skips anything that isn't a change that can wait", () => {
   assert.deepEqual(readOutbox(storage, "user_a"), [weighIn, deletion]);
 });
 
+test("an outbox keeps each change's run of server errors, and drops a malformed one without the change", () => {
+  const storage = new MemoryStorage();
+  const failing = { ...weighIn, failed: { count: 3, since: 1_700_000_000_000 } };
+  writeOutbox(storage, "user_a", [failing, deletion]);
+  assert.deepEqual(readOutbox(storage, "user_a"), [failing, deletion]);
+  // Only the count and the start are kept.
+  writeOutbox(storage, "user_a", [{ ...weighIn, failed: { count: 1, since: 5, extra: "dropped" } }]);
+  assert.deepEqual(JSON.parse(storage.getItem(outboxKeyFor("user_a"))).changes, [{ ...weighIn, failed: { count: 1, since: 5 } }]);
+  for (const failed of [null, "3", {}, { count: 0, since: 5 }, { count: -1, since: 5 }, { count: 1.5, since: 5 }, { count: "2", since: 5 },
+    { count: 2 }, { count: 2, since: -1 }, { count: 2, since: "5" }, { count: 2, since: Infinity }, [2, 5]]) {
+    storage.setItem(outboxKeyFor("user_a"), JSON.stringify({ userId: "user_a", changes: [{ ...weighIn, failed }, deletion] }));
+    assert.deepEqual(readOutbox(storage, "user_a"), [weighIn, deletion], JSON.stringify(failed));
+  }
+});
+
+test("an outbox saved before runs of server errors were kept still loads", () => {
+  const storage = new MemoryStorage();
+  storage.setItem(outboxKeyFor("user_a"), JSON.stringify({ userId: "user_a", changes: [{ id: weighIn.id, change: weighIn.change }, { id: deletion.id, change: deletion.change }] }));
+  assert.deepEqual(readOutbox(storage, "user_a"), [weighIn, deletion]);
+});
+
 test("clearing the cache can keep the outbox, when nobody signed out", () => {
   const storage = new MemoryStorage();
   writeLogCache(storage, "user_a", log, 1);

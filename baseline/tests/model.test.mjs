@@ -138,6 +138,12 @@ test("empty and future-only logs have no current average", () => {
   assert.equal(validDate("2028-02-29"), true);
 });
 
+test("a date runs from year 0001 to 9999, since Postgres has no year 0", () => {
+  for (const date of ["0000-01-01", "0000-06-01", "0000-12-31"]) assert.equal(validDate(date), false, date);
+  for (const date of ["0001-01-01", "1900-01-01", "9999-12-31"]) assert.equal(validDate(date), true, date);
+  assert.equal(validDate("10000-01-01"), false);
+});
+
 const daily = (days, weightOf) => Array.from({ length: days }, (_, i) => entry(i, weightOf(i)));
 
 // A weekly trend that's moving, with its likely range, from calculateRate.
