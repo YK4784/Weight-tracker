@@ -78,30 +78,34 @@ export class Outbox {
   // Before a log whose outbox lives only in this page closes, keeping the
   // outbox in storage (see showSignedOut in app.mjs): storage's copy loses the
   // changes this page has sent or dropped since storage failed, and keeps the
-  // ones it still holds and any another tab added. Resolves to how many of
-  // this page's changes storage doesn't hold, which can't be kept. If storage
-  // can't be put right, its copy goes, so nothing sent is sent again.
+  // ones it still holds and any another tab added. Resolves to how many
+  // changes can't be kept: this page's that storage doesn't hold. If the copy
+  // can't be rewritten, as when storage is full, it's removed first to make
+  // room, and if even that write fails, nothing is kept, so nothing sent is
+  // sent again, and the changes it held count as not kept too.
   release() {
     if (!this.inPage) return 0;
+    const waiting = new Map(this.items.map(item => [item.id, item]));
     let kept = [];
     try {
       const storage = this.storage();
-      const held = new Set(this.items.map(item => item.id));
       const stored = readOutbox(storage, this.userId);
-      kept = stored.filter(item => !this.stale.has(item.id) || held.has(item.id));
-      if (kept.length < stored.length) {
+      const fresh = stored.filter(item => !this.stale.has(item.id) || waiting.has(item.id));
+      for (const item of fresh) waiting.set(item.id, item);
+      if (fresh.length < stored.length) {
         try {
-          writeOutbox(storage, this.userId, kept);
+          writeOutbox(storage, this.userId, fresh);
         } catch {
-          kept = [];
           storage.removeItem(outboxKeyFor(this.userId));
+          writeOutbox(storage, this.userId, fresh);
         }
       }
+      kept = fresh;
     } catch {
       kept = [];
     }
-    const inStorage = new Set(kept.map(item => item.id));
-    return this.items.filter(item => !inStorage.has(item.id)).length;
+    for (const item of kept) waiting.delete(item.id);
+    return waiting.size;
   }
 }
 

@@ -361,12 +361,27 @@ test("released, an outbox in storage keeps everything, and one whose storage can
   full.storage.fail.add("setItem");
   full.outbox.edit(append(weighIn("2", "2026-11-21")));
   full.outbox.edit(items => items.filter(item => item.id !== "1"));
-  // Another tab adds 9, and storage is still full when the log closes.
+  // Another tab adds 9, and storage is still full when the log closes, so
+  // nothing can be kept: 2, only in the page, and 9, whose copy had to go.
   full.storage.fail.clear();
   writeOutbox(full.storage, USER, [weighIn("1"), weighIn("9", "2026-11-29")]);
   full.storage.fail.add("setItem");
-  assert.equal(full.outbox.release(), 1);
+  assert.equal(full.outbox.release(), 2);
   assert.equal(full.storage.getItem(outboxKeyFor(USER)), null);
+
+  // Storage that has room once the old copy is removed keeps what's still waiting.
+  const tight = outboxOn();
+  tight.outbox.edit(append(weighIn("1")));
+  tight.storage.fail.add("setItem");
+  tight.outbox.edit(append(weighIn("2", "2026-11-21")));
+  tight.outbox.edit(items => items.filter(item => item.id !== "1"));
+  tight.storage.fail.clear();
+  writeOutbox(tight.storage, USER, [weighIn("1"), weighIn("9", "2026-11-29")]);
+  tight.storage.fail.add("setItem");
+  const removeItem = tight.storage.removeItem.bind(tight.storage);
+  tight.storage.removeItem = key => { removeItem(key); tight.storage.fail.clear(); };
+  assert.equal(tight.outbox.release(), 1);
+  assert.deepEqual(ids(readOutbox(tight.storage, USER)), ["9"]);
 
   const blocked = outboxOn();
   blocked.outbox.edit(append(weighIn("1")));
