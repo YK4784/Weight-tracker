@@ -72,11 +72,11 @@ test("the consent step's box starts unticked, with the wording people agree to",
 });
 
 test("the pages run no outside code but Clerk's, and set no cookies", async () => {
-  // The app's two scripts are its own: the one that sets the theme, then the
-  // app. The policy has only the first.
-  assert.deepEqual([...page.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="./theme.js">', '<script type="module" src="./app.mjs">']);
+  // The app's three scripts are its own: the one that sets the theme, the one
+  // that reloads if the app doesn't start, then the app. The policy has only the first.
+  assert.deepEqual([...page.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="./theme.js">', '<script src="./start.js">', '<script type="module" src="./app.mjs">']);
   assert.deepEqual([...policy.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="./theme.js">']);
-  const sources = Object.fromEntries(await Promise.all(["theme.js", "app.mjs", "model.mjs", "chart.mjs", "account.mjs", "export.mjs", "words.mjs", "toast.mjs", "request.mjs", "sync.mjs", "goal.mjs", "log-views.mjs", "importers.mjs", "import-worker.mjs", "auth.mjs", "config.mjs", "sw.js"].map(async name => [name, await read(name)])));
+  const sources = Object.fromEntries(await Promise.all(["theme.js", "start.js", "app.mjs", "model.mjs", "chart.mjs", "account.mjs", "export.mjs", "words.mjs", "toast.mjs", "request.mjs", "sync.mjs", "goal.mjs", "log-views.mjs", "importers.mjs", "import-worker.mjs", "auth.mjs", "config.mjs", "sw.js"].map(async name => [name, await read(name)])));
   for (const [name, source] of Object.entries(sources)) {
     assert.doesNotMatch(source, /document\.cookie|sendBeacon|XMLHttpRequest|new WebSocket|new EventSource|geolocation/, name);
     // The app talks only to its own API, and the worker only fetches what the page asked for.
@@ -408,4 +408,86 @@ test("the button at the top right switches the theme, remembers it, and says whi
     removeItem: key => { kept.delete(key); }
   });
   assert.deepEqual([...kept.keys()], ["baseline.theme.v1"]);
+});
+
+// Runs start.js as index.html does, against a stand-in page at `href`. Once
+// the page has run its scripts, `started` says whether app.mjs marked it.
+// `stored` is what sessionStorage holds, and `blocked` makes it throw.
+async function runStart({ href = "https://baseline.test/", started = false, stored = new Map(), blocked = false } = {}) {
+  const element = () => ({
+    attributes: new Map([["hidden", ""]]), listeners: {},
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    removeAttribute(name) { this.attributes.delete(name); },
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  });
+  const elements = { "auth-loading": element(), "start-error": element(), "auth": element(), "start-retry": element() };
+  elements["auth-loading"].attributes.delete("hidden");
+  const attributes = new Set();
+  let ready = null;
+  const page = { replaced: [], reloads: 0, address: href };
+  const document = {
+    documentElement: { hasAttribute: name => attributes.has(name) },
+    readyState: "loading",
+    getElementById: id => elements[id] ?? null,
+    addEventListener(type, listener) { if (type === "DOMContentLoaded") ready = listener; }
+  };
+  const sessionStorage = {
+    getItem(key) { if (blocked) throw new Error("blocked"); return stored.has(key) ? stored.get(key) : null; },
+    setItem(key, value) { if (blocked) throw new Error("blocked"); stored.set(key, String(value)); },
+    removeItem(key) { if (blocked) throw new Error("blocked"); stored.delete(key); }
+  };
+  const location = { href, replace: url => page.replaced.push(url), reload: () => { page.reloads++; } };
+  const history = { state: { kept: true }, replaceState(state, title, url) { page.address = url; page.state = state; } };
+  vm.runInNewContext(await read("start.js"), { document, sessionStorage, location, history, URL });
+  if (started) attributes.add("data-started");
+  document.readyState = "interactive";
+  ready();
+  return Object.assign(page, { stored, elements, shown: !elements["start-error"].attributes.has("hidden") });
+}
+
+test("a page whose app doesn't start reloads once, from the worker's copy, and then shows a way to reload", async () => {
+  // index.html runs start.js ahead of the app, and app.mjs marks the page last thing.
+  assert.ok(page.indexOf('<script src="./start.js">') < page.indexOf('<script type="module" src="./app.mjs">'));
+  assert.match(await read("app.mjs"), /\ndocument\.documentElement\.dataset\.started = "";\n$/);
+  const recover = /^const RECOVER = "(\w+)";$/m.exec(await read("sw.js"))[1];
+  assert.match(await read("start.js"), new RegExp('const RECOVER = "' + recover + '";'));
+  const error = section(page, "start-error");
+  assert.match(error, /<button class="button secondary" type="button" id="start-retry">Reload<\/button>/);
+
+  // The app started: nothing happens, and an earlier recovery is forgotten.
+  const fine = await runStart({ started: true, stored: new Map([["baseline.recovered.v1", "1"]]) });
+  assert.deepEqual(fine.replaced, []);
+  assert.equal(fine.shown, false);
+  assert.equal(fine.stored.size, 0);
+
+  // It didn't: one reload, asking the worker for the copy, keeping the
+  // address's own query and hash.
+  const failed = await runStart({ href: "https://baseline.test/?from=home#settings" });
+  assert.deepEqual(failed.replaced, ["https://baseline.test/?from=home&" + recover + "=1#settings"]);
+  assert.equal(failed.shown, false);
+  assert.equal(failed.stored.get("baseline.recovered.v1"), "1");
+
+  // The reloaded page takes the flag out of the address. Starting, it clears the guard.
+  const recovered = await runStart({ href: "https://baseline.test/?from=home&" + recover + "=1#settings", started: true, stored: failed.stored });
+  assert.equal(recovered.address, "https://baseline.test/?from=home#settings");
+  assert.deepEqual(recovered.state, { kept: true });
+  assert.deepEqual(recovered.replaced, []);
+  assert.equal(recovered.stored.size, 0);
+
+  // Failing again, it doesn't reload: it shows the line, whose button does.
+  const again = await runStart({ href: "https://baseline.test/?" + recover + "=1", stored: new Map([["baseline.recovered.v1", "1"]]) });
+  assert.deepEqual(again.replaced, []);
+  assert.equal(again.shown, true);
+  assert.equal(again.elements["auth-loading"].attributes.has("hidden"), true);
+  assert.equal(again.elements.auth.attributes.get("aria-busy"), "false");
+  again.elements["start-retry"].listeners.click();
+  assert.equal(again.reloads, 1);
+  // That reload, failing too, still doesn't reload by itself.
+  assert.equal((await runStart({ stored: again.stored })).shown, true);
+
+  // Where sessionStorage is refused, the flag in the address alone stops a second reload.
+  assert.equal((await runStart({ blocked: true })).replaced.length, 1);
+  const blocked = await runStart({ href: "https://baseline.test/?" + recover + "=1", blocked: true });
+  assert.deepEqual(blocked.replaced, []);
+  assert.equal(blocked.shown, true);
 });

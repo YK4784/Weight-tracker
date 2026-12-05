@@ -52,6 +52,9 @@
   <link rel="modulepreload" href="./print.mjs">
   <link rel="modulepreload" href="./auth.mjs">
   <link rel="modulepreload" href="./config.mjs">
+  <!-- Reloads once from the service worker's copy if the app doesn't start,
+       as when a deploy's modules arrive mixed with an earlier one's. -->
+  <script src="./start.js"></script>
   <script type="module" src="./app.mjs"></script>
 </head>
 <body>
@@ -85,6 +88,12 @@
         <h1>Couldn’t load sign-in</h1>
         <p>Check your connection, then try again.</p>
         <button class="button secondary" type="button" id="auth-retry">Try again</button>
+      </div>
+      <!-- Shown by start.js when the app couldn't start, even from the copy. -->
+      <div class="auth-message" id="start-error" hidden>
+        <h1>Baseline couldn’t open</h1>
+        <p>Check your connection, then reload the page.</p>
+        <button class="button secondary" type="button" id="start-retry">Reload</button>
       </div>
       <!-- The overview's layout in placeholder form, while the log loads. -->
       <div class="skeleton" id="log-loading" hidden>

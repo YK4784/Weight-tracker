@@ -101,6 +101,35 @@ const expectNoSideScroll = async page => {
   expect(scrollWidth, "the page scrolls sideways").toBeLessThanOrEqual(clientWidth);
 };
 
+// app.mjs fails to load every time, so start.js reloads once, from the
+// worker's copy (blocked here, so from the server again), and then shows
+// "Baseline couldn’t open" with Reload.
+async function openBroken(page, options) {
+  await page.route("**/app.mjs", route => route.fulfill({ status: 503, contentType: "text/plain", body: "Service unavailable" }));
+  await open(page, options);
+  await expect(page.locator("#start-error")).toBeVisible();
+}
+
+test("when Baseline couldn't open even after its one reload, Reload is reached and used from the keyboard, and nothing reloads by itself", async ({ page }) => {
+  const loads = [];
+  page.on("request", request => { if (request.isNavigationRequest() && request.frame() === page.mainFrame()) loads.push(new URL(request.url()).search); });
+  await openBroken(page, { theme: "light", width: 1280 });
+  expect(loads).toEqual(["", "?recover=1"]);
+  expect(new URL(page.url()).search).toBe("");
+  await expect(page.locator("#auth-loading")).toBeHidden();
+  await expect(page.locator("#auth")).toHaveAttribute("aria-busy", "false");
+  for (let i = 0; i < 10 && !await page.locator("#start-retry").evaluate(button => button === document.activeElement); i++) await page.keyboard.press("Tab");
+  await expect(page.locator("#start-retry")).toBeFocused();
+  const reloaded = page.waitForEvent("domcontentloaded");
+  await page.keyboard.press("Enter");
+  await reloaded;
+  await expect(page.locator("#start-error")).toBeVisible();
+  // The page settles on the line: one load for the button, none by itself.
+  await page.waitForLoadState("load");
+  await page.waitForTimeout(500);
+  expect(loads).toEqual(["", "?recover=1", ""]);
+});
+
 // The scan itself works: a button with no name, added to the page, is found.
 // Without this, a scan that ran no rules would pass every test below.
 test("the scan finds a planted violation", async ({ page }) => {
@@ -118,6 +147,13 @@ for (const theme of THEMES) {
   test.describe(theme + " theme", () => {
     for (const width of WIDTHS) {
       test.describe(width + " px", () => {
+        test("the line when Baseline couldn't open", async ({ page }) => {
+          await openBroken(page, { theme, width });
+          await expectTheme(page, theme);
+          expect(await scan(page)).toEqual([]);
+          await expectNoSideScroll(page);
+        });
+
         test("the consent step", async ({ page }) => {
           await open(page, { theme, width });
           await expect(page.locator("#consent")).toBeVisible();

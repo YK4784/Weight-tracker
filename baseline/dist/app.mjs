@@ -3907,3 +3907,5 @@ window.addEventListener("focus", syncDay);
 startAuth();
 startWorker();
 scheduleMidnight();
+// The app has started, so start.js leaves the page alone (see there).
+document.documentElement.dataset.started = "";
