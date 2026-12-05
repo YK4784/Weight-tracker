@@ -66,6 +66,19 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     sql`DELETE FROM past_goals WHERE user_id = ${userId}`
   ];
 
+  // Forgets, as the owner, the devices that `which`, a condition on
+  // push_subscriptions with `params`, picks. An account it leaves without a
+  // device has reminders turned off, first, while its devices are still there
+  // to find; no other account's reminder changes. The DELETE's rows, last,
+  // are the devices forgotten.
+  const forgetDevices = (which, params) => [
+    owner.query(`UPDATE profiles p SET reminder_hour = NULL, updated_at = now()
+        WHERE p.reminder_hour IS NOT NULL
+          AND EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id AND (${which}))
+          AND NOT EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id AND NOT (${which}))`, params),
+    owner.query(`DELETE FROM push_subscriptions s WHERE ${which} RETURNING endpoint`, params)
+  ];
+
   function writes(userId, change) {
     switch (change?.op) {
       case undefined:
@@ -261,7 +274,8 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
             // deletes it, and the insert below then adds the device afresh.
             sql`SELECT release_device(${device.endpoint})`,
             sql`INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth) VALUES (${device.endpoint}, ${userId}, ${device.p256dh}, ${device.auth})
-                ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, created_at = now()`,
+                ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, created_at = now(),
+                  failed_count = 0, failed_since = NULL`,
             // Each run sends to every device, so an account keeps only its most recent few.
             sql`DELETE FROM push_subscriptions WHERE user_id = ${userId} AND endpoint NOT IN (
                   SELECT endpoint FROM push_subscriptions WHERE user_id = ${userId} ORDER BY created_at DESC, endpoint LIMIT ${MAX_DEVICES})`
@@ -413,8 +427,8 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
     },
 
     // For the hourly reminder run (see server/reminders.mjs): every account
-    // with reminders on and a device to send them to. This and the two below
-    // run as the owner, since they work across every account.
+    // with reminders on and a device to send them to. This and the others
+    // below run as the owner, since they work across every account.
     async reminderAccounts() {
       await ensureSchema();
       const [rows] = await owner.transaction([owner`
@@ -424,10 +438,13 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
       return rows;
     },
 
-    // Marks each of `due` ({ userId, day }, the account's local date) as
-    // reminded that day, skipping any already reminded that day or with a
-    // weigh-in on it, and returns the devices of the accounts it marked. It is
-    // one statement, so overlapping runs can't both claim an account.
+    // Claims each of `due` ({ userId, day }, the account's local date) for a
+    // reminder that day, skipping any already claimed for that day or with a
+    // weigh-in on it, and returns the devices of the accounts it claimed. It
+    // is one statement, so overlapping runs can't both claim an account. Each
+    // device comes with its account's earlier reminded_on (`previous`), for
+    // releaseReminders, and when it turned reminders on (`enrolledAt`), for
+    // recordDeliveries.
     async claimReminders(due) {
       await ensureSchema();
       const [rows] = await owner.transaction([owner`
@@ -435,24 +452,64 @@ export function createStore(url = process.env.DATABASE_URL, { connect = neon, ap
           SELECT * FROM unnest(${due.map(item => item.userId)}::text[], ${due.map(item => item.day)}::date[]) AS t(user_id, day)
         ), claimed AS (
           UPDATE profiles p SET reminded_on = due.day
-          FROM due
+          FROM due JOIN profiles earlier ON earlier.user_id = due.user_id
           WHERE p.user_id = due.user_id AND p.reminder_hour IS NOT NULL AND p.reminded_on IS DISTINCT FROM due.day
             AND NOT EXISTS (SELECT 1 FROM weigh_ins w WHERE w.user_id = due.user_id AND w.date = due.day)
-          RETURNING p.user_id
+          RETURNING p.user_id, earlier.reminded_on AS previous
         )
-        SELECT s.user_id AS "userId", s.endpoint, s.p256dh, s.auth FROM push_subscriptions s JOIN claimed USING (user_id)`]);
+        SELECT s.user_id AS "userId", s.endpoint, s.p256dh, s.auth, to_char(claimed.previous, 'YYYY-MM-DD') AS previous,
+               s.created_at::text AS "enrolledAt"
+        FROM push_subscriptions s JOIN claimed USING (user_id)`]);
       return rows;
     },
 
-    // Forgets devices whose subscription has ended, and turns reminders off
-    // for accounts left without a device.
+    // Gives back the claims of `accounts` ({ userId, day, previous }) whose
+    // reminder no push service accepted, so the next run in the catch-up
+    // window tries again: reminded_on goes back to `previous`, but only while
+    // it is still `day`, so a later run's claim is never undone.
+    async releaseReminders(accounts) {
+      await ensureSchema();
+      await owner.transaction([owner`
+        UPDATE profiles p SET reminded_on = r.previous
+        FROM unnest(${accounts.map(item => item.userId)}::text[], ${accounts.map(item => item.day)}::date[],
+                    ${accounts.map(item => item.previous)}::date[]) AS r(user_id, day, previous)
+        WHERE p.user_id = r.user_id AND p.reminded_on = r.day`]);
+    },
+
+    // Keeps count of the devices a push service turned down (see REFUSED in
+    // reminders.mjs): each of `delivered` (endpoints) starts again from none,
+    // and each of `refused` ({ endpoint, enrolledAt }, as claimReminders gave
+    // them) gets one more refusal, from `now` if it's the first. A device that
+    // turned reminders on again since it was claimed starts afresh, so it
+    // isn't counted. Then forgets each refused device whose stored count has
+    // reached `forgetAfter.refusals` over at least `forgetAfter.days`, turning
+    // reminders off for an account that leaves without a device. Returns how
+    // many it forgot.
+    async recordDeliveries({ delivered = [], refused = [], now = new Date(), forgetAfter }) {
+      await ensureSchema();
+      // On its own, so a delivery's reset holds even if the refusals' part fails.
+      if (delivered.length) {
+        await owner.transaction([
+          owner`UPDATE push_subscriptions SET failed_count = 0, failed_since = NULL WHERE endpoint = ANY(${delivered}::text[]) AND failed_count > 0`
+        ]);
+      }
+      if (!refused.length) return 0;
+      const endpoints = refused.map(item => item.endpoint);
+      const results = await owner.transaction([
+        owner`UPDATE push_subscriptions s SET failed_count = s.failed_count + 1, failed_since = COALESCE(s.failed_since, ${now.toISOString()}::timestamptz)
+            FROM unnest(${endpoints}::text[], ${refused.map(item => item.enrolledAt)}::timestamptz[]) AS r(endpoint, enrolled_at)
+            WHERE s.endpoint = r.endpoint AND s.created_at = r.enrolled_at`,
+        ...forgetDevices("s.endpoint = ANY($1::text[]) AND s.failed_count >= $2::int AND s.failed_since <= $3::timestamptz - make_interval(days => $4::int)",
+          [endpoints, forgetAfter.refusals, now.toISOString(), forgetAfter.days])
+      ]);
+      return results.at(-1).length;
+    },
+
+    // Forgets devices whose subscription has ended (`endpoints`), turning
+    // reminders off for an account that leaves without a device.
     async removeDevices(endpoints) {
       await ensureSchema();
-      await owner.transaction([
-        owner`DELETE FROM push_subscriptions WHERE endpoint = ANY(${endpoints}::text[])`,
-        owner`UPDATE profiles p SET reminder_hour = NULL, updated_at = now()
-            WHERE reminder_hour IS NOT NULL AND NOT EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.user_id = p.user_id)`
-      ]);
+      await owner.transaction(forgetDevices("s.endpoint = ANY($1::text[])", [endpoints]));
     }
   };
 }

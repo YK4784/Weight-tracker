@@ -121,7 +121,8 @@ export const schema = [
     "height_unit text NOT NULL DEFAULT 'cm' CHECK (height_unit IN ('cm', 'ft'))"),
   // The daily reminder (see normalizeReminder in model.mjs): an hour in the
   // account's time zone, null when off. reminded_on is the local date of the
-  // last reminder sent, so a day never gets two.
+  // last reminder a push service accepted, or of one being sent right now (see
+  // claimReminders in store.mjs), so a day never gets two.
   addColumns("profiles",
     "reminder_hour smallint CHECK (reminder_hour BETWEEN 0 AND 23)",
     "time_zone text CHECK (char_length(time_zone) BETWEEN 1 AND 64)",
@@ -137,6 +138,13 @@ export const schema = [
     created_at timestamptz NOT NULL DEFAULT now()
   )`),
   createIndex("push_subscriptions_user_id", "push_subscriptions", "user_id"),
+  // How many times the push service has turned the device down for good with
+  // 400 or 403 since its last delivery, and when the first of them was (see
+  // REFUSED in reminders.mjs). A delivery, or the device turning reminders on
+  // again, sets them back to 0 and null; other failures leave them as they are.
+  addColumns("push_subscriptions",
+    "failed_count integer NOT NULL DEFAULT 0 CHECK (failed_count >= 0)",
+    "failed_since timestamptz"),
   // Waist measurements at the navel for the body fat estimate (see bodyFat in
   // model.mjs), one a day at most. Centimeters to 0.01, so a waist entered in
   // inches reads back as entered (see roundWaist).

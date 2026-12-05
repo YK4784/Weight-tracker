@@ -566,9 +566,12 @@ test("requests run as the app's role, and the schema and the reminder job as the
   await store.run("user_1", parseOp({ op: "save-weight", date: "2026-11-22", weight: 80 }, NOW));
   await store.reminderAccounts();
   await store.claimReminders([{ userId: "user_1", day: "2026-11-22" }]);
+  await store.releaseReminders([{ userId: "user_1", day: "2026-11-22", previous: null }]);
+  await store.recordDeliveries({ delivered: [], refused: [{ endpoint: "https://fcm.googleapis.com/1", enrolledAt: "2026-11-01 00:00:00+00" }], forgetAfter: { refusals: 3, days: 7 } });
   await store.removeDevices(["https://fcm.googleapis.com/1"]);
   assert.deepEqual(ran.map(([role, what]) => [role, what.split(";")[0]]), [
-    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"], ["owner", "DELETE FROM"]
+    ["owner", "schema"], ["baseline_app", "SELECT set_config('app.user_id',"], ["owner", "SELECT user_id"], ["owner", "WITH due"],
+    ["owner", "UPDATE profiles"], ["owner", "UPDATE push_subscriptions"], ["owner", "UPDATE profiles"]
   ]);
 });
 
@@ -635,7 +638,7 @@ test("on an up-to-date database the schema checks the catalog before each change
     assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT oid FROM pg_namespace WHERE nspname = current_schema\\(\\)\\)\\) THEN"));
   }
   const alters = schema.filter(text => /ADD COLUMN/.test(text));
-  assert.equal(alters.length, 11);
+  assert.equal(alters.length, 12);
   for (const text of alters) {
     const [, table] = /ALTER TABLE (\w+)/.exec(text);
     const wanted = /ARRAY\[([^\]]*)\]/.exec(text)[1].split(", ").map(name => name.replace(/'/g, ""));
