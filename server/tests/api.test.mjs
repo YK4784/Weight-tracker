@@ -588,6 +588,42 @@ test("row-level security covers every table, and binds every role but the owner"
   for (const text of schema.filter(text => text.startsWith("DO $$"))) assert.equal(text.split("$$").length, 3, text.slice(0, 40));
 });
 
+test("on an up-to-date database the schema checks the catalog before each change, so a cold start locks no table", () => {
+  // A bare ALTER TABLE or CREATE INDEX locks its table even when it has nothing to do.
+  for (const text of schema) assert.match(text, /^DO \$\$/, text.slice(0, 60));
+  // Each change waits its turn first, so two cold starts that both have
+  // something to add can't deadlock, and one with nothing to add never waits.
+  for (const text of schema) {
+    const changes = text.match(/(CREATE TABLE|ALTER TABLE|CREATE INDEX|CREATE POLICY)\b/g) ?? [];
+    const turns = text.match(/PERFORM pg_advisory_xact_lock\(4108201901\);\s+(BEGIN\s+)?(EXECUTE format\(\$?\w*\$?'?)?(CREATE TABLE|ALTER TABLE|CREATE INDEX|CREATE POLICY)\b/g) ?? [];
+    assert.equal(turns.length, changes.length, text.slice(0, 60));
+    assert.doesNotMatch(text, /^\s*SELECT pg_advisory/m, "only inside a branch that changes something");
+  }
+  const tables = schema.filter(text => /CREATE TABLE/.test(text));
+  assert.equal(tables.length, 6);
+  for (const text of tables) {
+    const [, name] = /CREATE TABLE IF NOT EXISTS (\w+)/.exec(text);
+    assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT oid FROM pg_namespace WHERE nspname = current_schema\\(\\)\\)\\) THEN"));
+  }
+  const alters = schema.filter(text => /ADD COLUMN/.test(text));
+  assert.equal(alters.length, 11);
+  for (const text of alters) {
+    const [, table] = /ALTER TABLE (\w+)/.exec(text);
+    const wanted = /ARRAY\[([^\]]*)\]/.exec(text)[1].split(", ").map(name => name.replace(/'/g, ""));
+    const added = [...text.matchAll(/ADD COLUMN IF NOT EXISTS (\w+)/g)].map(match => match[1]);
+    assert.deepEqual(wanted, added, "checks every column it adds");
+    assert.match(text, new RegExp("attrelid = to_regclass\\('" + table + "'\\) AND attname = wanted\\.name AND NOT attisdropped"));
+  }
+  const indexes = schema.filter(text => /CREATE INDEX/.test(text));
+  assert.equal(indexes.length, 3);
+  for (const text of indexes) {
+    const [, name, table] = /CREATE INDEX IF NOT EXISTS (\w+) ON (\w+)/.exec(text);
+    // In the table's own schema, where the index goes.
+    assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT relnamespace FROM pg_class WHERE oid = to_regclass\\('" + table + "'\\)\\)\\) THEN"));
+    assert.match(text, /EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL/);
+  }
+});
+
 test("a database error's message and detail never reach the log, nor the user or the values", async () => {
   // As the Neon driver reports a CHECK violation.
   const error = Object.assign(new Error('new row for relation "weigh_ins" violates check constraint "weigh_ins_weight_kg_check"'), {
@@ -888,7 +924,7 @@ test("the import columns and table are added to existing databases, safely run a
   assert.match(table, /id text PRIMARY KEY/);
   assert.match(table, /user_id text NOT NULL/);
   assert.match(table, /created_at timestamptz NOT NULL DEFAULT now\(\)/);
-  assert.ok(schema.includes("CREATE INDEX IF NOT EXISTS import_batches_user_id ON import_batches (user_id)"));
+  assert.ok(schema.some(text => text.includes("CREATE INDEX IF NOT EXISTS import_batches_user_id ON import_batches (user_id)")));
   const columns = schema.find(text => /ADD COLUMN IF NOT EXISTS import_batch/.test(text));
   assert.match(columns, /ALTER TABLE weigh_ins\s+ADD COLUMN IF NOT EXISTS import_batch text[^,]*,\s+ADD COLUMN IF NOT EXISTS source text/);
   const waists = schema.find(text => /ALTER TABLE waist_measurements\s+ADD COLUMN IF NOT EXISTS import_batch/.test(text));
@@ -990,7 +1026,7 @@ test("the past goals table holds a goal as the profile does, ends no earlier tha
   assert.match(table, /stay_range_kg numeric\(4, 2\) CHECK \(stay_range_kg > 0 AND stay_range_kg <= 10\)/);
   assert.match(table, /end_date date NOT NULL CHECK \(end_date >= start_date\)/);
   assert.match(table, /archived_at timestamptz NOT NULL DEFAULT now\(\)/);
-  assert.ok(schema.includes("CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)"));
+  assert.ok(schema.some(text => text.includes("CREATE INDEX IF NOT EXISTS past_goals_user_id ON past_goals (user_id)")));
   const security = schema.find(text => /ENABLE ROW LEVEL SECURITY/.test(text));
   assert.match(security, /ARRAY\[[^\]]*'past_goals'[^\]]*\]/);
   assert.ok(schema.indexOf(table) < schema.indexOf(security));
