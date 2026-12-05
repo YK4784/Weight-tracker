@@ -120,6 +120,17 @@ test("a time with an offset keeps the date written with it, and a time in UTC mo
   assert.deepEqual(resolve(file, { timeZone: "UTC" }).rows.map(row => row.date), ["2026-01-05", "2026-01-06"]);
 });
 
+test("a date in year 0000 is turned down, written so or moved there from UTC", () => {
+  const file = readCsv("Date,Weight (kg)\n0000-06-01,84.5\n0001-01-01T03:00:00Z,84.3\n0001-01-02,84.1\n");
+  const result = resolve(file, { timeZone: "America/Los_Angeles" });
+  assert.deepEqual(result.rows.map(row => row.date), ["0001-01-02"]);
+  assert.deepEqual(result.rejected.map(row => row.date), ["0000-06-01", "0001-01-01T03:00:00Z"]);
+  // In UTC, the same time stays on Jan 1, 0001.
+  assert.deepEqual(resolve(file, { timeZone: "UTC" }).rows.map(row => row.date), ["0001-01-01", "0001-01-02"]);
+  // A year before 1000 keeps its leading zeros once moved.
+  assert.deepEqual(resolve(readCsv("Date,Weight (kg)\n0999-05-01T12:00:00Z,84.5\n")).rows.map(row => row.date), ["0999-05-01"]);
+});
+
 test("a generic CSV in kg, lb or stones imports as kg", () => {
   const kg = resolve(readCsv("Date,Weight (kg),Note\n2026-01-05,84.5,after travel\n2026-01-06,84.25,\n"));
   assert.deepEqual(rowsOf(kg), [["2026-01-05", 84.5, "after travel"], ["2026-01-06", 84.25, null]]);

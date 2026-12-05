@@ -114,9 +114,11 @@ export function clearLogCache(storage, { keepOutbox = false } = {}) {
 }
 
 // The outbox: changes made on this device that the server doesn't have yet,
-// oldest first, as [{ id, change }]. Each is a change the app sends (see
-// server/ops.mjs) that can wait (see QUEUEABLE_OPS). It's kept per user, so a
-// change made offline survives a reload and is sent as the account that made it.
+// oldest first, as [{ id, change, failed? }]. Each is a change the app sends
+// (see server/ops.mjs) that can wait (see QUEUEABLE_OPS). It's kept per user,
+// so a change made offline survives a reload and is sent as the account that
+// made it. `failed`, { count, since }, is the change's run of server errors
+// in a row: how many, and when the first was, in ms (see failedRun in sync.mjs).
 export const OUTBOX_PREFIX = "baseline.outbox.v1:";
 
 export function outboxKeyFor(userId) {
@@ -124,6 +126,11 @@ export function outboxKeyFor(userId) {
 }
 
 const validItem = item => typeof item?.id === "string" && item.id.length > 0 && QUEUEABLE_OPS.includes(item.change?.op);
+const validFailed = failed => Number.isSafeInteger(failed?.count) && failed.count > 0 && Number.isFinite(failed.since) && failed.since >= 0;
+
+// An item as kept: its id, its change, and its run of server errors if it has
+// a valid one. A malformed run is dropped, and the change kept.
+const keptItem = ({ id, change, failed }) => validFailed(failed) ? { id, change, failed: { count: failed.count, since: failed.since } } : { id, change };
 
 // A user's outbox. Anything that doesn't parse, or was saved for someone else,
 // counts as empty, and an item that isn't a change that can wait is skipped.
@@ -133,7 +140,7 @@ export function readOutbox(storage, userId) {
   try { record = JSON.parse(storage.getItem(outboxKeyFor(userId))); } catch { return []; }
   if (record?.userId !== userId || !Array.isArray(record.changes)) return [];
   const ids = new Set();
-  return record.changes.filter(item => validItem(item) && !ids.has(item.id) && ids.add(item.id)).map(({ id, change }) => ({ id, change }));
+  return record.changes.filter(item => validItem(item) && !ids.has(item.id) && ids.add(item.id)).map(keptItem);
 }
 
 // Saves a user's outbox. An empty one removes the key. Throws if storage can't
@@ -141,7 +148,7 @@ export function readOutbox(storage, userId) {
 export function writeOutbox(storage, userId, items) {
   if (!validUserId(userId)) throw new Error("An outbox needs a user id.");
   if (!items.length) storage.removeItem(outboxKeyFor(userId));
-  else storage.setItem(outboxKeyFor(userId), JSON.stringify({ userId, changes: items.map(({ id, change }) => ({ id, change })) }));
+  else storage.setItem(outboxKeyFor(userId), JSON.stringify({ userId, changes: items.map(keptItem) }));
 }
 
 export function clearOutbox(storage) {

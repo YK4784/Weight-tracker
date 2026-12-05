@@ -6,7 +6,7 @@ import { UNCLEAR_MARK, count, dashCell, daysAgo, devicesText, duration, hourForm
 import { OFFER_DURATION, UNDO_DURATION, closeToast, firstShown, notify, rebuildRows, refocus, rowButton, setToastReturn, toast, watchToast } from "./toast.mjs";
 import { Unreachable, changeName, enqueue, lacksConsent, newId, resetQueue, sendLog, setClerkLoader, turnedDown } from "./request.mjs";
 import { AuthSetupError, startClerk } from "./auth.mjs";
-import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
+import { Outbox, failedRun, keptMessage, keptWhere, outboxLock, sentElsewhere, syncOutcome } from "./sync.mjs";
 import { fastLossText, forecastView, holdingOf, progressView } from "./goal.mjs";
 import { WEEK_ROWS, dateCell, monthEntries, monthView, noteFilterView, signedAmount, tableBodies, tablePage, weekEntries, weekView, weightCell, yearEntries, yearView } from "./log-views.mjs";
 import { printChartView, printView } from "./print.mjs";
@@ -299,7 +299,30 @@ async function sendItems(current) {
     let failure = null;
     try { result = await enqueue(() => sendLog(item.change, userId)); } catch (error) { failure = error; }
     if (session !== current) return false;
-    const outcome = syncOutcome({ result, failure, fresh });
+    // The change's run of server errors, which a change the server keeps failing ends with.
+    const failed = failedRun(item.failed, failure, Date.now());
+    let outcome = syncOutcome({ result, failure, fresh, failed, now: Date.now() });
+    if (outcome.unread) {
+      // Before giving up on it, read the log, every time: a server that can't
+      // be read now either may be down altogether, and then the change waits.
+      // A read from before this send doesn't count.
+      let readAt = null;
+      try {
+        const read = await enqueue(() => sendLog(null, userId));
+        if (session !== current) return false;
+        readAt = Date.now();
+        receive(read.log);
+        showState();
+      } catch (error) {
+        if (session !== current) return false;
+        console.error(error);
+      }
+      outcome = syncOutcome({ result, failure, fresh, failed, readAt, now: Date.now() });
+    }
+    // A change that stays keeps its run, so it survives a reload, and a run that ended is cleared.
+    if (!outcome.remove && (item.failed || failed)) {
+      outbox.edit(items => items.map(other => other.id !== item.id ? other : failed ? { ...other, failed } : { id: other.id, change: other.change }));
+    }
     if (outcome.kind === "consent") {
       outbox.load();
       // An agreement made meanwhile has gone to the front, so it goes next.
@@ -363,7 +386,8 @@ async function sendItems(current) {
 }
 
 // Tells the user that changes made in this page that the server doesn't have
-// yet are saved on this device, once each. `reason` is why they're waiting
+// yet are saved on this device, or kept only in this tab where storage is
+// blocked, once each. `reason` is why they're waiting
 // (see keptMessage).
 function announceKept(reason = syncProblem) {
   let told = false;
@@ -379,7 +403,7 @@ function announceKept(reason = syncProblem) {
     told = true;
     offer = local.offer ?? offer;
   }
-  if (told) notify(keptMessage(reason), offered(offer));
+  if (told) notify(keptMessage(reason, { inPage: outbox.inPage }), offered(offer));
   showLogStatus();
 }
 
@@ -434,7 +458,8 @@ function cacheTime(ms) {
 }
 
 // Quiet lines under the heading: one while the log on screen is the copy kept
-// on this device, and one while changes are waiting on this device.
+// on this device, and one while changes are waiting on this device (or, with
+// storage blocked, only in this tab).
 function showLogStatus() {
   const lines = [];
   if (cachedAt !== null) {
@@ -443,7 +468,7 @@ function showLogStatus() {
   }
   // Changes from an earlier visit, or another tab, count as told.
   if (outbox.items.some(item => madeHere.get(item.id)?.announced !== false)) {
-    lines.push("Saved on this device · " + (syncing || cacheUpdating ? "syncing…" : syncProblem === "offline" || syncProblem === null ? "syncing when you’re back online" : "not synced yet"));
+    lines.push(keptWhere({ inPage: outbox.inPage }) + " · " + (syncing || cacheUpdating ? "syncing…" : syncProblem === "offline" || syncProblem === null ? "syncing when you’re back online" : "not synced yet"));
   }
   const element = $("log-status");
   element.hidden = !lines.length;
@@ -3975,6 +4000,13 @@ window.addEventListener("offline", () => {
   showImport();
 });
 window.addEventListener("focus", syncDay);
+// With storage blocked, changes waiting live only in this page (see Outbox),
+// so closing or reloading the tab would lose them: the browser asks first.
+window.addEventListener("beforeunload", event => {
+  if (!outbox.inPage || !outbox.length) return;
+  event.preventDefault();
+  event.returnValue = ""; // For browsers that still ask only when this is set.
+});
 startAuth();
 startWorker();
 scheduleMidnight();

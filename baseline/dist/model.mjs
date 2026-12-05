@@ -16,8 +16,10 @@ export function dateOf(day) {
   return new Date(day * DAY_MS).toISOString().slice(0, 10);
 }
 
+// A calendar date as YYYY-MM-DD, from year 0001 to 9999. Year 0000 parses
+// and round-trips here, but Postgres has no year 0 and won't store it.
 export function validDate(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < "0001-01-01") return false;
   const day = dayOf(value);
   return Number.isInteger(day) && dateOf(day) === value;
 }

@@ -231,3 +231,60 @@ test("where the browser refuses Web Locks, as it does with storage blocked, one 
   expect((await stored(store)).entries.slice(-3)).toEqual(THREE.map(({ change }) => ({ date: change.date, weight: change.weight, note: null })));
   await expectClean([page], problems);
 });
+
+// Makes reading localStorage throw, as it does where the browser blocks site
+// data, so the outbox lives only in the page (see Outbox in sync.mjs).
+const blockStorage = page => page.addInitScript(() => {
+  Object.defineProperty(window, "localStorage", { configurable: true, get() { throw new DOMException("The operation is insecure.", "SecurityError"); } });
+});
+
+// Whether leaving the page now would make the browser ask first: a
+// beforeunload event the page cancels.
+const asksBeforeLeaving = page => page.evaluate(() => {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+});
+
+const KEPT_IN_TAB = "Kept in this tab only, because this browser won’t let Baseline save on this device. Keep the tab open. It’ll sync when you’re back online.";
+
+test("with storage blocked, a change saved offline is kept in this tab only, and the tab asks before it closes until the change syncs", async ({ page, store, changes, problems, network }, testInfo) => {
+  await blockStorage(page);
+  await page.goto("/");
+  await expect(page.locator("#hero")).toBeVisible();
+  expect(await asksBeforeLeaving(page)).toBe(false);
+
+  await network.offline();
+  await saveToday(page, 80.4, testInfo);
+  await expect(page.locator("#toast-message")).toHaveText(KEPT_IN_TAB);
+  await expect(page.locator("#log-status")).toHaveText("Kept in this tab only · syncing when you’re back online");
+  await expect(page.locator("body")).not.toContainText("Saved on this device");
+  expect(await asksBeforeLeaving(page)).toBe(true);
+  // And the browser's own prompt, as closing the tab shows it.
+  const dialog = page.waitForEvent("dialog");
+  await page.close({ runBeforeUnload: true });
+  expect((await dialog).type()).toBe("beforeunload");
+  await (await dialog).dismiss();
+  expect(page.isClosed()).toBe(false);
+  expect(changes).toEqual([]);
+
+  await network.online();
+  await expect(page.locator("#log-status")).toBeHidden();
+  expect(changes).toEqual([{ op: "save-weight", date: TODAY, weight: 80.4 }]);
+  expect((await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: 80.4, note: null });
+  expect(await asksBeforeLeaving(page)).toBe(false);
+  await expectClean([page], problems);
+});
+
+test("with storage working, a change waiting offline is saved on this device, and the tab doesn't ask before it closes", async ({ page, changes, problems, network }, testInfo) => {
+  await page.goto("/");
+  await expect(page.locator("#hero")).toBeVisible();
+  await network.offline();
+  await saveToday(page, 80.4, testInfo);
+  await expect(page.locator("#toast-message")).toHaveText("Saved on this device. It’ll sync when you’re back online.");
+  await expect(page.locator("#log-status")).toHaveText("Saved on this device · syncing when you’re back online");
+  expect(await outbox(page)).toEqual([expect.objectContaining({ change: { op: "save-weight", date: TODAY, weight: 80.4 } })]);
+  expect(await asksBeforeLeaving(page)).toBe(false);
+  expect(changes).toEqual([]);
+  await expectClean([page], problems);
+});

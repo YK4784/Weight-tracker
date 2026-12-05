@@ -4,7 +4,7 @@ import test from "node:test";
 import { outboxKeyFor, readOutbox, writeOutbox } from "../dist/account.mjs";
 import { AuthSetupError } from "../dist/auth.mjs";
 import { Refused, Unreachable, turnedDown } from "../dist/request.mjs";
-import { Outbox, keptMessage, outboxLock, sentElsewhere, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
+import { GIVE_UP_AFTER, GIVE_UP_FAILURES, Outbox, failedRun, keptMessage, keptWhere, outboxLock, sentElsewhere, syncOutcome, syncProblemOf } from "../dist/sync.mjs";
 
 const USER = "user_a";
 
@@ -107,6 +107,77 @@ test("a change that had waited stops the outbox for a sign-in or a server failur
   for (const name of ["server error", "bad gateway", "timeout", "too many", "other account", "auth setup", "none"]) {
     assert.deepEqual(syncOutcome({ failure: FAILURES[name], fresh: false }), { kind: "stop", remove: false, problem: "server" }, name);
   }
+});
+
+// A change's run of server errors: `count` in a row, the first at START.
+const START = Date.UTC(2026, 11, 14, 17);
+const run = (count = GIVE_UP_FAILURES) => ({ count, since: START });
+// The time once the run has gone on for GIVE_UP_AFTER, and a read after its start.
+const LATER = START + GIVE_UP_AFTER;
+const READ = START + 1;
+const STOP = { kind: "stop", remove: false, problem: "server" };
+
+test("the thresholds for a change the server keeps failing are five failures over an hour", () => {
+  assert.equal(GIVE_UP_FAILURES, 5);
+  assert.equal(GIVE_UP_AFTER, 3_600_000);
+});
+
+test("a server error starts a change's run or adds to it, and any other outcome ends it", () => {
+  for (const name of ["server error", "bad gateway"]) {
+    assert.deepEqual(failedRun(null, FAILURES[name], START), { count: 1, since: START }, name);
+    assert.deepEqual(failedRun(run(3), FAILURES[name], LATER), { count: 4, since: START }, name);
+  }
+  // Being offline or signed out, or any other outcome, never counts, and ends the run.
+  for (const name of Object.keys(FAILURES).filter(name => !["server error", "bad gateway"].includes(name))) {
+    assert.equal(failedRun(run(3), FAILURES[name], LATER), null, name);
+    assert.equal(failedRun(null, FAILURES[name], LATER), null, name);
+  }
+});
+
+test("a change the server keeps failing stays until all three thresholds are met", () => {
+  for (const name of ["server error", "bad gateway"]) {
+    const failure = FAILURES[name];
+    // Below the count.
+    assert.deepEqual(syncOutcome({ failure, failed: run(GIVE_UP_FAILURES - 1), readAt: LATER, now: LATER + GIVE_UP_AFTER }), STOP, name);
+    // Below the hour.
+    assert.deepEqual(syncOutcome({ failure, failed: run(GIVE_UP_FAILURES * 10), readAt: LATER - 2, now: LATER - 1 }), STOP, name);
+    // Without a run at all, as an outbox saved before runs were kept.
+    assert.deepEqual(syncOutcome({ failure, readAt: LATER, now: LATER }), STOP, name);
+    // No read since the run began: the server may be down altogether, so the
+    // outbox reads the log and asks again before dropping it.
+    for (const readAt of [null, START - 1, START]) {
+      assert.deepEqual(syncOutcome({ failure, failed: run(), readAt, now: LATER }), { ...STOP, unread: true }, `${name}, read at ${readAt}`);
+    }
+  }
+});
+
+test("once it has failed five times over an hour and the log was read since, it's dropped and the user told", () => {
+  for (const name of ["server error", "bad gateway"]) {
+    for (const [count, now] of [[GIVE_UP_FAILURES, LATER], [GIVE_UP_FAILURES * 20, LATER + GIVE_UP_AFTER]]) {
+      assert.deepEqual(syncOutcome({ failure: FAILURES[name], failed: run(count), readAt: READ, now }), { kind: "rejected", remove: true }, name);
+    }
+  }
+});
+
+test("a long run of server errors changes nothing for any other outcome", () => {
+  const failed = run(GIVE_UP_FAILURES * 20);
+  const now = LATER + GIVE_UP_AFTER;
+  // A change the user is waiting for fails as before, with Try again.
+  for (const name of ["server error", "bad gateway"]) {
+    assert.deepEqual(syncOutcome({ failure: FAILURES[name], fresh: true, failed, readAt: READ, now }), { kind: "failed", remove: true }, name);
+  }
+  // A 422, as the server answers a change the database turned down, is dropped as other 4xx are.
+  assert.deepEqual(syncOutcome({ failure: FAILURES.invalid, failed, readAt: READ, now }), { kind: "rejected", remove: true });
+  // Offline, signed out, without the agreement, and other failures still wait.
+  for (const fresh of [true, false]) {
+    assert.deepEqual(syncOutcome({ failure: FAILURES.offline, fresh, failed, readAt: READ, now }), { kind: "stop", remove: false, problem: "offline" });
+    assert.deepEqual(syncOutcome({ failure: FAILURES.consent, fresh, failed, readAt: READ, now }), { kind: "consent", remove: false });
+  }
+  assert.deepEqual(syncOutcome({ failure: FAILURES["sign-in"], failed, readAt: READ, now }), { kind: "stop", remove: false, problem: "sign-in" });
+  for (const name of ["timeout", "too many", "other account", "auth setup"]) {
+    assert.deepEqual(syncOutcome({ failure: FAILURES[name], failed, readAt: READ, now }), STOP, name);
+  }
+  assert.deepEqual(syncOutcome({ result: REPLY, failed, readAt: READ, now }), { kind: "saved", remove: true });
 });
 
 test("a change leaves the outbox exactly when the sync loop always removed it", () => {
@@ -284,4 +355,37 @@ test("keptMessage says why a change saved on this device hasn't synced yet", () 
   for (const reason of ["server", "sign-in", null]) {
     assert.equal(keptMessage(reason), "Saved on this device. It’ll sync once Baseline can reach your account.", String(reason));
   }
+});
+
+test("with storage blocked, keptMessage says the change is kept only in this tab, with the same reason it hasn't synced", () => {
+  const first = "Kept in this tab only, because this browser won’t let Baseline save on this device. Keep the tab open.";
+  assert.equal(keptMessage("offline", { inPage: true }), first + " It’ll sync when you’re back online.");
+  assert.equal(keptMessage("consent", { inPage: true }), first + " It’ll sync once you agree to the health data policy.");
+  assert.equal(keptMessage("tab", { inPage: true }), first + " It’ll sync once another Baseline tab has finished syncing.");
+  for (const reason of ["server", "sign-in", null]) {
+    assert.equal(keptMessage(reason, { inPage: true }), first + " It’ll sync once Baseline can reach your account.", String(reason));
+  }
+  for (const reason of ["offline", "consent", "tab", "server", "sign-in", null]) {
+    assert.equal(keptMessage(reason, { inPage: false }), keptMessage(reason), String(reason));
+    assert.doesNotMatch(keptMessage(reason, { inPage: true }), /^Saved on this device/, String(reason));
+  }
+});
+
+test("keptWhere starts the waiting line with where the changes are kept, following the outbox back to storage", () => {
+  assert.equal(keptWhere(), "Saved on this device");
+  assert.equal(keptWhere({ inPage: false }), "Saved on this device");
+  assert.equal(keptWhere({ inPage: true }), "Kept in this tab only");
+
+  const { outbox, access } = outboxOn();
+  outbox.edit(append(weighIn("1")));
+  assert.equal(keptWhere(outbox), "Saved on this device");
+  access.blocked = true;
+  outbox.edit(append(weighIn("2", "2026-11-21")));
+  assert.equal(keptWhere(outbox), "Kept in this tab only");
+  assert.match(keptMessage("offline", outbox), /^Kept in this tab only/);
+  // Storage works again for the next log.
+  access.blocked = false;
+  outbox.reset(USER);
+  assert.equal(keptWhere(outbox), "Saved on this device");
+  assert.equal(keptMessage("offline", outbox), "Saved on this device. It’ll sync when you’re back online.");
 });
