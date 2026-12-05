@@ -215,10 +215,14 @@ function forgetConsent() {
 function syncOutbox() {
   if (!syncing && account && !deleting) {
     const current = session;
+    let read = false;
     // It starts once `syncing` is set, so the status line says it's syncing.
-    const run = syncing = Promise.resolve().then(() => sendOutbox(current)).finally(() => {
+    const run = syncing = Promise.resolve().then(() => sendOutbox(current)).then(again => { read = again; }).finally(() => {
       if (syncing === run) syncing = null;
-      if (session === current) showLogStatus();
+      if (session !== current) return;
+      showLogStatus();
+      // Now that it has stopped, the log can be read again (see refreshLog).
+      if (read) refreshLog();
     });
   } else if (syncing && waitingTurn === session) {
     announceKept("tab");
@@ -235,27 +239,46 @@ function syncOutbox() {
 // for what that tab sent (see sentElsewhere).
 // A page that closes releases its lock, and one whose log has closed returns
 // at once, so no tab waits forever. Where there are no Web Locks, the tab
-// sends without one, as before them.
+// sends without one, as before them, and so it does where the browser refuses
+// them, as it does where it blocks storage. An outbox that lives only in this
+// page (see Outbox in sync.mjs) isn't shared, so it needs no lock either.
+// Resolves to whether to read the log again once it has stopped.
 async function sendOutbox(current) {
   const locks = navigator.locks;
-  if (!locks) return sendItems(current);
+  if (!locks || outbox.inPage) return sendItems(current);
   const name = outboxLock(account.id);
   let turn = false;
-  await locks.request(name, { ifAvailable: true }, async lock => {
-    if (!lock || session !== current) return;
-    turn = true;
-    await sendItems(current);
-  });
-  if (turn || session !== current) return;
+  try {
+    const again = await locks.request(name, { ifAvailable: true }, lock => {
+      if (!lock || session !== current) return false;
+      turn = true;
+      return sendItems(current);
+    });
+    if (turn || session !== current) return again;
+  } catch (error) {
+    if (turn) throw error;
+    return session === current && sendItems(current);
+  }
   waitingTurn = current;
   announceKept("tab");
-  await locks.request(name, async () => {
+  turn = false;
+  try {
+    return await locks.request(name, () => {
+      if (waitingTurn === current) waitingTurn = null;
+      if (session !== current) return false;
+      turn = true;
+      return sendItems(current);
+    });
+  } catch (error) {
+    if (turn) throw error;
     if (waitingTurn === current) waitingTurn = null;
-    if (session === current) await sendItems(current);
-  });
+    return session === current && sendItems(current);
+  }
 }
 
 // Sends the outbox, holding its lock where there is one (see sendOutbox).
+// Resolves to whether to read the log again once it has stopped: after
+// changes reached the server, here or from another tab.
 async function sendItems(current) {
   const userId = account.id;
   clearTimeout(syncTimer);
@@ -275,7 +298,7 @@ async function sendItems(current) {
     let result = null;
     let failure = null;
     try { result = await enqueue(() => sendLog(item.change, userId)); } catch (error) { failure = error; }
-    if (session !== current) return;
+    if (session !== current) return false;
     const outcome = syncOutcome({ result, failure, fresh });
     if (outcome.kind === "consent") {
       outbox.load();
@@ -330,13 +353,13 @@ async function sendItems(current) {
     announceKept();
     // Without the agreement, trying again changes nothing until the user agrees (see agree).
     if (navigator.onLine !== false && syncProblem !== "consent") syncTimer = setTimeout(reconnect, SYNC_RETRY);
-    return;
+    return false;
   }
-  if (!synced && !elsewhere.length) return;
+  if (!synced && !elsewhere.length) return false;
   // The last reply was the whole log, and reading it again picks up anything
   // another tab sent from this outbox.
   if (synced) notify("Synced.");
-  setTimeout(refreshLog);
+  return true;
 }
 
 // Tells the user that changes made in this page that the server doesn't have

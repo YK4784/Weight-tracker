@@ -21,23 +21,32 @@ const THREE = waiting(["2026-12-11", "2026-12-12", "2026-12-13"].map((date, inde
 const leaveWaiting = (page, items) => page.evaluate(([key, userId, changes]) => localStorage.setItem(key, JSON.stringify({ userId, changes })), [outboxKeyFor(USER_ID), USER_ID, items]);
 
 // Holds the first change sent to /api/log until release() is called, as a
-// slow reply would. `held` resolves once that change has been sent. Added
+// slow reply would. `held` resolves once that change has been sent, and
+// `readers` lists the tab of each read of the log after release(). Added
 // after the fixtures' routes, so it runs first.
 async function holdFirstChange(context) {
-  let release;
+  let open;
   let arrived;
-  const gate = new Promise(resolve => { release = resolve; });
+  let released = false;
+  const gate = new Promise(resolve => { open = resolve; });
   const held = new Promise(resolve => { arrived = resolve; });
+  const readers = [];
   let first = true;
   await context.route("**/api/log", async route => {
-    if (route.request().method() === "POST" && first) {
+    const request = route.request();
+    if (request.method() === "POST" && first) {
       first = false;
       arrived();
       await gate;
     }
+    if (request.method() === "GET" && released) readers.push(request.frame().page());
     return route.fallback();
   });
-  return { held, release };
+  const release = () => {
+    released = true;
+    open();
+  };
+  return { held, release, readers };
 }
 
 // A second tab in the same browser, watched for problems like the first.
@@ -47,6 +56,17 @@ async function secondTab(page, problems) {
   other.on("console", message => { if (message.type() === "error") problems.consoleErrors.push(message.text()); });
   return other;
 }
+
+// Saves a weigh-in for today in `tab`, from the entry form, or on a phone,
+// the sheet its log bar opens.
+async function saveToday(tab, weight, testInfo) {
+  const name = testInfo.project.name === "phone" ? "sheet" : "entry";
+  if (name === "sheet" && !await tab.locator("#log-sheet").isVisible()) await tab.locator("#log-bar-button").click();
+  await tab.locator("#" + name + "-weight").fill(String(weight));
+  await tab.locator("#" + name + "-save").click();
+}
+
+const WAIT_MESSAGE = "Saved on this device. It’ll sync once another Baseline tab has finished syncing.";
 
 // Offline, the app logs each change it couldn't send yet (see sendItems in
 // app.mjs), and those are the only console errors allowed.
@@ -120,28 +140,33 @@ test("a change made in one tab while another is sending is saved on this device,
   await expect(other.locator("#log-status")).toBeHidden();
 
   // The first tab opens with changes waiting and starts sending them, slowly.
-  const { held, release } = await holdFirstChange(page.context());
+  const { held, release, readers } = await holdFirstChange(page.context());
   await leaveWaiting(other, THREE);
   await page.goto("/");
   await held;
 
   // Meanwhile, a weigh-in for today in the second tab.
-  const name = testInfo.project.name === "phone" ? "sheet" : "entry";
-  if (name === "sheet") await other.locator("#log-bar-button").click();
-  await other.locator("#" + name + "-weight").fill("80.4");
-  await other.locator("#" + name + "-save").click();
-  await expect(other.locator("#toast-message")).toHaveText("Saved on this device. It’ll sync once another Baseline tab has finished syncing.");
+  await saveToday(other, 80.4, testInfo);
+  await expect(other.locator("#toast-message")).toHaveText(WAIT_MESSAGE);
   await expect(other.locator("#log-status")).toContainText("Saved on this device");
+  // And another while it waits its turn, which it's told of at once too.
+  await other.evaluate(() => { document.getElementById("toast-message").textContent = ""; });
+  await saveToday(other, 80.5, testInfo);
+  await expect(other.locator("#toast-message")).toHaveText(WAIT_MESSAGE);
   expect(changes).toEqual([]);
 
   release();
   for (const tab of [page, other]) await expect(tab.locator("#log-status")).toBeHidden();
   expect(await outbox(page)).toEqual([]);
-  const mine = { op: "save-weight", date: TODAY, weight: 80.4 };
-  expect(changes).toEqual([...THREE.map(item => item.change), mine]);
-  expect((await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: 80.4, note: null });
-  // The second tab shows the server's copy, without a reload.
-  await expect.poll(() => numberIn(other.locator('#entry-table tr[data-edit="' + TODAY + '"] .entry-weight'))).toBe(80.4);
+  const mine = [80.4, 80.5].map(weight => ({ op: "save-weight", date: TODAY, weight }));
+  expect(changes).toEqual([...THREE.map(item => item.change), ...mine]);
+  expect((await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: 80.5, note: null });
+  // The second tab reads the log again for what the first sent, and shows the
+  // server's copy, without a reload.
+  await expect.poll(() => readers.includes(other)).toBe(true);
+  for (const { change } of [...THREE, { change: mine[1] }]) {
+    await expect.poll(() => numberIn(other.locator('#entry-table tr[data-edit="' + change.date + '"] .entry-weight'))).toBe(change.weight);
+  }
   await expectClean([page, other], problems);
 });
 
@@ -151,6 +176,54 @@ test("without Web Locks, one tab still sends what's waiting, once each, in order
   await leaveWaiting(page, THREE);
   await page.goto("/");
   expect(await page.evaluate(() => "locks" in navigator)).toBe(false);
+  await expect(page.locator("#hero")).toBeVisible();
+  await expect.poll(() => outbox(page)).toEqual([]);
+  await expect(page.locator("#log-status")).toBeHidden();
+  expect(changes).toEqual(THREE.map(item => item.change));
+  expect((await stored(store)).entries.slice(-3)).toEqual(THREE.map(({ change }) => ({ date: change.date, weight: change.weight, note: null })));
+  await expectClean([page], problems);
+});
+
+test("a tab whose log closes while it waits its turn lets go, and syncs on its own once signed in again", async ({ page, store, changes, problems }, testInfo) => {
+  const other = await secondTab(page, problems);
+  await other.goto("/");
+  await expect(other.locator("#hero")).toBeVisible();
+  const { held, release } = await holdFirstChange(page.context());
+  await leaveWaiting(other, THREE);
+  await page.goto("/");
+  await held;
+  await saveToday(other, 80.4, testInfo);
+  await expect(other.locator("#toast-message")).toHaveText(WAIT_MESSAGE);
+
+  // The session ends in the second tab, as one that expires does, which
+  // removes what was waiting on this device.
+  await other.evaluate(() => window.Clerk.signOut());
+  await expect(other.locator("#auth")).toBeVisible();
+  expect(await outbox(page)).toEqual([]);
+
+  // The first tab finishes what it was sending and lets go of the outbox.
+  release();
+  await expect(page.locator("#log-status")).toBeHidden();
+  expect(changes).toEqual([THREE[0].change]);
+
+  // Signed in again, the second tab sends a change itself, straight away.
+  await other.evaluate(() => window.__fakeClerkSignIn());
+  await expect(other.locator("#hero")).toBeVisible();
+  await saveToday(other, 80.6, testInfo);
+  await expect.poll(async () => (await stored(store)).entries.at(-1)).toEqual({ date: TODAY, weight: 80.6, note: null });
+  await expect(other.locator("#toast-message")).not.toHaveText(WAIT_MESSAGE);
+  await expect(other.locator("#log-status")).toBeHidden();
+  expect(changes).toEqual([THREE[0].change, { op: "save-weight", date: TODAY, weight: 80.6 }]);
+  await expectClean([page, other], problems);
+});
+
+test("where the browser refuses Web Locks, as it does with storage blocked, one tab still sends what's waiting", async ({ page, store, changes, problems }) => {
+  await page.addInitScript(() => {
+    LockManager.prototype.request = () => Promise.reject(new DOMException("The request was denied.", "SecurityError"));
+  });
+  await page.goto("/health-data-privacy.html");
+  await leaveWaiting(page, THREE);
+  await page.goto("/");
   await expect(page.locator("#hero")).toBeVisible();
   await expect.poll(() => outbox(page)).toEqual([]);
   await expect(page.locator("#log-status")).toBeHidden();
