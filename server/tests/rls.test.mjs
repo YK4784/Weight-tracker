@@ -187,13 +187,15 @@ const shape = () => owner`
 test("on an up-to-date database, a cold start's schema takes no lock that blocks the app's reads or writes", { skip }, async () => {
   await owner.transaction(applySchema());
   // As the last statement of the same transaction, so every lock it took is still held.
-  const held = (await owner.transaction([
+  const [held, advisory] = (await owner.transaction([
     ...applySchema(),
     owner`SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
           WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' AND c.relnamespace = current_schema()::regnamespace
-          ORDER BY 1, 2`
-  ])).at(-1);
+          ORDER BY 1, 2`,
+    owner`SELECT objid FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'`
+  ])).slice(-2);
   assert.deepEqual(held.filter(lock => !WEAK_LOCKS.includes(lock.mode)), [], "no table or index of the app's is locked against writes");
+  assert.deepEqual(advisory, [], "nor does it wait for another cold start");
   for (const table of TABLES) assert.ok(!held.some(lock => lock.relname === table && !WEAK_LOCKS.includes(lock.mode)), table);
 });
 

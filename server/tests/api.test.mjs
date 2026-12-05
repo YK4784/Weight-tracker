@@ -590,9 +590,21 @@ test("row-level security covers every table, and binds every role but the owner"
 
 test("on an up-to-date database the schema checks the catalog before each change, so a cold start locks no table", () => {
   // A bare ALTER TABLE or CREATE INDEX locks its table even when it has nothing to do.
-  // First, cold starts take turns, so two that both repair something can't deadlock.
-  assert.match(schema[0], /^SELECT pg_advisory_xact_lock\(\d+\)$/);
-  for (const text of schema.slice(1)) assert.match(text, /^(CREATE TABLE IF NOT EXISTS|DO \$\$)/, text.slice(0, 60));
+  for (const text of schema) assert.match(text, /^DO \$\$/, text.slice(0, 60));
+  // Each change waits its turn first, so two cold starts that both have
+  // something to add can't deadlock, and one with nothing to add never waits.
+  for (const text of schema) {
+    const changes = text.match(/(CREATE TABLE|ALTER TABLE|CREATE INDEX|CREATE POLICY)\b/g) ?? [];
+    const turns = text.match(/PERFORM pg_advisory_xact_lock\(4108201901\);\s+(BEGIN\s+)?(EXECUTE format\(\$?\w*\$?'?)?(CREATE TABLE|ALTER TABLE|CREATE INDEX|CREATE POLICY)\b/g) ?? [];
+    assert.equal(turns.length, changes.length, text.slice(0, 60));
+    assert.doesNotMatch(text, /^\s*SELECT pg_advisory/m, "only inside a branch that changes something");
+  }
+  const tables = schema.filter(text => /CREATE TABLE/.test(text));
+  assert.equal(tables.length, 6);
+  for (const text of tables) {
+    const [, name] = /CREATE TABLE IF NOT EXISTS (\w+)/.exec(text);
+    assert.match(text, new RegExp("IF NOT EXISTS \\(SELECT 1 FROM pg_class WHERE relname = '" + name + "'\\s+AND relnamespace = \\(SELECT oid FROM pg_namespace WHERE nspname = current_schema\\(\\)\\)\\) THEN"));
+  }
   const alters = schema.filter(text => /ADD COLUMN/.test(text));
   assert.equal(alters.length, 11);
   for (const text of alters) {

@@ -1,17 +1,34 @@
-// The advisory lock that cold starts take in turn to apply the schema: any
-// number, as long as nothing else on the database uses it.
-const SCHEMA_LOCK = 4108201901;
+// Every change below waits for this first, inside the branch that makes it, so
+// cold starts that have something to add take turns. Two that both found a
+// column and an index missing on one table could otherwise each take a lock
+// the other then waits for (the index's ShareLock, then the column's
+// AccessExclusiveLock) and deadlock. It's the transaction's, so it ends when
+// the schema commits or fails, and a cold start with nothing to add never
+// takes it. The number is any, as long as nothing else on the database uses it.
+const TAKE_TURNS = "PERFORM pg_advisory_xact_lock(4108201901)";
+
+// Makes a table, written as CREATE TABLE IF NOT EXISTS, only while there's no
+// relation of its name in the schema it would go in.
+const createTable = definition => `DO $$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = '${/^CREATE TABLE IF NOT EXISTS (\w+)/.exec(definition)[1]}'
+                     AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())) THEN
+      ${TAKE_TURNS};
+      ${definition};
+    END IF;
+  END $$`;
 
 // Adds `columns` to `table`, each a column definition as ADD COLUMN takes it,
 // but only while one of them is missing. ADD COLUMN IF NOT EXISTS takes the
 // table's AccessExclusiveLock before it finds the column is there, and holds
 // it until the cold start commits, so every request on the table would queue
-// behind it. Two cold starts that both find a column missing are still safe:
-// the second waits for the first, then skips what it added.
+// behind it. A cold start that found a column missing while another was adding
+// it waits its turn, then skips what the other added.
 const addColumns = (table, ...columns) => `DO $$
   BEGIN
     IF EXISTS (SELECT 1 FROM unnest(ARRAY[${columns.map(column => `'${column.split(" ")[0]}'`).join(", ")}]) AS wanted(name)
                WHERE NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${table}') AND attname = wanted.name AND NOT attisdropped)) THEN
+      ${TAKE_TURNS};
       ALTER TABLE ${table}
         ${columns.map(column => "ADD COLUMN IF NOT EXISTS " + column).join(",\n        ")};
     END IF;
@@ -27,6 +44,7 @@ const createIndex = (name, table, columns) => `DO $$
   BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = '${name}'
                      AND relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('${table}'))) THEN
+      ${TAKE_TURNS};
       CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${columns});
     END IF;
   EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;
@@ -35,34 +53,27 @@ const createIndex = (name, table, columns) => `DO $$
 // The database tables. The API applies these on each cold start, so every
 // statement must be safe to run again against an existing database, and on a
 // database that's up to date it must take no lock that blocks the app's reads
-// or writes: each change checks the catalog first and runs only when there's
-// something to do (npm test checks no statement starts with a bare ALTER TABLE
-// or CREATE INDEX). CREATE TABLE IF NOT EXISTS locks nothing when the table is
-// there. Every table holds rows keyed by the Clerk user_id, and deleting an
-// account or its data deletes them from each (see deleteRows in store.mjs).
+// or writes, nor wait for another cold start: each change checks the catalog
+// first and runs, in turn, only when there's something to do (npm test checks
+// every statement is such a block). Every table holds rows keyed by the Clerk
+// user_id, and deleting an account or its data deletes them from each (see
+// deleteRows in store.mjs).
 export const schema = [
-  // Cold starts apply the schema one at a time. Two that both find something
-  // missing could otherwise each take a lock the other then waits for, such as
-  // the ShareLock of a new index and the AccessExclusiveLock of a new column
-  // on the same table, and deadlock. The lock is the transaction's, so it ends
-  // when the schema commits or fails. It's an advisory lock, not a table's, so
-  // the app's requests never wait for it.
-  `SELECT pg_advisory_xact_lock(${SCHEMA_LOCK})`,
-  `CREATE TABLE IF NOT EXISTS profiles (
+  createTable(`CREATE TABLE IF NOT EXISTS profiles (
     user_id text PRIMARY KEY,
     started boolean NOT NULL DEFAULT false,
     height_cm numeric(4, 1) CHECK (height_cm > 0 AND height_cm <= 400),
     updated_at timestamptz NOT NULL DEFAULT now()
-  )`,
+  )`),
   // Weights are kg to 0.01, so a weight entered in pounds reads back as entered
   // (see roundWeight in model.mjs).
-  `CREATE TABLE IF NOT EXISTS weigh_ins (
+  createTable(`CREATE TABLE IF NOT EXISTS weigh_ins (
     user_id text NOT NULL,
     date date NOT NULL,
     weight_kg numeric(6, 2) NOT NULL CHECK (weight_kg > 0 AND weight_kg <= 2000),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, date)
-  )`,
+  )`),
   // The goal (see normalizeGoal in model.mjs). The rate is optional. The other
   // columns are all set or all null. The rate's CHECK of 5 kg a week is the
   // storage bound (GOAL_STORED_MAX_RATE). The lower cap on a new goal depends on
@@ -88,6 +99,7 @@ export const schema = [
       WHERE EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema = current_schema()
                       AND c.table_name = t.tab AND c.column_name = t.col AND c.numeric_scale < t.scale)
     LOOP
+      ${TAKE_TURNS};
       EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE %s', widen.tab, widen.col, widen.type);
     END LOOP;
   END $$`,
@@ -117,24 +129,24 @@ export const schema = [
   // The devices that get reminders, one push subscription each (see
   // parseSubscription in push.mjs). A device belongs to the account that last
   // turned reminders on with it.
-  `CREATE TABLE IF NOT EXISTS push_subscriptions (
+  createTable(`CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint text PRIMARY KEY CHECK (char_length(endpoint) <= 2048),
     user_id text NOT NULL,
     p256dh text NOT NULL,
     auth text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
-  )`,
+  )`),
   createIndex("push_subscriptions_user_id", "push_subscriptions", "user_id"),
   // Waist measurements at the navel for the body fat estimate (see bodyFat in
   // model.mjs), one a day at most. Centimeters to 0.01, so a waist entered in
   // inches reads back as entered (see roundWaist).
-  `CREATE TABLE IF NOT EXISTS waist_measurements (
+  createTable(`CREATE TABLE IF NOT EXISTS waist_measurements (
     user_id text NOT NULL,
     date date NOT NULL,
     waist_cm numeric(5, 2) NOT NULL CHECK (waist_cm >= 10 AND waist_cm <= 400),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, date)
-  )`,
+  )`),
   // Which body fat formula applies. Null until the first waist is logged.
   addColumns("profiles",
     "sex text CHECK (sex IN ('male', 'female'))"),
@@ -155,12 +167,12 @@ export const schema = [
   // until the weigh-in is saved again, which takes it out of the import.
   // weigh_ins.source says where a weigh-in came from (see IMPORT_SOURCES in
   // model.mjs); null means it was typed in Baseline.
-  `CREATE TABLE IF NOT EXISTS import_batches (
+  createTable(`CREATE TABLE IF NOT EXISTS import_batches (
     id text PRIMARY KEY CHECK (char_length(id) BETWEEN 1 AND 64),
     user_id text NOT NULL,
     source text NOT NULL CHECK (source ~ '^[a-z0-9][a-z0-9-]{0,31}$'),
     created_at timestamptz NOT NULL DEFAULT now()
-  )`,
+  )`),
   createIndex("import_batches_user_id", "import_batches", "user_id"),
   addColumns("weigh_ins",
     "import_batch text CHECK (char_length(import_batch) BETWEEN 1 AND 64)",
@@ -175,7 +187,7 @@ export const schema = [
   // makes the id. What a goal reached is never stored: the app works it out
   // from the weigh-ins. The rate's CHECK is the storage bound, as on profiles,
   // so a goal saved before the cap on new goals' rates archives as it was.
-  `CREATE TABLE IF NOT EXISTS past_goals (
+  createTable(`CREATE TABLE IF NOT EXISTS past_goals (
     id text PRIMARY KEY CHECK (char_length(id) BETWEEN 1 AND 64),
     user_id text NOT NULL,
     goal_kg numeric(6, 2) NOT NULL CHECK (goal_kg > 0 AND goal_kg <= 2000),
@@ -187,7 +199,7 @@ export const schema = [
     stay_range_kg numeric(4, 2) CHECK (stay_range_kg > 0 AND stay_range_kg <= 10),
     end_date date NOT NULL CHECK (end_date >= start_date),
     archived_at timestamptz NOT NULL DEFAULT now()
-  )`,
+  )`),
   createIndex("past_goals_user_id", "past_goals", "user_id"),
   // The import a past goal came from (see merge-past-goals in store.mjs), as
   // for weigh-ins and waists. Null for one kept with "Start a new goal".
@@ -249,9 +261,11 @@ export const schema = [
   BEGIN
     FOREACH tab IN ARRAY ARRAY['profiles', 'weigh_ins', 'waist_measurements', 'push_subscriptions', 'import_batches', 'past_goals'] LOOP
       IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass(quote_ident(tab)) AND relrowsecurity) THEN
+        ${TAKE_TURNS};
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tab);
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = tab AND policyname = 'own_rows') THEN
+        ${TAKE_TURNS};
         BEGIN
           EXECUTE format($policy$CREATE POLICY own_rows ON %I
             USING (user_id = current_setting('app.user_id', true))
