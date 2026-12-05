@@ -190,6 +190,12 @@ test("a worker replacing an earlier one doesn't install without a whole copy, so
   assert.equal(setsOf(whole).length, 1);
 });
 
+test("a refresh that has made its set the copy succeeds, even if tidying up after it fails", async () => {
+  const worker = startWorker({ network: serve(deploy("A")), active: {}, clients: () => { throw new Error("matchAll failed"); } });
+  await dispatch(worker, "install");
+  assert.equal(await currentName(worker), setsOf(worker)[0]);
+});
+
 test("a deploy that lands while the copy is refreshed leaves no set mixing the two", async () => {
   // Deploy B goes live after the first ten files of the refresh.
   let served = 0;

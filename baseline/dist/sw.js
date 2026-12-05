@@ -258,7 +258,8 @@ async function fillSet() {
   } finally {
     filling.delete(name);
   }
-  await prune();
+  // The set is the copy now, whatever happens to tidying up after it.
+  await prune().catch(() => {});
   return name;
 }
 
